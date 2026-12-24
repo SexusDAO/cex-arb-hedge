@@ -71,6 +71,19 @@ UNWIND_DEADLINE_S = _f("UNWIND_DEADLINE_S", 1.0)     # 单腿保护网目标时�
 UNWIND_HARD_LIMIT_S = _f("UNWIND_HARD_LIMIT_S", 3.0)  # 兜底上限，超时告警
 MAX_SLIPPAGE_BPS = _f("MAX_SLIPPAGE_BPS", 30.0)
 
+# ---------------- 引擎 / 轮换 ----------------
+PAGES = _i("PAGES", 1)                              # 每轮信号拉取页数（50 条/页）
+MAX_POSITIONS = _i("MAX_POSITIONS", 1)              # 同时持有的对冲仓位上限
+EXIT_MIN_APR = _f("EXIT_MIN_APR", 60.0)             # 持仓实时 APR 低于此值 → 优势消失，准备平仓
+EXIT_CONFIRM_CYCLES = _i("EXIT_CONFIRM_CYCLES", 2)  # 连续 N 轮低于阈值才确认，防单次抖动
+ROTATE_HORIZON_H = _f("ROTATE_HORIZON_H", 24.0)     # 轮换按多少小时摊销「平旧+开新」成本
+ROTATE_COST_MULT = _f("ROTATE_COST_MULT", 1.5)      # 切换成本安全倍数（多赚的钱要覆盖成本×此倍数）
+MIN_HOLD_MIN = _f("MIN_HOLD_MIN", 15.0)             # 最短持有分钟数（期内只响应优势消失）
+COOLDOWN_MIN = _f("COOLDOWN_MIN", 30.0)             # 平仓后同币冷却分钟数
+OPEN_FAIL_COOLDOWN_MIN = _f("OPEN_FAIL_COOLDOWN_MIN", 5.0)  # 开仓失败后同币冷却分钟数
+MAX_OPENS_PER_DAY = _i("MAX_OPENS_PER_DAY", 12)     # 单日开仓（含轮换开新仓）上限
+SLIPPAGE_BPS = _f("SLIPPAGE_BPS", 2.0)              # 成本估算用单腿滑点（bps）
+
 TAKER_FEE_BPS = {
     "binance": _f("FEE_BPS_BINANCE", 5.0),
     "bybit": _f("FEE_BPS_BYBIT", 5.5),

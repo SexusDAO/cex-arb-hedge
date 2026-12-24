@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from config import settings
+from config.console import ensure_utf8_stdout
 from signals.listener import SignalListener, format_opportunities, fmt_ts
 from signals.sources import ArtemonSource, SourceUnavailable
 
@@ -32,6 +33,7 @@ def show_raw_extremes(source: ArtemonSource, mode: str, top: int = 8) -> None:
 
 
 def main() -> int:
+    ensure_utf8_stdout()
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="funding", choices=["funding", "price"])
     ap.add_argument("--min-apr", type=float, default=settings.MIN_APR)

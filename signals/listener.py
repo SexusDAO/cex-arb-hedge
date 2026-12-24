@@ -275,6 +275,8 @@ class SignalListener:
 
 
 def _main() -> None:
+    from config.console import ensure_utf8_stdout
+    ensure_utf8_stdout()
     ap = argparse.ArgumentParser(description="CEX 跨所套利信号监听")
     ap.add_argument("--mode", default="funding", choices=["funding", "price"])
     ap.add_argument("--min-apr", type=float, default=settings.MIN_APR)

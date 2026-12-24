@@ -35,6 +35,7 @@ class PaperClient(TradingClient):
         self.min_notional = min_notional
         self.qty_step = qty_step
         self.positions: dict[str, float] = defaultdict(float)
+        self.marks: dict[str, float] = {}   # 按 symbol 的标记价；未设则回退到全局 price
         self.calls: list[OrderResult] = []
         self.reject_next: dict[str, int] = defaultdict(int)  # side -> 次数
         self._lock = threading.Lock()
@@ -43,8 +44,14 @@ class PaperClient(TradingClient):
     def instrument(self, symbol: str) -> InstrumentRules:
         return InstrumentRules(symbol, qty_step=self.qty_step, min_qty=self.min_qty, min_notional=self.min_notional)
 
-    def set_price(self, price: float) -> None:
-        self.price = float(price)
+    def set_price(self, price: float, symbol: str | None = None) -> None:
+        if symbol is None:
+            self.price = float(price)
+        else:
+            self.marks[str(symbol)] = float(price)
+
+    def _mark(self, symbol: str) -> float:
+        return self.marks.get(symbol, self.price) or 1.0
 
     def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
         t0 = time.perf_counter()
@@ -60,7 +67,7 @@ class PaperClient(TradingClient):
                 self.calls.append(res)
                 return res
 
-            base_px = self.price or 1.0
+            base_px = self._mark(symbol)
             slip = self.slippage_bps / 1e4 * (1 if side == BUY else -1)
             fill_px = base_px * (1 + slip)
 

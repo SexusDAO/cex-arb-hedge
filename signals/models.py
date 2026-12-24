@@ -23,6 +23,7 @@ class Leg:
     funding_interval_h: float | None = None    # 结算周期（小时）
     next_funding_ts: float | None = None       # epoch 秒
     volume_usd: float | None = None
+    mult: float = 1.0                          # 合约乘数（bybit 1000TOSHIUSDT=1000 个 TOSHI）
 
     @property
     def rate_pct(self) -> float | None:
@@ -82,3 +83,27 @@ class Opportunity:
     @property
     def age_s(self) -> float:
         return max(0.0, time.time() - self.ts)
+
+
+@dataclass
+class PairQuote:
+    """某币种在某一交易所对上的实时双边永续报价（持仓盯市用，不受入场阈值过滤）。"""
+    coin: str
+    legs: dict[str, Leg]   # exchange -> Leg（只含白名单内的永续腿）
+    ts: float = 0.0
+
+    @property
+    def pairs(self) -> frozenset[str]:
+        return frozenset(self.legs)
+
+    def gap_8h_pct(self, long_exchange: str, short_exchange: str) -> float:
+        """按持仓方向算实时 8h 费率差：空头腿费率 − 多头腿费率。"""
+        return self.legs[short_exchange].rate_8h_pct - self.legs[long_exchange].rate_8h_pct
+
+
+def match_pair_quote(quotes: list[PairQuote], long_exchange: str, short_exchange: str) -> PairQuote | None:
+    long_ex, short_ex = long_exchange.lower(), short_exchange.lower()
+    for q in quotes:
+        if long_ex in q.legs and short_ex in q.legs:
+            return q
+    return None

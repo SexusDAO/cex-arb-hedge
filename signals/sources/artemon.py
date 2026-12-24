@@ -22,7 +22,7 @@ from typing import Any
 import requests
 
 from config import settings
-from signals.models import Leg, Opportunity
+from signals.models import Leg, Opportunity, PairQuote
 from signals.sources.base import SignalSource, SourceUnavailable
 
 _UA = {
@@ -83,6 +83,7 @@ class ArtemonSource(SignalSource):
             funding_interval_h=d.get("fr_h"),
             next_funding_ts=d.get("next_ts"),
             volume_usd=d.get("vol"),
+            mult=float(d.get("mult") or 1.0),
         )
 
     def _row_to_opp(self, row: dict, mode: str) -> Opportunity | None:
@@ -140,6 +141,34 @@ class ArtemonSource(SignalSource):
                     out.append(opp)
             if len(rows) < self.PAGE_SIZE or len(out) >= seen_total:
                 break
+        return out
+
+    def fetch_pair_quotes(self, coins: list[str]) -> dict[str, list[PairQuote]]:
+        """按币种查全部交易所对报价（q= 参数，不带 APR 阈值），用于持仓盯市。
+
+        与 fetch() 的区别：不加 f 过滤，负 APR / 费率翻转的行也会返回——
+        持仓的实时费率差变负时必须能看到，才能触发平仓。
+        """
+        out: dict[str, list[PairQuote]] = {}
+        for coin in coins:
+            out[coin] = []
+            try:
+                data = self._get("/api/opportunities",
+                                 {"mode": "funding", "ex": ",".join(self.exchanges), "q": coin})
+            except SourceUnavailable:
+                continue
+            ts = float(data.get("ts") or time.time())
+            for row in data.get("rows") or []:
+                legs: dict[str, Leg] = {}
+                for key in ("a", "b"):
+                    d = row.get(key)
+                    if not isinstance(d, dict):
+                        continue
+                    leg = self._leg(d)
+                    if leg.exchange in self.exchanges and leg.funding_rate is not None:
+                        legs[leg.exchange] = leg
+                if len(legs) >= 2:
+                    out[coin].append(PairQuote(coin=str(row.get("c", coin)).upper(), legs=legs, ts=ts))
         return out
 
     def transfer_status(self, keys: list[str]) -> dict[str, str]:
