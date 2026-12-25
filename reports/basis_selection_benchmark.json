@@ -1,0 +1,61 @@
+{
+  "universe_candidates": 40,
+  "top_n": 10,
+  "old": {
+    "selected_per_cycle": 10,
+    "selected_coverage": 0.25,
+    "top10_coverage": 1.0,
+    "high_value_cycle0": [
+      "C00",
+      "C01",
+      "C02"
+    ],
+    "high_value_captured_cycle0": 3,
+    "high_value_total": 8,
+    "outside_top10_unique_8cycles": 0,
+    "high_value_outside_captured_8cycles": 0,
+    "high_value_outside_total": 5,
+    "http_requests_est_per_cycle": 42,
+    "selection_ms": 0.0921
+  },
+  "new": {
+    "selected_per_cycle": 12,
+    "selected_coverage": 0.3,
+    "top10_coverage": 1.0,
+    "high_value_cycle0": [
+      "C00",
+      "C01",
+      "C02",
+      "C15"
+    ],
+    "high_value_captured_cycle0": 4,
+    "high_value_total": 8,
+    "outside_top10_unique_8cycles": 8,
+    "high_value_outside_captured_8cycles": 3,
+    "high_value_outside_total": 5,
+    "http_requests_est_per_cycle": 50,
+    "selection_ms": 0.978,
+    "meta": {
+      "pool_unique": 40,
+      "top_n": 10,
+      "top_quota": 10,
+      "strata_n": 2,
+      "explore_n": 2,
+      "picked": 12,
+      "top_funding_selected": 10,
+      "top_funding_target": 10,
+      "top_funding_coverage": 1.0,
+      "strata_bands_covered": 2,
+      "strata_bands_target": 2,
+      "explore_selected": 2,
+      "explore_candidates": 30,
+      "max_total_budget": 12
+    }
+  },
+  "delta": {
+    "selected_per_cycle": 2,
+    "http_requests_est_pct": 19.05,
+    "selection_ms_delta": 0.8859,
+    "high_value_outside_captured_8cycles_delta": 3
+  }
+}

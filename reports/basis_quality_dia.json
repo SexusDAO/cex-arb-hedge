@@ -1,0 +1,603 @@
+{
+  "module": "research.basis_quality",
+  "independent_of_model_self_credibility": true,
+  "generated_ts": 1798203644.8484123,
+  "point_in_time_policy": {
+    "prediction": "只使用 prediction_ts 及之前的数据",
+    "evaluation": "仅 matured=True 且存在真实到期基差的预测进入 MAE/RMSE/Bias/Brier/Coverage",
+    "dedup_key": "combo + prediction_ts + horizon_h"
+  },
+  "total_records": 3605,
+  "unique_records": 3605,
+  "duplicate_records": 0,
+  "incomplete": true,
+  "notes": [
+    "未到期/缺少到期结果的可用预测 49 条，未参与准确率统计",
+    "历史数据或到期样本不完整，结果标记为 incomplete，覆盖率见字段"
+  ],
+  "overall": {
+    "records": 3605,
+    "available": 3441,
+    "matured": 3392,
+    "unavailable": 164,
+    "immature_or_missing_outcome": 49,
+    "mae_pct": 0.1427385,
+    "rmse_pct": 0.36318211,
+    "bias_pct": -0.00681721,
+    "bias_definition": "mean(predicted_change - realized_change); >0=高估有利变化",
+    "brier_score": 0.21736374,
+    "brier_count": 3392,
+    "calibration_error_ece": 0.0180017,
+    "calibration_bins": [
+      {
+        "bin": "0-10%",
+        "count": 1,
+        "mean_predicted_probability": 0.095952,
+        "observed_frequency": 0.0,
+        "abs_gap": 0.095952
+      },
+      {
+        "bin": "10-20%",
+        "count": 187,
+        "mean_predicted_probability": 0.155569,
+        "observed_frequency": 0.171123,
+        "abs_gap": 0.015554
+      },
+      {
+        "bin": "20-30%",
+        "count": 336,
+        "mean_predicted_probability": 0.250918,
+        "observed_frequency": 0.232143,
+        "abs_gap": 0.018775
+      },
+      {
+        "bin": "30-40%",
+        "count": 364,
+        "mean_predicted_probability": 0.366935,
+        "observed_frequency": 0.398352,
+        "abs_gap": 0.031416
+      },
+      {
+        "bin": "40-50%",
+        "count": 574,
+        "mean_predicted_probability": 0.443146,
+        "observed_frequency": 0.397213,
+        "abs_gap": 0.045933
+      },
+      {
+        "bin": "50-60%",
+        "count": 708,
+        "mean_predicted_probability": 0.561308,
+        "observed_frequency": 0.562147,
+        "abs_gap": 0.000839
+      },
+      {
+        "bin": "60-70%",
+        "count": 682,
+        "mean_predicted_probability": 0.638623,
+        "observed_frequency": 0.627566,
+        "abs_gap": 0.011057
+      },
+      {
+        "bin": "70-80%",
+        "count": 510,
+        "mean_predicted_probability": 0.740751,
+        "observed_frequency": 0.745098,
+        "abs_gap": 0.004347
+      },
+      {
+        "bin": "80-90%",
+        "count": 30,
+        "mean_predicted_probability": 0.813469,
+        "observed_frequency": 0.933333,
+        "abs_gap": 0.119864
+      }
+    ],
+    "coverage": 0.716392,
+    "coverage_count": 3392,
+    "coverage_nominal_interval_level": 0.8,
+    "accuracy": 0.072171,
+    "accuracy_note": "1 - MAE/mean|actual change|（仅辅助展示，不替代 MAE/RMSE）"
+  },
+  "by_horizon": {
+    "1h": {
+      "records": 721,
+      "available": 697,
+      "matured": 696,
+      "unavailable": 24,
+      "immature_or_missing_outcome": 1,
+      "mae_pct": 0.12355694,
+      "rmse_pct": 0.32591157,
+      "bias_pct": 0.00454363,
+      "bias_definition": "mean(predicted_change - realized_change); >0=高估有利变化",
+      "brier_score": 0.22359783,
+      "brier_count": 696,
+      "calibration_error_ece": 0.03389615,
+      "calibration_bins": [
+        {
+          "bin": "10-20%",
+          "count": 20,
+          "mean_predicted_probability": 0.167501,
+          "observed_frequency": 0.15,
+          "abs_gap": 0.017501
+        },
+        {
+          "bin": "20-30%",
+          "count": 83,
+          "mean_predicted_probability": 0.242847,
+          "observed_frequency": 0.204819,
+          "abs_gap": 0.038028
+        },
+        {
+          "bin": "30-40%",
+          "count": 76,
+          "mean_predicted_probability": 0.373058,
+          "observed_frequency": 0.342105,
+          "abs_gap": 0.030952
+        },
+        {
+          "bin": "40-50%",
+          "count": 142,
+          "mean_predicted_probability": 0.447399,
+          "observed_frequency": 0.401408,
+          "abs_gap": 0.045991
+        },
+        {
+          "bin": "50-60%",
+          "count": 218,
+          "mean_predicted_probability": 0.564325,
+          "observed_frequency": 0.545872,
+          "abs_gap": 0.018453
+        },
+        {
+          "bin": "60-70%",
+          "count": 98,
+          "mean_predicted_probability": 0.661484,
+          "observed_frequency": 0.693878,
+          "abs_gap": 0.032393
+        },
+        {
+          "bin": "70-80%",
+          "count": 59,
+          "mean_predicted_probability": 0.728898,
+          "observed_frequency": 0.661017,
+          "abs_gap": 0.067881
+        }
+      ],
+      "coverage": 0.739943,
+      "coverage_count": 696,
+      "coverage_nominal_interval_level": 0.8,
+      "accuracy": 0.064586,
+      "accuracy_note": "1 - MAE/mean|actual change|（仅辅助展示，不替代 MAE/RMSE）"
+    },
+    "4h": {
+      "records": 721,
+      "available": 694,
+      "matured": 690,
+      "unavailable": 27,
+      "immature_or_missing_outcome": 4,
+      "mae_pct": 0.13087159,
+      "rmse_pct": 0.34111163,
+      "bias_pct": 7.572e-05,
+      "bias_definition": "mean(predicted_change - realized_change); >0=高估有利变化",
+      "brier_score": 0.22380634,
+      "brier_count": 690,
+      "calibration_error_ece": 0.0261087,
+      "calibration_bins": [
+        {
+          "bin": "10-20%",
+          "count": 22,
+          "mean_predicted_probability": 0.178299,
+          "observed_frequency": 0.272727,
+          "abs_gap": 0.094428
+        },
+        {
+          "bin": "20-30%",
+          "count": 80,
+          "mean_predicted_probability": 0.246383,
+          "observed_frequency": 0.2625,
+          "abs_gap": 0.016117
+        },
+        {
+          "bin": "30-40%",
+          "count": 58,
+          "mean_predicted_probability": 0.372222,
+          "observed_frequency": 0.344828,
+          "abs_gap": 0.027395
+        },
+        {
+          "bin": "40-50%",
+          "count": 151,
+          "mean_predicted_probability": 0.440996,
+          "observed_frequency": 0.397351,
+          "abs_gap": 0.043645
+        },
+        {
+          "bin": "50-60%",
+          "count": 137,
+          "mean_predicted_probability": 0.566655,
+          "observed_frequency": 0.540146,
+          "abs_gap": 0.026509
+        },
+        {
+          "bin": "60-70%",
+          "count": 135,
+          "mean_predicted_probability": 0.64374,
+          "observed_frequency": 0.637037,
+          "abs_gap": 0.006703
+        },
+        {
+          "bin": "70-80%",
+          "count": 103,
+          "mean_predicted_probability": 0.729818,
+          "observed_frequency": 0.718447,
+          "abs_gap": 0.011371
+        },
+        {
+          "bin": "80-90%",
+          "count": 4,
+          "mean_predicted_probability": 0.809728,
+          "observed_frequency": 1.0,
+          "abs_gap": 0.190272
+        }
+      ],
+      "coverage": 0.74058,
+      "coverage_count": 690,
+      "coverage_nominal_interval_level": 0.8,
+      "accuracy": 0.069042,
+      "accuracy_note": "1 - MAE/mean|actual change|（仅辅助展示，不替代 MAE/RMSE）"
+    },
+    "8h": {
+      "records": 721,
+      "available": 690,
+      "matured": 682,
+      "unavailable": 31,
+      "immature_or_missing_outcome": 8,
+      "mae_pct": 0.14149832,
+      "rmse_pct": 0.35040716,
+      "bias_pct": -0.00678769,
+      "bias_definition": "mean(predicted_change - realized_change); >0=高估有利变化",
+      "brier_score": 0.21855939,
+      "brier_count": 682,
+      "calibration_error_ece": 0.0397046,
+      "calibration_bins": [
+        {
+          "bin": "10-20%",
+          "count": 24,
+          "mean_predicted_probability": 0.168125,
+          "observed_frequency": 0.166667,
+          "abs_gap": 0.001458
+        },
+        {
+          "bin": "20-30%",
+          "count": 85,
+          "mean_predicted_probability": 0.25399,
+          "observed_frequency": 0.211765,
+          "abs_gap": 0.042226
+        },
+        {
+          "bin": "30-40%",
+          "count": 37,
+          "mean_predicted_probability": 0.375772,
+          "observed_frequency": 0.486486,
+          "abs_gap": 0.110714
+        },
+        {
+          "bin": "40-50%",
+          "count": 145,
+          "mean_predicted_probability": 0.445434,
+          "observed_frequency": 0.413793,
+          "abs_gap": 0.031641
+        },
+        {
+          "bin": "50-60%",
+          "count": 136,
+          "mean_predicted_probability": 0.563743,
+          "observed_frequency": 0.625,
+          "abs_gap": 0.061257
+        },
+        {
+          "bin": "60-70%",
+          "count": 123,
+          "mean_predicted_probability": 0.62698,
+          "observed_frequency": 0.577236,
+          "abs_gap": 0.049744
+        },
+        {
+          "bin": "70-80%",
+          "count": 120,
+          "mean_predicted_probability": 0.749359,
+          "observed_frequency": 0.75,
+          "abs_gap": 0.000641
+        },
+        {
+          "bin": "80-90%",
+          "count": 12,
+          "mean_predicted_probability": 0.813038,
+          "observed_frequency": 0.833333,
+          "abs_gap": 0.020295
+        }
+      ],
+      "coverage": 0.70088,
+      "coverage_count": 682,
+      "coverage_nominal_interval_level": 0.8,
+      "accuracy": 0.076485,
+      "accuracy_note": "1 - MAE/mean|actual change|（仅辅助展示，不替代 MAE/RMSE）"
+    },
+    "12h": {
+      "records": 721,
+      "available": 686,
+      "matured": 674,
+      "unavailable": 35,
+      "immature_or_missing_outcome": 12,
+      "mae_pct": 0.15082168,
+      "rmse_pct": 0.37440838,
+      "bias_pct": -0.01232243,
+      "bias_definition": "mean(predicted_change - realized_change); >0=高估有利变化",
+      "brier_score": 0.21799825,
+      "brier_count": 674,
+      "calibration_error_ece": 0.04241024,
+      "calibration_bins": [
+        {
+          "bin": "10-20%",
+          "count": 24,
+          "mean_predicted_probability": 0.162201,
+          "observed_frequency": 0.25,
+          "abs_gap": 0.087799
+        },
+        {
+          "bin": "20-30%",
+          "count": 80,
+          "mean_predicted_probability": 0.26118,
+          "observed_frequency": 0.2625,
+          "abs_gap": 0.00132
+        },
+        {
+          "bin": "30-40%",
+          "count": 60,
+          "mean_predicted_probability": 0.369073,
+          "observed_frequency": 0.466667,
+          "abs_gap": 0.097594
+        },
+        {
+          "bin": "40-50%",
+          "count": 96,
+          "mean_predicted_probability": 0.434502,
+          "observed_frequency": 0.270833,
+          "abs_gap": 0.163669
+        },
+        {
+          "bin": "50-60%",
+          "count": 109,
+          "mean_predicted_probability": 0.542983,
+          "observed_frequency": 0.541284,
+          "abs_gap": 0.001699
+        },
+        {
+          "bin": "60-70%",
+          "count": 188,
+          "mean_predicted_probability": 0.634557,
+          "observed_frequency": 0.654255,
+          "abs_gap": 0.019698
+        },
+        {
+          "bin": "70-80%",
+          "count": 116,
+          "mean_predicted_probability": 0.73508,
+          "observed_frequency": 0.741379,
+          "abs_gap": 0.0063
+        },
+        {
+          "bin": "80-90%",
+          "count": 1,
+          "mean_predicted_probability": 0.81532,
+          "observed_frequency": 1.0,
+          "abs_gap": 0.18468
+        }
+      ],
+      "coverage": 0.700297,
+      "coverage_count": 674,
+      "coverage_nominal_interval_level": 0.8,
+      "accuracy": 0.06384,
+      "accuracy_note": "1 - MAE/mean|actual change|（仅辅助展示，不替代 MAE/RMSE）"
+    },
+    "24h": {
+      "records": 721,
+      "available": 674,
+      "matured": 650,
+      "unavailable": 47,
+      "immature_or_missing_outcome": 24,
+      "mae_pct": 0.16879429,
+      "rmse_pct": 0.42057235,
+      "bias_pct": -0.02062164,
+      "bias_definition": "mean(predicted_change - realized_change); >0=高估有利变化",
+      "brier_score": 0.20193693,
+      "brier_count": 650,
+      "calibration_error_ece": 0.04756174,
+      "calibration_bins": [
+        {
+          "bin": "0-10%",
+          "count": 1,
+          "mean_predicted_probability": 0.095952,
+          "observed_frequency": 0.0,
+          "abs_gap": 0.095952
+        },
+        {
+          "bin": "10-20%",
+          "count": 97,
+          "mean_predicted_probability": 0.143207,
+          "observed_frequency": 0.134021,
+          "abs_gap": 0.009186
+        },
+        {
+          "bin": "20-30%",
+          "count": 8,
+          "mean_predicted_probability": 0.244747,
+          "observed_frequency": 0.125,
+          "abs_gap": 0.119747
+        },
+        {
+          "bin": "30-40%",
+          "count": 133,
+          "mean_predicted_probability": 0.357708,
+          "observed_frequency": 0.398496,
+          "abs_gap": 0.040788
+        },
+        {
+          "bin": "40-50%",
+          "count": 40,
+          "mean_predicted_probability": 0.448612,
+          "observed_frequency": 0.625,
+          "abs_gap": 0.176388
+        },
+        {
+          "bin": "50-60%",
+          "count": 108,
+          "mean_predicted_probability": 0.563866,
+          "observed_frequency": 0.564815,
+          "abs_gap": 0.000948
+        },
+        {
+          "bin": "60-70%",
+          "count": 138,
+          "mean_predicted_probability": 0.633299,
+          "observed_frequency": 0.57971,
+          "abs_gap": 0.053588
+        },
+        {
+          "bin": "70-80%",
+          "count": 112,
+          "mean_predicted_probability": 0.7537,
+          "observed_frequency": 0.8125,
+          "abs_gap": 0.0588
+        },
+        {
+          "bin": "80-90%",
+          "count": 13,
+          "mean_predicted_probability": 0.814876,
+          "observed_frequency": 1.0,
+          "abs_gap": 0.185124
+        }
+      ],
+      "coverage": 0.698462,
+      "coverage_count": 650,
+      "coverage_nominal_interval_level": 0.8,
+      "accuracy": 0.084309,
+      "accuracy_note": "1 - MAE/mean|actual change|（仅辅助展示，不替代 MAE/RMSE）"
+    }
+  },
+  "by_combo": {
+    "DIA|bybit:diausdt|binance:diausdt": {
+      "records": 3605,
+      "available": 3441,
+      "matured": 3392,
+      "unavailable": 164,
+      "immature_or_missing_outcome": 49,
+      "mae_pct": 0.1427385,
+      "rmse_pct": 0.36318211,
+      "bias_pct": -0.00681721,
+      "bias_definition": "mean(predicted_change - realized_change); >0=高估有利变化",
+      "brier_score": 0.21736374,
+      "brier_count": 3392,
+      "calibration_error_ece": 0.0180017,
+      "calibration_bins": [
+        {
+          "bin": "0-10%",
+          "count": 1,
+          "mean_predicted_probability": 0.095952,
+          "observed_frequency": 0.0,
+          "abs_gap": 0.095952
+        },
+        {
+          "bin": "10-20%",
+          "count": 187,
+          "mean_predicted_probability": 0.155569,
+          "observed_frequency": 0.171123,
+          "abs_gap": 0.015554
+        },
+        {
+          "bin": "20-30%",
+          "count": 336,
+          "mean_predicted_probability": 0.250918,
+          "observed_frequency": 0.232143,
+          "abs_gap": 0.018775
+        },
+        {
+          "bin": "30-40%",
+          "count": 364,
+          "mean_predicted_probability": 0.366935,
+          "observed_frequency": 0.398352,
+          "abs_gap": 0.031416
+        },
+        {
+          "bin": "40-50%",
+          "count": 574,
+          "mean_predicted_probability": 0.443146,
+          "observed_frequency": 0.397213,
+          "abs_gap": 0.045933
+        },
+        {
+          "bin": "50-60%",
+          "count": 708,
+          "mean_predicted_probability": 0.561308,
+          "observed_frequency": 0.562147,
+          "abs_gap": 0.000839
+        },
+        {
+          "bin": "60-70%",
+          "count": 682,
+          "mean_predicted_probability": 0.638623,
+          "observed_frequency": 0.627566,
+          "abs_gap": 0.011057
+        },
+        {
+          "bin": "70-80%",
+          "count": 510,
+          "mean_predicted_probability": 0.740751,
+          "observed_frequency": 0.745098,
+          "abs_gap": 0.004347
+        },
+        {
+          "bin": "80-90%",
+          "count": 30,
+          "mean_predicted_probability": 0.813469,
+          "observed_frequency": 0.933333,
+          "abs_gap": 0.119864
+        }
+      ],
+      "coverage": 0.716392,
+      "coverage_count": 3392,
+      "coverage_nominal_interval_level": 0.8,
+      "accuracy": 0.072171,
+      "accuracy_note": "1 - MAE/mean|actual change|（仅辅助展示，不替代 MAE/RMSE）"
+    }
+  },
+  "history_groups": [
+    {
+      "combo": "DIA|bybit:diausdt|binance:diausdt",
+      "points": 721,
+      "start_ts": 1795597200.0,
+      "end_ts": 1798192317.224,
+      "expected_hourly_bars": 722,
+      "data_coverage": 0.998615,
+      "predictions_generated": 3605
+    }
+  ],
+  "history_files": [
+    "data/basis_history/basis_36c40cf307011ea94e23362a.jsonl"
+  ],
+  "evaluation_config": {
+    "lookback_days": 30.0,
+    "bar_seconds": 3600.0,
+    "min_samples": 24,
+    "min_cond_samples": 8,
+    "horizons_h": [
+      1.0,
+      4.0,
+      8.0,
+      12.0,
+      24.0
+    ],
+    "step_s": 3600.0
+  }
+}

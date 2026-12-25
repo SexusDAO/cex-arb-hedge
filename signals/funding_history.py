@@ -180,7 +180,7 @@ class FundingHistoryProvider:
             raise RuntimeError(f"bybit retCode={data.get('retCode')}: {data.get('retMsg')}")
         rows = ((data.get("result") or {}) if isinstance(data, dict) else {}).get("list") or []
         return self._rows(rows, rate_keys=("fundingRate",),
-                          ts_keys=("fundingTimestamp", "fundingTime", "timestamp"))
+                          ts_keys=("fundingRateTimestamp", "fundingTimestamp", "fundingTime", "timestamp"))
 
     def _fetch_gate(self, symbol: str, limit: int) -> list[tuple[float, float]]:
         data = self._get("https://api.gateio.ws/api/v4/futures/usdt/funding_rate",

@@ -286,6 +286,7 @@ class Action:
     hold_funding_usd: float | None = None        # 继续持有旧仓的未来资金费收益 USD
     hold_exit_cost_usd: float | None = None      # 继续持有旧仓到窗口末的退出成本 USD
     fallback_candidates: list[Opportunity] = field(default_factory=list)  # 轮换备选（按净时薪降序）
+    basis_meta: dict = field(default_factory=dict)  # 本次决策的周期/预测有效期/插值元数据
 
 
 class RotationPolicy:
@@ -420,10 +421,49 @@ class RotationPolicy:
             "horizon_weights": self.basis_horizon_weights,
         }
 
-    def basis_decision_horizon(self, horizon_h: float | None = None) -> tuple[str, float]:
-        """策略实际持有周期对应的预测窗口（1/4/8/12/24h 中最接近者）。"""
+    def basis_validity_config(self) -> dict:
+        return {
+            "min_valid_s": float(getattr(settings, "BASIS_PRED_VALID_MIN_S", 300.0)),
+            "max_valid_s": float(getattr(settings, "BASIS_PRED_VALID_MAX_S", 7200.0)),
+            "valid_bar_mult": float(getattr(settings, "BASIS_PRED_VALID_BAR_MULT", 2.0)),
+            "valid_poll_cycles": float(getattr(settings, "BASIS_PRED_VALID_POLL_CYCLES", 5.0)),
+            "valid_horizon_frac": float(getattr(settings, "BASIS_PRED_VALID_HORIZON_FRAC", 0.5)),
+            "decay_factor_floor": float(getattr(settings, "BASIS_PRED_DECAY_FACTOR_FLOOR", 0.25)),
+        }
+
+    def basis_decision_plan(self, horizon_h: float | None = None,
+                            validation: dict[str, Any] | None = None) -> dict:
         h = self.horizon_h if horizon_h is None else float(horizon_h)
-        return B.decision_horizon(h) or ("24h", 24.0)
+        return B.decision_horizon_plan(
+            h, validation=validation,
+            allow_interpolation=bool(getattr(settings, "BASIS_HORIZON_INTERP_ENABLED", True)),
+        )
+
+    def basis_decision_horizon(self, horizon_h: float | None = None,
+                               validation: dict[str, Any] | None = None) -> tuple[str, float]:
+        """策略实际持有周期对应的预测窗口（精确 / 历史验证插值 / 较短回退）。"""
+        h = self.horizon_h if horizon_h is None else float(horizon_h)
+        plan = self.basis_decision_plan(h, validation=validation)
+        if plan.get("available"):
+            return str(plan.get("horizon_key")), float(plan.get("adopted_horizon_h"))
+        return (f"{h:g}h", h)
+
+    def basis_horizon_weight(self, plan: dict[str, Any]) -> float:
+        weights = self.basis_horizon_weights
+        if not isinstance(plan, dict) or not plan.get("available"):
+            return 0.0
+        used = list(plan.get("horizons_used") or [])
+        if plan.get("method") == "exact" and used:
+            return float(weights.get(float(used[0]), B.HORIZON_WEIGHTS_DEFAULT.get(float(used[0]), 0.5)))
+        if plan.get("method") == "validated_linear_interpolation" and len(used) == 2:
+            w = plan.get("weights") or {}
+            k1, k2 = B._horizon_key(used[0]), B._horizon_key(used[1])
+            w1, w2 = float(w.get(k1, 0.5)), float(w.get(k2, 0.5))
+            return (w1 * float(weights.get(float(used[0]), B.HORIZON_WEIGHTS_DEFAULT.get(float(used[0]), 0.5)))
+                    + w2 * float(weights.get(float(used[1]), B.HORIZON_WEIGHTS_DEFAULT.get(float(used[1]), 0.5))))
+        if used:
+            return float(weights.get(float(used[0]), B.HORIZON_WEIGHTS_DEFAULT.get(float(used[0]), 0.5)))
+        return 0.0
 
     def _basis_applies(self, mode: str) -> bool:
         if not self.basis_decision_enabled:
@@ -447,21 +487,57 @@ class RotationPolicy:
             return usd * n / base_n
         return usd
 
-    def candidate_basis_decision(self, opp: Opportunity) -> dict | None:
-        """候选在决策前由引擎挂载的保守基差决策；周期不一致/未挂载返回 None（安全退化）。"""
+    @staticmethod
+    def _basis_decision_meta(d: Any) -> dict:
+        if not isinstance(d, dict):
+            return {}
+        plan = d.get("prediction_plan") if isinstance(d.get("prediction_plan"), dict) else {}
+        return {
+            "target_horizon_h": d.get("target_horizon_h", d.get("horizon_h")),
+            "prediction_horizon_key": d.get("prediction_horizon_key", d.get("horizon_key")),
+            "prediction_horizon_h": d.get("prediction_horizon_h", d.get("horizon_h")),
+            "prediction_horizons_used": list(d.get("prediction_horizons_used") or
+                                             plan.get("horizons_used") or []),
+            "prediction_weights": dict(d.get("prediction_weights") or plan.get("weights") or {}),
+            "interpolation": d.get("interpolation") or plan.get("interpolation") or "",
+            "prediction_as_of": d.get("prediction_as_of"),
+            "prediction_expires_at": d.get("prediction_expires_at"),
+            "prediction_age_s": d.get("prediction_age_s"),
+            "source_quote_ts": d.get("source_quote_ts"),
+            "prediction_stale_reason": str(d.get("prediction_stale_reason") or ""),
+        }
+
+    def candidate_basis_decision(self, opp: Opportunity, now: float | None = None) -> dict | None:
+        """候选在决策前由引擎挂载的保守基差决策；周期不一致/未挂载/已过期返回 None（安全退化）。"""
         if not self._basis_applies(getattr(opp, "mode", "funding") or "funding"):
             return None
         d = getattr(opp, "_basis_decision", None)
         if not isinstance(d, dict):
             return None
-        hk, _h = self.basis_decision_horizon()
-        if d.get("horizon_key") != hk:
-            return None
+        target_h = float(self.horizon_h)
+        d_target = B._finite(d.get("target_horizon_h"))
+        if d_target is not None:
+            if abs(d_target - target_h) > 1e-6:
+                return None
+        else:
+            hk, _h = self.basis_decision_horizon(target_h)
+            if d.get("horizon_key") != hk:
+                return None
+        # 候选若携带有效期元数据则按有效期校验；内存中刚挂载的旧测试/无元数据候选按新鲜处理
+        if now is not None and (d.get("prediction_as_of") is not None or d.get("prediction_expires_at") is not None):
+            v = B.validate_prediction_validity(
+                d, now=float(now), horizon_h=target_h,
+                bar_s=float(getattr(settings, "BASIS_BAR_MIN", 60.0)) * 60.0,
+                poll_interval_s=float(getattr(settings, "POLL_INTERVAL", 60.0)),
+                config=self.basis_validity_config(),
+            )
+            if not v.get("valid"):
+                return None
         return d
 
-    def candidate_basis_pct(self, opp: Opportunity) -> float:
+    def candidate_basis_pct(self, opp: Opportunity, now: float | None = None) -> float:
         """候选保守基差预期收益（% of 单腿名义）；无可用预测/未启用 → 0（退化原模型）。"""
-        d = self.candidate_basis_decision(opp)
+        d = self.candidate_basis_decision(opp, now=now)
         if d is None:
             return 0.0
         base_n = float(d.get("notional_usd") or settings.per_leg_notional_usd() or 0.0)
@@ -469,26 +545,105 @@ class RotationPolicy:
             return 0.0
         return self._decision_usd(d, base_n) / base_n * 100.0
 
-    def candidate_basis_usd(self, opp: Opportunity, notional_usd: float | None = None) -> float:
-        d = self.candidate_basis_decision(opp)
+    def candidate_basis_usd(self, opp: Opportunity, notional_usd: float | None = None,
+                            now: float | None = None) -> float:
+        d = self.candidate_basis_decision(opp, now=now)
         if d is None:
             return 0.0
         n = float(notional_usd if notional_usd is not None else d.get("notional_usd") or 0.0)
         return self._decision_usd(d, n)
 
-    def position_basis_usd(self, pos: Position, horizon_h: float | None = None,
-                           notional_usd: float | None = None) -> float:
-        """持仓未来窗口的保守基差预期收益 USD（前瞻变化，不含已发生的历史浮盈）。"""
+    def _position_basis_status(self, pos: Position, horizon_h: float | None = None,
+                               notional_usd: float | None = None,
+                               now: float | None = None) -> dict:
+        target_h = self.horizon_h if horizon_h is None else float(horizon_h)
+        base = {
+            "enabled": bool(self.basis_decision_enabled), "valid": False, "reason": "",
+            "usd": 0.0, "meta": {},
+        }
         if not self.basis_decision_enabled:
-            return 0.0
+            base["reason"] = "basis_decision_disabled"
+            return base
         d = getattr(pos, "last_basis_decision", None)
-        if not isinstance(d, dict):
-            return 0.0
-        hk, _h = self.basis_decision_horizon(horizon_h)
-        if d.get("horizon_key") != hk:
-            return 0.0
+        if not isinstance(d, dict) or not d:
+            base["reason"] = "no_position_basis_decision"
+            return base
+        meta = self._basis_decision_meta(d)
+        base["meta"] = meta
+        d_target = B._finite(d.get("target_horizon_h"))
+        if d_target is not None:
+            if abs(d_target - target_h) > 1e-6:
+                base["reason"] = f"horizon_mismatch(target {target_h:g}h != decision {d_target:g}h)"
+                return base
+        else:
+            hk, _h = self.basis_decision_horizon(target_h)
+            if d.get("horizon_key") != hk:
+                base["reason"] = f"horizon_mismatch(target {target_h:g}h != decision {d.get('horizon_key')})"
+                return base
+        fallback_as_of = None
+        upd = B._finite(getattr(pos, "last_basis_update_ts", 0.0))
+        quote = B._finite(getattr(pos, "last_quote_ts", 0.0))
+        if upd is not None and upd > 0:
+            fallback_as_of = upd
+        elif quote is not None and quote > 0:
+            fallback_as_of = quote
+        ref_now = B._finite(now)
+        if ref_now is None:
+            ref_now = quote if (quote is not None and quote > 0) else (fallback_as_of or 0.0)
+        v = B.validate_prediction_validity(
+            d, now=float(ref_now), fallback_as_of=fallback_as_of, horizon_h=target_h,
+            bar_s=float(getattr(settings, "BASIS_BAR_MIN", 60.0)) * 60.0,
+            poll_interval_s=float(getattr(settings, "POLL_INTERVAL", 60.0)),
+            config=self.basis_validity_config(),
+        )
+        meta.update({
+            "prediction_as_of": v.get("prediction_as_of"),
+            "prediction_expires_at": v.get("prediction_expires_at"),
+            "prediction_age_s": v.get("prediction_age_s"),
+            "source_quote_ts": v.get("source_quote_ts"),
+            "prediction_stale_reason": str(v.get("prediction_stale_reason") or ""),
+        })
+        base["meta"] = meta
+        if not v.get("valid"):
+            base["reason"] = str(v.get("prediction_stale_reason") or "prediction_invalid")
+            return base
+        if not d.get("applied") or d.get("adjusted_expected_pnl_usd") is None:
+            base["reason"] = str(d.get("reason") or "prediction_not_applied")
+            return base
         n = float(pos.notional_usd or 0.0) if notional_usd is None else float(notional_usd)
-        return self._decision_usd(d, n)
+        usd = self._decision_usd(d, n)
+        base.update({"valid": True, "usd": usd, "reason": ""})
+        return base
+
+    def position_basis_usd(self, pos: Position, horizon_h: float | None = None,
+                           notional_usd: float | None = None,
+                           now: float | None = None) -> float:
+        """持仓未来窗口的保守基差预期收益 USD；过期/刷新失败/未应用 → 0（不自动平仓）。"""
+        st = self._position_basis_status(pos, horizon_h=horizon_h,
+                                         notional_usd=notional_usd, now=now)
+        return float(st.get("usd") or 0.0) if st.get("valid") else 0.0
+
+    def basis_action_meta(self, pos: Position | None, *, now: float | None = None,
+                          opp: Opportunity | None = None) -> dict:
+        meta: dict[str, Any] = {}
+        if pos is not None:
+            st = self._position_basis_status(pos, now=now)
+            meta.update(st.get("meta") or {})
+            meta["hold_basis_valid"] = bool(st.get("valid"))
+            meta["hold_basis_usd"] = round(float(st.get("usd") or 0.0), 6)
+            meta["hold_basis_status_reason"] = str(st.get("reason") or "")
+        if opp is not None:
+            d = getattr(opp, "_basis_decision", None)
+            cm = self._basis_decision_meta(d)
+            meta["switch_basis"] = cm
+            if "target_horizon_h" not in meta and cm.get("target_horizon_h") is not None:
+                meta.update({k: cm.get(k) for k in ("target_horizon_h", "prediction_horizon_key",
+                                                    "prediction_horizon_h", "prediction_horizons_used",
+                                                    "prediction_weights", "interpolation",
+                                                    "prediction_as_of", "prediction_expires_at",
+                                                    "prediction_age_s", "source_quote_ts",
+                                                    "prediction_stale_reason")})
+        return meta
 
     def switch_cost_pct(self, pos: Position, cand: Opportunity) -> float:
         # 持有旧仓到 horizon 也要付旧仓平仓费；切换的增量成本 = 新候选的完整开+平成本
@@ -544,19 +699,20 @@ class RotationPolicy:
     def basis_warn_active(pos: Position, now: float) -> bool:
         return float(getattr(pos, "basis_warn_until", 0.0) or 0.0) > now
 
-    def hold_window_usd(self, pos: Position, horizon_h: float | None = None) -> float:
+    def hold_window_usd(self, pos: Position, horizon_h: float | None = None,
+                        now: float | None = None) -> float:
         """继续持有旧仓到共同未来窗口末的预期净收益 USD：
-        未来资金费收益 + 未来基差变化收益（保守） − 未来退出成本。
+        未来资金费收益 + 未来基差变化收益（保守，仅有效预测） − 未来退出成本。
         已发生的历史浮盈/浮亏与已支付的开仓手续费属于沉没项，不重复计入。"""
         h = self.horizon_h if horizon_h is None else float(horizon_h)
         notional = float(pos.notional_usd or 0.0)
         funding = self.current_funding_hourly_usd(pos) * h
-        basis = self.position_basis_usd(pos, h, notional)
+        basis = self.position_basis_usd(pos, h, notional, now=now)
         exit_cost = notional * self.exit_cost_pct(pos) / 100.0
         return funding + basis - exit_cost
 
     def switch_window_usd(self, pos: Position, cand: Opportunity,
-                          horizon_h: float | None = None) -> float:
+                          horizon_h: float | None = None, now: float | None = None) -> float:
         """轮换候选到共同未来窗口末的预期净收益 USD；无效候选返回 -inf。
 
         资费候选：新仓未来资金费 + 新仓保守基差预测收益 − 新仓开仓成本 − 新仓未来平仓成本。
@@ -578,7 +734,7 @@ class RotationPolicy:
                 val = net / 100.0 * notional
             return val if math.isfinite(val) else float("-inf")
         same_window = abs(h - self.horizon_h) <= 1e-9
-        basis_pct = self.candidate_basis_pct(cand) if same_window else 0.0
+        basis_pct = self.candidate_basis_pct(cand, now=now) if same_window else 0.0
         if cand.mode == "price":
             net_pct = (float(cand.price_gap_pct or 0.0) * self.price_spread_haircut
                        + horizon_yield_pct(cand.gap_8h_pct, h)
@@ -589,9 +745,9 @@ class RotationPolicy:
         return net_pct / 100.0 * notional
 
     def rotate_advantage_usd(self, pos: Position, cand: Opportunity,
-                             hold_usd: float | None = None) -> float:
-        hold = self.hold_window_usd(pos) if hold_usd is None else float(hold_usd)
-        sw = self.switch_window_usd(pos, cand)
+                             hold_usd: float | None = None, now: float | None = None) -> float:
+        hold = self.hold_window_usd(pos, now=now) if hold_usd is None else float(hold_usd)
+        sw = self.switch_window_usd(pos, cand, now=now)
         if not math.isfinite(sw):
             return float("-inf")
         return sw - hold
@@ -617,13 +773,13 @@ class RotationPolicy:
             "min_advantage_usd": round(min_adv, 6),
         }
 
-    def net_horizon_pct(self, opp: Opportunity) -> float:
+    def net_horizon_pct(self, opp: Opportunity, now: float | None = None) -> float:
         """持有 horizon_h 的风险调整后预期净收益（%）：
         资费收益 − 往返交易成本（开+平手续费与滑点）+ 保守基差预测收益。
         基差预测不可用/未启用时该项为 0，安全退化为原资金费收益模型。"""
         return (horizon_yield_pct(opp.gap_8h_pct, self.horizon_h)
                 - self.roundtrip_cost_pct(opp)
-                + self.candidate_basis_pct(opp))
+                + self.candidate_basis_pct(opp, now=now))
 
     # ---------------- 价差收敛模型（4h 历史 K 线估计） ----------------
     def price_conv_hours(self, opp: Opportunity) -> float | None:
@@ -856,7 +1012,7 @@ class RotationPolicy:
             for c in pool:
                 if coin_blocked(pos, c.coin):
                     continue
-                adv = self.rotate_advantage_usd(pos, c)
+                adv = self.rotate_advantage_usd(pos, c, now=now)
                 if math.isfinite(adv):
                     scored.append((adv, c))
             scored.sort(key=lambda x: x[0], reverse=True)
@@ -954,7 +1110,7 @@ class RotationPolicy:
                     # 候选按共同窗口净收益（同口径 = horizon 净期望 USD）择优，年化仅展示
                     conv_ranked = ranked_by_advantage(pos, funding_cands)
                     best = conv_ranked[0][1] if conv_ranked else None
-                    arb_val = (self.switch_window_usd(pos, best)
+                    arb_val = (self.switch_window_usd(pos, best, now=now)
                                if best is not None else None)
                     if arb_val is not None and not math.isfinite(arb_val):
                         arb_val = None
@@ -1018,7 +1174,7 @@ class RotationPolicy:
                             fallbacks = [c for _, c in conv_ranked[1:]
                                          if opportunity_identity(c) != best_id
                                          and self._meaningful_advantage(
-                                             self.switch_window_usd(pos, c) - hold_val, min_adv)]
+                                             self.switch_window_usd(pos, c, now=now) - hold_val, min_adv)]
                             actions.append(Action(
                                 "ROTATE", position_id=pos.id, coin=pos.coin, candidate=best,
                                 fallback_candidates=fallbacks,
@@ -1168,7 +1324,7 @@ class RotationPolicy:
                 continue
 
             cur_hourly = self.current_funding_hourly_usd(pos)
-            hold_usd = self.hold_window_usd(pos)
+            hold_usd = self.hold_window_usd(pos, now=now)
             # 资费仓轮换按共同窗口增量净收益 USD 统一择优（年化仅展示）
             rotate_ranked = ranked_by_advantage(pos, cands)
             best = rotate_ranked[0][1] if rotate_ranked else None
@@ -1182,17 +1338,18 @@ class RotationPolicy:
             gain = self.gain_pct(pos, best)
             cost = self.switch_cost_pct(pos, best)
             best_hourly = self.expected_hourly_net_usd(best, pos.notional_usd)
-            switch_usd = self.switch_window_usd(pos, best)
+            switch_usd = self.switch_window_usd(pos, best, now=now)
             adv = switch_usd - hold_usd if math.isfinite(switch_usd) else float("-inf")
             min_adv = self.min_rotate_advantage_usd(pos)
             win_fields = dict(
                 current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
                 hold_window_h=self.horizon_h, hold_window_usd=round(hold_usd, 6),
                 switch_window_usd=(round(switch_usd, 6) if math.isfinite(switch_usd) else None),
-                hold_basis_usd=round(self.position_basis_usd(pos), 6),
-                switch_basis_usd=round(self.candidate_basis_usd(best, pos.notional_usd), 6),
+                hold_basis_usd=round(self.position_basis_usd(pos, now=now), 6),
+                switch_basis_usd=round(self.candidate_basis_usd(best, pos.notional_usd, now=now), 6),
                 hold_funding_usd=round(cur_hourly * self.horizon_h, 6),
                 hold_exit_cost_usd=round(float(pos.notional_usd or 0.0) * self.exit_cost_pct(pos) / 100.0, 6),
+                basis_meta=self.basis_action_meta(pos, now=now, opp=best),
                 **self._adv_fields(adv, pos.notional_usd, min_adv),
             )
             best_desc = (f"更优年化 {best.coin}[价差]：市场净时薪 ${best_hourly:.4f}/h"
@@ -1285,7 +1442,7 @@ class RotationPolicy:
                     period_txt = f"净收益 {self.expected_net_pct(cand):+.3f}% 年化 {self.annualized_net_pct(cand):,.0f}%"
                 else:
                     if cand.mode == "funding":
-                        bd = self.candidate_basis_decision(cand) or {}
+                        bd = self.candidate_basis_decision(cand, now=now) or {}
                         if bd.get("available") and bd.get("applied"):
                             basis_txt = (f"，基差预测 {bd.get('adjusted_expected_pnl_usd'):+.4f} USD"
                                          f"（原始 {bd.get('raw_expected_pnl_usd')}，可信度 "
@@ -1300,6 +1457,7 @@ class RotationPolicy:
                     period_txt = f"{self.horizon_h:g}h 净期望 {self.expected_net_pct(cand):+.3f}%"
                 actions.append(Action(
                     "OPEN", coin=cand.coin, candidate=cand,
+                    basis_meta=self.basis_action_meta(None, now=now, opp=cand),
                     reason=(f"仓位空余，开最优候选[{mode_txt}]（费率差 {cand.gap_8h_pct:+.4f}%/8h，"
                             f"APR {cand.apr_pct:,.0f}%{spread_txt}，{period_txt}）"),
                 ))

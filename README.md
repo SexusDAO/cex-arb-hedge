@@ -63,6 +63,11 @@ test_maintenance.py         维护自检（结算窗口、启动对账、收益�
 test_optimizations.py       本轮优化自检（实时复验/深度、强对账、幂等单号/结果不明/查单恢复、五所查单撤单、盘口时间戳质量、单向告警、TTF，全离线）
 test_new_features.py        审查项 1/2/4/5/6/7/8 独立场景自检（多窗口统计/现金流/尖峰/数据质量/账本/状态机/离线回测，全离线）
 test_basis_model.py         基差收益模型 12 场景自检（对齐/三口径/预测/综合预期/归因/监控/不变项，全离线）
+test_basis_decision.py      基差预测收益接入决策 13 场景自检（保守折扣/风控保留/实际收益不重复）
+test_next_round_optimizations.py 下一轮优化 7 场景自检（Top N+探索/有效期/周期插值/口径/质量评估/策略对照/性能）
+research/basis_quality.py   独立基差预测质量评估（point-in-time 滚动预测、MAE/RMSE/Bias/Brier/Calibration/Coverage）
+research/bench_basis_selection.py 候选筛选优化前后覆盖率/请求量/耗时基准
+research/build_multi_real_dataset.py 真实公开行情多币种回测快照构建
 test_funding_rules.py       资费翻转/衰减规则自检（翻转当轮平仓或轮换、衰减先吃完一次资费再比较、旧开关回退、价差仓不变）
 test_workflow_maintenance.py 工作流维护自检（异常隔离/心跳/有限轮次自动维护/退出告警/--maintain-only/启动 stale 检查）
 testnet_probe.py            模拟盘联调探针（只打各所 testnet/demo：只读检查 + 可选最小下单往返）
@@ -88,6 +93,8 @@ python test_optimizations.py    # 本轮优化：实时复验与深度 / 启动�
 python test_new_features.py     # 审查项 1/2/4/5/6/7/8 全部场景（全离线）
 python test_new_features.py 8   # 单独跑第 8 项（可传任意子集：1 2 4 5 6 7 8）
 python test_basis_model.py      # 基差收益模型 12 场景（全离线）
+python test_basis_decision.py   # 基差预测收益接入决策 13 场景（全离线）
+python test_next_round_optimizations.py  # 下一轮优化 7 场景（全离线）
 python test_funding_rules.py    # 资费翻转/衰减退出规则（全离线）
 python test_workflow_maintenance.py  # 巡检维护/心跳/异常隔离/有限轮次自动维护（全离线）
 
@@ -113,6 +120,10 @@ python engine.py --no-log-file            # 不写 logs/engine_YYYYMMDD.log（�
 # 3.5) 离线回测（独立研究模块，不接实盘引擎；输入为点对点快照 JSON/JSONL）
 python -m research.backtest --input snaps.json --out out/result.json --min-hold-min 1000000000
 python -m research.backtest --input snaps.jsonl --strategies funding_only price_only --pretty
+# A/B/C/D 基差策略对照（funding_only / raw / conservative / conservative+expiry）
+python -m research.backtest --input reports/real_multi_snapshots.json --basis-compare --out reports/basis_strategy_backtest_real.json
+# 独立基差预测质量评估（真实历史）
+python -m research.basis_quality --history data/basis_history/xxx.jsonl --out reports/basis_quality.json --md reports/basis_quality.md
 
 # 4) 仅监听信号（不下单）
 python -m signals.listener --mode funding --interval 60 --iterations 0
@@ -352,6 +363,10 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 - **数据来源**：不本地保存全市场历史；仅在候选开仓前、实际开仓、持仓时按需向两腿交易所公开 1h K 线接口拉取最近 `BASIS_HISTORY_DAYS=30` 天历史，按时间戳对齐并归一化为可执行基差；同组合缓存复用（`BASIS_CACHE_S`），失败按 `BASIS_BACKFILL_RETRY_S` 重试；**ArtemonTools 不参与可执行/成交基差**。
 - **三口径**：观察基差 `observation_basis`、可执行基差 `executable_basis`（按盘口/滑点/费用可成交口径）、成交基差 `fill_basis`；基差身份 `basis_identity` 含两腿交易所/合约/乘数/数量对齐。
 - **预测与状态**：固定 1/4/8/12/24h 期限 `HORIZONS_H` 输出预测；统计样本不足标 `insufficient` 不输出预测值；基差状态 `FAVORABLE / NEUTRAL / ADVERSE / EXTREME_ADVERSE`，三情景（不变/收敛至0/顺向）与综合预期 `expected_net_pnl`；持仓监控 `position_basis_snapshot`、实际收益归因 `basis_pnl_attribution` / `directional_basis_pnl`。
+- **候选筛选（Top N + 有限探索）**：保留资金费 Top N 全部候选，额外 `BASIS_DECISION_EXPLORE_N`（默认 2）只从 Top N 之外选择，按资金费收益分层 + 饱和历史质量（覆盖/近因，不按样本量线性加权）+ 周期轮换；完整组合身份去重；总富化请求受预算与时间上限约束，基差不可用/超时/异常仅把该候选基差退化为 0，不影响原资金费候选可执行性。
+- **预测有效期**：`last_basis_decision` 保存 `prediction_as_of / prediction_expires_at / prediction_age_s / source_quote_ts / prediction_stale_reason`；有效期由预测周期、K 线/轮询更新频率与历史衰减半衰期动态计算；过期或刷新失败立即按 0 处理，不自动平仓、不影响独立实际风险巡检；重启加载旧状态不会复活过期预测。
+- **预测周期匹配**：`decision_horizon_plan` 精确命中 → exact；相邻周期仅通过严格因果历史线性验证才做时间插值（记录目标窗口/采用窗口/权重/方式），未通过回退较短周期，超出 1-24h 范围不提供正向加成。
+- **收益口径**：`raw_expected_basis_pnl_usd` 与 `adjusted_expected_basis_pnl_usd` 严格分离；`expected_trading_cost_usd = expected_fees_usd + expected_slippage_usd`；平仓账本记录 `realized_basis_pnl_usd`（归因，不重复加入总收益）/`realized_funding_pnl_usd`/`realized_fee_usd`/`unrealized_pnl_usd`。
 - **实时留痕**：仅实际开仓/持仓组合按 `BASIS_LIVE_RECORD_INTERVAL_S` 记录观察点并写账本关联 `trade_id`（`BASIS_*` 事件），历史落盘 `data/basis_history/`；所有新字段仅用于记录/展示/审计，**不改变候选排序与自动交易决策**。
 
 ### 风控闸
@@ -536,6 +551,8 @@ TRANSFER_FEE_USDT=0.5
 
 ### 8) 离线回测与收益归因（`research/backtest.py`）
 - **独立研究模块**：只依赖标准库，不导入引擎/执行器/信号/配置模块，不接入实盘引擎；CLI：`python -m research.backtest --input snaps.json --out result.json [--strategies ...] [--pretty]`。
+- **基差策略对照**：`--basis-compare` 在同一数据/资金/成本/执行假设下对比 A 仅资金费、B 原始基差预测（仅研究）、C 保守调整基差、D 保守基差+有效期；指标含净收益/回撤/胜率/盈亏比/平均持仓/交易/轮换/手续费/滑点/资金费/基差实际收益/预测误差/市场环境分组。快照可选 `basis` 字段（point-in-time 预测，必须 `as_of <= t`；D 要求 `expires_at > t`，过期按 0）。
+- **独立质量评估**：`research/basis_quality.py` 对历史预测保留预测时点/周期/当前基差/预期变化/有利概率/不利情景/可信度/样本数，到期后计算 MAE/RMSE/Bias/Brier/Calibration/Coverage、分周期与分组合；严格 point-in-time、未到期不参与统计、重复预测去重、历史不完整标 `incomplete`。
 - **输入**：标准化点对点快照 JSON（`{"snapshots":[...]}` 或数组）或 JSONL；每个快照含 `ts`、两腿盘口（`bid/ask`，可选 `bid_qty/ask_qty/depth_usd`）与各所各币资金费（`rate_pct/interval_h/next_ts`）、可选划转规则/余额；加载时校验排序、重复时间戳、非法 ts 并给出明确报错。
 - **四策略对比**：`funding_only`（只做资费套利）、`price_only`（只做价差收敛）、`funding_first_price_aux`（资费优先、价差辅助）、`unified_dynamic`（资费/价差统一竞争 + 动态轮换）；`compare_strategies` 输出排序、逐策略收益、交易数、归因与最优策略，`format_comparison` 打印对比表。
 - **防未来数据（point-in-time）**：`t` 时刻决策只使用 `≤ t` 的快照；实测验证篡改 `t` 之后的所有行情/费率不影响 `t` 的候选、决策与入场价；4h 收敛样本只使用过去数据；资金费结算只用结算时点前已知的费率/周期。

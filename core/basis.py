@@ -637,6 +637,8 @@ def _empty_prediction(
         "median_change_pct": None, "median_pnl_usd": None,
         "favorable_probability": None, "adverse_probability": None,
         "neutral_probability": None,
+        "interval_low_change_pct": None, "interval_high_change_pct": None,
+        "interval_level": None,
         "adverse_scenario_loss_usd": None,
         "sample_count": int(n_all), "historical_samples": int(n_all),
         "conditional_sample_count": int(n_cond),
@@ -731,6 +733,8 @@ def predict_basis(
         neutral_prob = max(0.0, 1.0 - fav_prob - adv_prob)
     stress_q = _weighted_quantile(values, weights, stress_quantile)
     stress_change = min(0.0, stress_q) if stress_q is not None else None
+    interval_low = _weighted_quantile(values, weights, 0.10)
+    interval_high = _weighted_quantile(values, weights, 0.90)
     conservative_change = min(0.0, exp_change) if exp_change is not None else None
     worst_observed = min(all_changes) if all_changes else None
 
@@ -803,6 +807,9 @@ def predict_basis(
         "favorable_probability": _round(fav_prob, 6),
         "adverse_probability": _round(adv_prob, 6),
         "neutral_probability": _round(neutral_prob, 6),
+        "interval_low_change_pct": _round(interval_low),
+        "interval_high_change_pct": _round(interval_high),
+        "interval_level": 0.80,
         "adverse_scenario_loss_usd": _round(adverse_loss, 6),
         "sample_count": n_all, "historical_samples": n_all,
         "conditional_sample_count": n_cond,
@@ -937,17 +944,441 @@ def parse_horizon_weights(raw: Any) -> dict[float, float]:
     return out
 
 
-def decision_horizon(horizon_h: Any, available_horizons: Sequence[float] = HORIZONS_H
-                     ) -> tuple[str, float] | None:
-    """按策略实际持有周期选择最接近的预测窗口（1/4/8/12/24h）。"""
+def estimate_decay_half_life_h(
+    points: Iterable[dict[str, Any]], *, now: float, bar_s: float = 3600.0,
+    lookback_days: float = 30.0, min_samples: int = 20,
+) -> float | None:
+    """用截至 now 的历史基差序列估计 AR(1) 信号半衰期（小时），用于预测有效期。"""
+    rows = resample_basis_points(points, bar_s, now)
+    cutoff = float(now) - min(float(lookback_days) * 86400.0, 7.0 * 86400.0)
+    xs = [float(r["basis_pct"]) for r in rows
+          if cutoff - 1e-6 <= float(r["bucket_ts"]) <= float(now) + 1e-6]
+    if len(xs) < max(4, int(min_samples)):
+        return None
+    x0, x1 = xs[:-1], xs[1:]
+    mx = sum(x0) / len(x0)
+    my = sum(x1) / len(x1)
+    var = sum((v - mx) ** 2 for v in x0)
+    if var <= 1e-18:
+        return None
+    phi = sum((a - mx) * (b - my) for a, b in zip(x0, x1)) / var
+    if not (0.0 < phi < 1.0):
+        return None
+    hl_h = (-math.log(2.0) / math.log(phi)) * (float(bar_s) / 3600.0)
+    if not math.isfinite(hl_h) or hl_h <= 0:
+        return None
+    return round(min(max(hl_h, 0.25), 24.0 * 30.0), 6)
+
+
+def horizon_scaling_validation(
+    points: Iterable[dict[str, Any]], *, now: float,
+    horizons: Sequence[float] = HORIZONS_H, bar_s: float = 3600.0,
+    lookback_days: float = 30.0, min_samples: int = 24,
+    ratio_tol: float = 0.35, min_corr: float = 0.2,
+) -> dict[str, Any]:
+    """严格因果验证相邻预测周期之间的基差变化是否近似线性（仅用 <= now 的前瞻结果）。"""
+    rows = resample_basis_points(points, bar_s, now)
+    cutoff = float(now) - float(lookback_days) * 86400.0
+    rows = [r for r in rows if float(r["bucket_ts"]) >= cutoff - 1e-6]
+    hs = sorted(float(h) for h in horizons if float(h) > 0)
+    out: dict[str, Any] = {
+        "method": "causal_forward_ratio_linearity", "as_of": round(float(now), 3),
+        "bar_seconds": float(bar_s), "lookback_days": float(lookback_days),
+        "min_samples": int(min_samples), "ratio_tolerance": float(ratio_tol),
+        "min_correlation": float(min_corr), "pairs": {},
+    }
+    for h1, h2 in zip(hs, hs[1:]):
+        o1 = {int(round(o["anchor_ts"])): float(o["change_pct"])
+              for o in _forward_outcomes(rows, h1 * 3600.0, bar_s, float(now))}
+        o2 = {int(round(o["anchor_ts"])): float(o["change_pct"])
+              for o in _forward_outcomes(rows, h2 * 3600.0, bar_s, float(now))}
+        common = sorted(set(o1) & set(o2))
+        n = len(common)
+        key = f"{_horizon_key(h1)}-{_horizon_key(h2)}"
+        rec: dict[str, Any] = {
+            "h1": h1, "h2": h2, "samples": n, "min_samples": int(min_samples),
+            "mean_change_h1_pct": None, "mean_change_h2_pct": None,
+            "ratio": None, "target_ratio": round(h2 / h1, 6),
+            "ratio_deviation": None, "correlation": None, "r2": None,
+            "validated": False, "reason": "insufficient_samples",
+        }
+        if n >= max(2, int(min_samples)):
+            x = [o1[t] for t in common]
+            y = [o2[t] for t in common]
+            mean1 = sum(x) / n
+            mean2 = sum(y) / n
+            sx = pstdev(x) if n > 1 else 0.0
+            sy = pstdev(y) if n > 1 else 0.0
+            corr = None
+            if sx <= 1e-12 and sy <= 1e-12:
+                # 两个窗口变化均为常数（例如完全线性趋势）：比例验证通过即视为线性，相关系数记 1
+                corr = 1.0
+            elif sx > 1e-12 and sy > 1e-12:
+                cov = sum((a - mean1) * (b - mean2) for a, b in zip(x, y)) / n
+                corr = cov / (sx * sy)
+            ratio = (mean2 / mean1) if abs(mean1) > 1e-12 else None
+            target = h2 / h1
+            dev = abs(ratio - target) / target if ratio is not None else None
+            same_sign = (mean1 * mean2 > 0) or (abs(mean1) <= 1e-12 and abs(mean2) <= 1e-12)
+            validated = bool(
+                ratio is not None and dev is not None and dev <= float(ratio_tol) + 1e-12
+                and same_sign and corr is not None and corr >= float(min_corr)
+            )
+            reasons: list[str] = []
+            if ratio is None:
+                reasons.append("mean_h1_near_zero")
+            elif dev is not None and dev > float(ratio_tol) + 1e-12:
+                reasons.append(f"ratio_deviation {dev:.3f} > {ratio_tol:g}")
+            if not same_sign:
+                reasons.append("mean_sign_inconsistent")
+            if corr is None or corr < float(min_corr):
+                reasons.append(f"correlation {corr if corr is not None else '—'} < {min_corr:g}")
+            rec.update({
+                "mean_change_h1_pct": _round(mean1, 6), "mean_change_h2_pct": _round(mean2, 6),
+                "ratio": _round(ratio, 6), "ratio_deviation": _round(dev, 6),
+                "correlation": _round(corr, 6),
+                "r2": _round(corr * corr, 6) if corr is not None else None,
+                "validated": validated, "reason": "" if validated else "; ".join(reasons),
+            })
+        out["pairs"][key] = rec
+    return out
+
+
+def decision_horizon_plan(
+    horizon_h: Any, available_horizons: Sequence[float] = HORIZONS_H, *,
+    validation: dict[str, Any] | None = None, allow_interpolation: bool = True,
+) -> dict[str, Any]:
+    """目标持有窗口 → 预测窗口计划（精确匹配 / 历史验证通过的时间插值 / 较短窗口回退 / 超范围）。
+
+    规则：
+      - 命中固定周期：exact；
+      - 落在相邻周期之间：仅当历史线性验证通过才做期望值时间插值；
+        未通过/无验证时只回退到较短周期（绝不把较长周期收益直接当较短窗口用）；
+      - 超出 [min,max] 有效范围：available=False、positive_allowed=False（不提供正向加成）。
+    """
     h = _finite(horizon_h)
+    base: dict[str, Any] = {
+        "target_horizon_h": h, "available": False, "positive_allowed": False,
+        "horizon_key": None, "adopted_horizon_h": None, "adopted_horizon_key": None,
+        "horizons_used": [], "weights": {}, "method": "unavailable",
+        "interpolation": "unavailable", "validation": None, "reason": "",
+    }
     if h is None or h <= 0:
-        return None
-    choices = [float(x) for x in available_horizons if float(x) > 0]
+        base["reason"] = "invalid_target_horizon"
+        return base
+    choices = sorted(float(x) for x in available_horizons if float(x) > 0)
     if not choices:
+        base["reason"] = "no_available_horizons"
+        return base
+    for c in choices:
+        if abs(c - h) <= 1e-6:
+            k = _horizon_key(c)
+            return {**base, "available": True, "positive_allowed": True,
+                    "horizon_key": k, "adopted_horizon_h": c, "adopted_horizon_key": k,
+                    "horizons_used": [c], "weights": {k: 1.0},
+                    "method": "exact", "interpolation": "exact", "reason": ""}
+    if h < choices[0] - 1e-9 or h > choices[-1] + 1e-9:
+        return {**base, "method": "out_of_range", "interpolation": "out_of_range",
+                "reason": (f"target_horizon_out_of_range({h:g}h outside "
+                           f"[{choices[0]:g}h, {choices[-1]:g}h])")}
+    h1 = max(c for c in choices if c < h - 1e-9)
+    h2 = min(c for c in choices if c > h + 1e-9)
+    k1, k2 = _horizon_key(h1), _horizon_key(h2)
+    pair_key = f"{k1}-{k2}"
+    entry = None
+    if isinstance(validation, dict):
+        entry = (validation.get("pairs") or {}).get(pair_key)
+    if allow_interpolation and isinstance(entry, dict) and entry.get("validated"):
+        w2 = (h - h1) / (h2 - h1)
+        w1 = 1.0 - w2
+        return {**base, "available": True, "positive_allowed": True,
+                "horizon_key": f"{k1}+{k2}", "adopted_horizon_h": h,
+                "adopted_horizon_key": f"{k1}+{k2}",
+                "horizons_used": [h1, h2],
+                "weights": {k1: _round(w1, 6), k2: _round(w2, 6)},
+                "method": "validated_linear_interpolation",
+                "interpolation": "validated_linear_interpolation",
+                "validation": entry, "reason": ""}
+    reason = ("interpolation_disabled" if not allow_interpolation
+              else ("interpolation_not_validated" if not (isinstance(entry, dict) and entry.get("validated"))
+                    else "interpolation_not_validated"))
+    return {**base, "available": True, "positive_allowed": True,
+            "horizon_key": k1, "adopted_horizon_h": h1, "adopted_horizon_key": k1,
+            "horizons_used": [h1], "weights": {k1: 1.0},
+            "method": "shorter_horizon_fallback",
+            "interpolation": "shorter_horizon_fallback",
+            "validation": entry, "reason": reason}
+
+
+def decision_horizon(horizon_h: Any, available_horizons: Sequence[float] = HORIZONS_H,
+                     validation: dict[str, Any] | None = None) -> tuple[str, float] | None:
+    """兼容旧接口：返回 (采用的预测窗口 key, 采用窗口小时)。"""
+    plan = decision_horizon_plan(horizon_h, available_horizons, validation=validation)
+    if not plan.get("available"):
         return None
-    best = min(choices, key=lambda x: (abs(x - h), x))
-    return _horizon_key(best), best
+    return str(plan["horizon_key"]), float(plan["adopted_horizon_h"])
+
+
+def _interp(a: Any, b: Any, w1: float, w2: float) -> float | None:
+    x, y = _finite(a), _finite(b)
+    if x is None or y is None:
+        return None
+    return x * w1 + y * w2
+
+
+def interpolated_prediction(preds: dict[str, Any], plan: dict[str, Any], *,
+                            horizon_weight: float | None = None) -> dict[str, Any]:
+    """按 decision_horizon_plan 取精确预测 / 验证插值 / 较短窗口回退，并附带决策元数据。"""
+    target = _finite(plan.get("target_horizon_h")) or 0.0
+    meta = {
+        "target_horizon_h": target,
+        "prediction_horizon_key": plan.get("horizon_key"),
+        "prediction_horizon_h": plan.get("adopted_horizon_h"),
+        "prediction_horizons_used": list(plan.get("horizons_used") or []),
+        "prediction_weights": dict(plan.get("weights") or {}),
+        "interpolation": plan.get("interpolation") or plan.get("method"),
+        "prediction_plan": {k: plan.get(k) for k in (
+            "method", "interpolation", "horizon_key", "adopted_horizon_h",
+            "horizons_used", "weights", "positive_allowed", "reason")},
+        "positive_allowed": bool(plan.get("positive_allowed", False)),
+    }
+    if horizon_weight is not None:
+        meta["horizon_weight"] = _round(horizon_weight, 6)
+    if not plan.get("available"):
+        empty = _empty_prediction(
+            horizon_h=target, status="out_of_range" if plan.get("method") == "out_of_range" else "unavailable",
+            reason=str(plan.get("reason") or "horizon_plan_unavailable"),
+            n_all=0, n_cond=0, now=plan.get("as_of"),
+        )
+        empty.update(meta)
+        return empty
+    method = plan.get("method")
+    if method == "exact" or method == "shorter_horizon_fallback":
+        key = str(plan.get("adopted_horizon_key") or plan.get("horizon_key"))
+        p = preds.get(key) if isinstance(preds, dict) else None
+        out = dict(p) if isinstance(p, dict) else _empty_prediction(
+            horizon_h=float(plan.get("adopted_horizon_h") or target),
+            status="insufficient", reason="prediction_missing", n_all=0, n_cond=0)
+        out.update(meta)
+        out["horizon_key"] = key
+        if horizon_weight is not None:
+            out["horizon_weight"] = _round(horizon_weight, 6)
+        return out
+    # validated linear interpolation between h1/h2
+    used = list(plan.get("horizons_used") or [])
+    if len(used) != 2 or not isinstance(preds, dict):
+        empty = _empty_prediction(horizon_h=target, status="insufficient",
+                                  reason="interpolation_component_missing", n_all=0, n_cond=0)
+        empty.update(meta)
+        return empty
+    k1, k2 = _horizon_key(used[0]), _horizon_key(used[1])
+    p1, p2 = preds.get(k1), preds.get(k2)
+    if not (isinstance(p1, dict) and isinstance(p2, dict)
+            and p1.get("available") and p2.get("available")):
+        empty = _empty_prediction(
+            horizon_h=target, status="insufficient", reason="interpolation_component_unavailable",
+            n_all=min(int((p1 or {}).get("sample_count") or 0), int((p2 or {}).get("sample_count") or 0)),
+            n_cond=min(int((p1 or {}).get("conditional_sample_count") or 0),
+                       int((p2 or {}).get("conditional_sample_count") or 0)),
+        )
+        empty.update(meta)
+        return empty
+    w = plan.get("weights") or {}
+    w1 = float(w.get(k1, 0.5))
+    w2 = float(w.get(k2, 0.5))
+    out = dict(p1)
+    num_keys = (
+        "expected_change_pct", "expected_spread_change", "expected_pnl_usd",
+        "median_change_pct", "median_spread_change", "median_pnl_usd",
+        "favorable_probability", "adverse_probability", "neutral_probability",
+        "adverse_scenario_loss_usd", "adverse_scenario_loss_vs_entry_usd",
+        "expected_exit_spread", "expected_pnl_vs_entry_usd", "median_pnl_vs_entry_usd",
+        "interval_low_change_pct", "interval_high_change_pct", "interval_level",
+        "current_basis_pct", "current_spread", "entry_spread",
+        "reference_price_long", "qty_base",
+    )
+    for key in num_keys:
+        v = _interp(p1.get(key), p2.get(key), w1, w2)
+        if v is not None:
+            out[key] = _round(v, 6) if key not in ("reference_price_long", "qty_base") else v
+    out["sample_count"] = min(int(p1.get("sample_count") or 0), int(p2.get("sample_count") or 0))
+    out["historical_samples"] = out["sample_count"]
+    out["conditional_sample_count"] = min(int(p1.get("conditional_sample_count") or 0),
+                                          int(p2.get("conditional_sample_count") or 0))
+    cs = _interp(p1.get("model_credibility_score"), p2.get("model_credibility_score"), w1, w2)
+    if cs is not None:
+        out["model_credibility_score"] = _round(cs, 6)
+        out["model_credibility"] = ("high" if cs >= 0.75 else "medium" if cs >= 0.50
+                                    else "low" if cs >= 0.25 else "very_low")
+    out["model_credibility_note"] = (
+        f"时间插值 {k1}({w1:.2f})+{k2}({w2:.2f})；"
+        f"原始可信度 {p1.get('model_credibility')}/{p2.get('model_credibility')}")
+    out["horizon_h"] = target
+    out["horizon_key"] = str(plan.get("horizon_key"))
+    out["available"] = True
+    out["status"] = "ok"
+    out["reason"] = ""
+    scenarios: dict[str, Any] = {}
+    for name in ("conservative", "normal", "median", "stress"):
+        s1 = ((p1.get("scenarios") or {}).get(name) or {})
+        s2 = ((p2.get("scenarios") or {}).get(name) or {})
+        sc = dict(s1)
+        for key in ("change_pct", "spread_change", "pnl_usd", "expected_exit_spread",
+                    "pnl_vs_entry_usd"):
+            v = _interp(s1.get(key), s2.get(key), w1, w2)
+            if v is not None:
+                sc[key] = _round(v, 6)
+        sc["note"] = f"时间插值({k1}×{w1:.2f}+{k2}×{w2:.2f})：" + str(s1.get("note") or "")
+        scenarios[name] = sc
+    out["scenarios"] = scenarios
+    model = dict(p1.get("model") or {})
+    model.update({
+        "method": "validated_linear_interpolation",
+        "interpolation": f"{k1}*{w1:.4f}+{k2}*{w2:.4f}",
+        "lookahead_free": True,
+        "components": [p1.get("model"), p2.get("model")],
+    })
+    out["model"] = model
+    out.update(meta)
+    out["horizon_h"] = target
+    out["horizon_key"] = str(plan.get("horizon_key"))
+    if horizon_weight is not None:
+        out["horizon_weight"] = _round(horizon_weight, 6)
+    return out
+
+
+def prediction_validity_seconds(
+    horizon_h: Any, *, bar_s: float = 3600.0, poll_interval_s: float = 60.0,
+    decay_half_life_h: float | None = None, config: dict[str, Any] | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """按预测周期、K线/轮询更新频率和历史衰减半衰期计算预测有效期（秒）。"""
+    cfg = dict(config or {})
+    min_s = max(30.0, float(cfg.get("min_valid_s", 300.0)))
+    max_s = max(min_s, float(cfg.get("max_valid_s", 7200.0)))
+    bar_mult = max(0.5, float(cfg.get("valid_bar_mult", 2.0)))
+    poll_cycles = max(1.0, float(cfg.get("valid_poll_cycles", 5.0)))
+    horizon_frac = max(0.05, min(1.0, float(cfg.get("valid_horizon_frac", 0.5))))
+    decay_floor = max(0.05, min(1.0, float(cfg.get("decay_factor_floor", 0.25))))
+    h = _finite(horizon_h)
+    horizon_s = max(0.0, (h or 0.0) * 3600.0)
+    poll_s = max(1.0, float(poll_interval_s or 60.0))
+    bar = max(60.0, float(bar_s or 3600.0))
+    if horizon_s <= 0:
+        return min_s, {"formula": "invalid_horizon_fallback_min", "min_s": min_s}
+    update_cap = max(bar * bar_mult, poll_s * poll_cycles)
+    horizon_cap = horizon_s * horizon_frac
+    base = min(horizon_cap, update_cap)
+    decay_factor = 1.0
+    if decay_half_life_h is not None:
+        try:
+            hl = float(decay_half_life_h)
+            if math.isfinite(hl) and hl > 0:
+                decay_factor = max(decay_floor, min(1.0, hl / max(h or 0.0, 1e-9)))
+        except (TypeError, ValueError):
+            pass
+    ttl = base * decay_factor
+    upper = min(max_s, horizon_s) if max_s > 0 else horizon_s
+    ttl = max(min_s, min(upper, ttl))
+    return round(ttl, 3), {
+        "formula": "clamp(min(horizon*horizon_frac, max(bar*bar_mult, poll*poll_cycles)) * decay_factor, min_valid_s, min(max_valid_s, horizon))",
+        "horizon_s": round(horizon_s, 3), "bar_s": round(bar, 3),
+        "poll_interval_s": round(poll_s, 3), "update_cap_s": round(update_cap, 3),
+        "horizon_cap_s": round(horizon_cap, 3), "base_s": round(base, 3),
+        "decay_half_life_h": _round(decay_half_life_h, 6),
+        "decay_factor": round(decay_factor, 6), "min_valid_s": min_s,
+        "max_valid_s": max_s, "ttl_s": ttl,
+    }
+
+
+def apply_prediction_validity(
+    decision: dict[str, Any], *, as_of: float, source_quote_ts: float | None,
+    horizon_h: float, now: float | None = None, ttl_s: float | None = None,
+    decay_half_life_h: float | None = None, bar_s: float = 3600.0,
+    poll_interval_s: float = 60.0, config: dict[str, Any] | None = None,
+    stale_reason: str = "",
+) -> dict[str, Any]:
+    """把 prediction_as_of / prediction_expires_at / prediction_age_s / source_quote_ts /
+    prediction_stale_reason 写入决策字典（返回新字典，不修改入参）。"""
+    out = dict(decision or {})
+    as_of_v = _finite(as_of)
+    quote_v = _finite(source_quote_ts)
+    if as_of_v is None:
+        as_of_v = quote_v
+    if as_of_v is None:
+        as_of_v = _finite(now) or 0.0
+    if quote_v is None:
+        quote_v = as_of_v
+    detail: dict[str, Any] = {}
+    if ttl_s is None:
+        ttl_s, detail = prediction_validity_seconds(
+            horizon_h, bar_s=bar_s, poll_interval_s=poll_interval_s,
+            decay_half_life_h=decay_half_life_h, config=config)
+    else:
+        ttl_s = max(0.0, float(ttl_s))
+        detail = {"ttl_s": ttl_s, "formula": "explicit"}
+    expires = float(as_of_v) + float(ttl_s)
+    ref_now = float(now) if _finite(now) is not None else float(as_of_v)
+    out.update({
+        "prediction_as_of": round(float(as_of_v), 3),
+        "prediction_expires_at": round(expires, 3),
+        "prediction_age_s": round(max(0.0, ref_now - float(as_of_v)), 3),
+        "source_quote_ts": round(float(quote_v), 3),
+        "prediction_stale_reason": str(stale_reason or ""),
+        "prediction_ttl_s": round(float(ttl_s), 3),
+        "prediction_validity_detail": detail,
+    })
+    return out
+
+
+def validate_prediction_validity(
+    decision: dict[str, Any] | None, *, now: float, fallback_as_of: float | None = None,
+    horizon_h: float | None = None, bar_s: float = 3600.0, poll_interval_s: float = 60.0,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """校验持久化/内存预测是否仍有效；过期、刷新失败、缺失元数据均返回 valid=False。"""
+    dec = decision if isinstance(decision, dict) else {}
+    now_v = _finite(now)
+    if now_v is None:
+        now_v = 0.0
+    as_of = _finite(dec.get("prediction_as_of"))
+    expires = _finite(dec.get("prediction_expires_at"))
+    quote_ts = _finite(dec.get("source_quote_ts"))
+    fallback = _finite(fallback_as_of)
+    h = _finite(horizon_h)
+    if h is None:
+        h = _finite(dec.get("target_horizon_h")) or _finite(dec.get("horizon_h"))
+    ttl_detail: dict[str, Any] = {}
+    if as_of is None and fallback is not None and fallback > 0:
+        as_of = fallback
+        if expires is None:
+            ttl, ttl_detail = prediction_validity_seconds(
+                h, bar_s=bar_s, poll_interval_s=poll_interval_s, config=config)
+            expires = as_of + ttl
+    if as_of is None:
+        return {"valid": False, "prediction_as_of": None,
+                "prediction_expires_at": round(expires, 3) if expires is not None else None,
+                "prediction_age_s": None,
+                "source_quote_ts": round(quote_ts, 3) if quote_ts is not None else None,
+                "prediction_stale_reason": str(dec.get("prediction_stale_reason") or "missing_validity_metadata"),
+                "prediction_ttl_s": None, "prediction_validity_detail": ttl_detail}
+    age = max(0.0, now_v - as_of)
+    if expires is None:
+        ttl, ttl_detail = prediction_validity_seconds(
+            h, bar_s=bar_s, poll_interval_s=poll_interval_s, config=config)
+        expires = as_of + ttl
+    stale = str(dec.get("prediction_stale_reason") or "")
+    if not stale and now_v > expires + 1e-6:
+        stale = f"prediction_expired(age {age:.1f}s > ttl {max(0.0, expires - as_of):.1f}s)"
+    return {
+        "valid": bool(not stale and now_v <= expires + 1e-6),
+        "prediction_as_of": round(as_of, 3),
+        "prediction_expires_at": round(expires, 3),
+        "prediction_age_s": round(age, 3),
+        "source_quote_ts": round(quote_ts, 3) if quote_ts is not None else None,
+        "prediction_stale_reason": stale,
+        "prediction_ttl_s": round(max(0.0, expires - as_of), 3),
+        "prediction_validity_detail": ttl_detail,
+    }
 
 
 def conservative_basis_expected_pnl(
@@ -958,6 +1389,7 @@ def conservative_basis_expected_pnl(
     reference_price_long: Any = None,
     std_pct: Any = None,
     horizon_h: Any = None,
+    horizon_weight: Any = None,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把历史基差预测转成「保守、可用于交易决策」的预期基差收益 USD。
@@ -994,7 +1426,8 @@ def conservative_basis_expected_pnl(
         "positive_part_usd": 0.0, "negative_part_usd": 0.0,
         "credibility": None, "credibility_score": None, "credibility_weight": 0.0,
         "favorable_probability": None, "min_fav_prob": min_fav_prob,
-        "horizon_weight": None, "tail_penalty_usd": 0.0, "vol_penalty_usd": 0.0,
+        "horizon_weight": None, "positive_allowed": True,
+        "tail_penalty_usd": 0.0, "vol_penalty_usd": 0.0,
         "sample_count": 0, "min_samples": min_samples,
         "formula": ("adjusted = positive_or_negative - tail_penalty - vol_penalty; "
                     "positive = raw * clip(cred_score^power, floor, 1) * horizon_weight "
@@ -1018,7 +1451,16 @@ def conservative_basis_expected_pnl(
     h = _finite(horizon_h)
     if h is None:
         h = _finite(pred.get("horizon_h"))
-    h_weight = weights.get(float(h), HORIZON_WEIGHTS_DEFAULT.get(float(h), 0.5)) if h else 0.5
+    explicit_hw = _finite(horizon_weight if horizon_weight is not None
+                          else cfg.get("horizon_weight"))
+    if explicit_hw is None:
+        explicit_hw = _finite(pred.get("horizon_weight"))
+    if explicit_hw is not None:
+        h_weight = max(0.0, min(1.0, explicit_hw))
+    else:
+        h_weight = weights.get(float(h), HORIZON_WEIGHTS_DEFAULT.get(float(h), 0.5)) if h else 0.5
+    positive_allowed = bool(pred.get("positive_allowed", True))
+    base["positive_allowed"] = positive_allowed
     tail_loss = max(0.0, _finite(pred.get("adverse_scenario_loss_usd")) or 0.0)
     tail_penalty = tail_mult * tail_loss
     sigma_usd = 0.0
@@ -1037,6 +1479,7 @@ def conservative_basis_expected_pnl(
         "horizon_h": h, "horizon_key": _horizon_key(h) if h else None,
         "horizon_weight": _round(h_weight, 6),
         "sample_count": samples, "min_samples": min_samples,
+        "positive_allowed": positive_allowed,
         "min_credibility": min_cred_label, "min_credibility_score": _round(min_cred_score, 6),
         "tail_penalty_usd": _round(tail_penalty, 6),
         "vol_penalty_usd": _round(vol_penalty, 6),
@@ -1054,6 +1497,8 @@ def conservative_basis_expected_pnl(
         return base
     # 正向收益：逐项门槛检查，任一不满足则正向加成 = 0（仍扣尾部/波动惩罚）
     gates: list[str] = []
+    if not positive_allowed:
+        gates.append("positive_bonus_blocked_by_horizon_plan")
     if samples < max(1, min_samples):
         gates.append(f"samples {samples} < {max(1, min_samples)}")
     if cred_score + 1e-12 < min_cred_score:
@@ -1190,6 +1635,18 @@ def position_basis_snapshot(
     state = classify_basis_state(
         current_basis_pct=cur_pct, entry_basis_pct=entry_basis_pct, stats=stats,
     )
+    try:
+        horizon_validation = horizon_scaling_validation(
+            pts, now=now, horizons=horizons, bar_s=bar_s, lookback_days=lookback_days,
+        )
+    except Exception:  # noqa: BLE001
+        horizon_validation = {"pairs": {}, "error": "validation_failed"}
+    try:
+        decay_half_life_h = estimate_decay_half_life_h(
+            pts, now=now, bar_s=bar_s, lookback_days=lookback_days,
+        )
+    except Exception:  # noqa: BLE001
+        decay_half_life_h = None
     return {
         "as_of": round(float(now), 3),
         "current": current,
@@ -1198,5 +1655,7 @@ def position_basis_snapshot(
         "state": state,
         "basis_state": state["state"],
         "insufficient": bool(stats.get("insufficient")),
-        "note": "第一阶段仅记录/展示/审计，不参与开仓、排序、轮换或强制平仓",
+        "horizon_validation": horizon_validation,
+        "signal_decay_half_life_h": decay_half_life_h,
+        "note": "仅记录/展示/审计，不直接触发平仓；保守预测收益参与候选排序/持仓/轮换",
     }

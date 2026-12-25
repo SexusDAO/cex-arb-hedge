@@ -1,0 +1,7 @@
+<frozen runpy>:130: RuntimeWarning: 'research.backtest' found in sys.modules after import of package 'research', but prior to execution of 'research.backtest'; this may result in unpredictable behaviour
+基差策略对照（A 仅资金费 / B 原始基差 / C 保守基差 / D 保守基差+有效期）：
+  funding_only                       净收益 $+0.7374 (+0.737% / 年化 +9.3%) 回撤 4.302% 胜率 50.0% 盈亏比 1.207789 平均持仓 1.50h 交易 4 轮换 0 手续费 $2.1123 滑点 $-0.8045 资金费 $+0.0000 基差 $+3.6542 预测MAE 0.72291948
+  funding_basis_raw                  净收益 $+0.7374 (+0.737% / 年化 +9.3%) 回撤 4.302% 胜率 50.0% 盈亏比 1.207789 平均持仓 1.50h 交易 4 轮换 0 手续费 $2.1123 滑点 $-0.8045 资金费 $+0.0000 基差 $+3.6542 预测MAE 0.73023212
+  funding_basis_conservative         净收益 $+0.7374 (+0.737% / 年化 +9.3%) 回撤 4.302% 胜率 50.0% 盈亏比 1.207789 平均持仓 1.50h 交易 4 轮换 0 手续费 $2.1123 滑点 $-0.8045 资金费 $+0.0000 基差 $+3.6542 预测MAE 0.73023212
+  funding_basis_conservative_expiry  净收益 $+0.7374 (+0.737% / 年化 +9.3%) 回撤 4.302% 胜率 50.0% 盈亏比 1.207789 平均持仓 1.50h 交易 4 轮换 0 手续费 $2.1123 滑点 $-0.8045 资金费 $+0.0000 基差 $+3.6542 预测MAE 0.73023212
+完整结果已写入：reports/basis_strategy_backtest_real.json

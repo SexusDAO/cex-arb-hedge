@@ -59,11 +59,21 @@ from pathlib import Path
 from typing import Any
 
 STRATEGIES = ("funding_only", "price_only", "funding_first_price_aux", "unified_dynamic")
+BASIS_STRATEGIES = (
+    "funding_only",
+    "funding_basis_raw",
+    "funding_basis_conservative",
+    "funding_basis_conservative_expiry",
+)
+ALL_STRATEGIES = STRATEGIES + tuple(s for s in BASIS_STRATEGIES if s not in STRATEGIES)
 STRATEGY_DESCRIPTIONS = {
     "funding_only": "只做资费套利",
     "price_only": "只做价差套利",
     "funding_first_price_aux": "资费为主、价差辅助",
     "unified_dynamic": "统一竞争、动态轮换",
+    "funding_basis_raw": "资金费 + 原始基差预测（仅研究对照）",
+    "funding_basis_conservative": "资金费 + 保守调整基差预测",
+    "funding_basis_conservative_expiry": "资金费 + 保守基差预测 + 预测有效期管理",
 }
 DEFAULT_TAKER_FEE_BPS = {
     "binance": 5.0, "bybit": 5.5, "gate": 7.5, "bitget": 6.0, "okx": 5.0, "bitunix": 6.0,
@@ -155,6 +165,10 @@ class Candidate:
     conv_note: str = ""
     qualifies: bool = False
     reject_reasons: list[str] = field(default_factory=list)
+    basis_raw_pct: float | None = None
+    basis_adjusted_pct: float | None = None
+    basis_applied_pct: float = 0.0
+    basis_signal: dict = field(default_factory=dict)
 
     @property
     def pair_key(self) -> tuple[str, str, str]:
@@ -186,6 +200,10 @@ class Candidate:
                 "reliability": self.conv_reliability, "note": self.conv_note,
             },
             "qualifies": self.qualifies, "reject_reasons": list(self.reject_reasons),
+            "basis_raw_pct": _round_opt(self.basis_raw_pct, 8),
+            "basis_adjusted_pct": _round_opt(self.basis_adjusted_pct, 8),
+            "basis_applied_pct": _round_opt(self.basis_applied_pct, 8),
+            "basis_signal": copy.deepcopy(self.basis_signal),
         }
 
 
@@ -245,6 +263,8 @@ class Position:
     exit_reason: str = ""
     rotation_reason: str = ""
     closed_ts: float | None = None
+    entry_regime: str = ""
+    entry_basis_signal: dict = field(default_factory=dict)
 
     def notional_usd(self) -> float:
         return 0.5 * (float(self.entry_notional_long) + float(self.entry_notional_short))
@@ -360,6 +380,12 @@ def _normalize_snapshot(raw: dict) -> dict:
     tr_raw = raw.get("transfers") if "transfers" in raw else raw.get("transfer_rules")
     if isinstance(tr_raw, dict):
         snap["transfers"] = _normalize_transfers(tr_raw)
+    basis_raw = raw.get("basis") if isinstance(raw.get("basis"), dict) else raw.get("basis_forecast")
+    if isinstance(basis_raw, dict):
+        snap["basis"] = {str(k): dict(v) for k, v in basis_raw.items() if isinstance(v, dict)}
+    regime = raw.get("market_regime", raw.get("regime"))
+    if regime is not None:
+        snap["market_regime"] = str(regime)
     return snap
 
 
@@ -406,8 +432,8 @@ def load_snapshots(source: str | Path | list | tuple) -> list[dict]:
 class BacktestEngine:
     def __init__(self, snapshots: list[dict], strategy: str = "unified_dynamic",
                  config: BacktestConfig | dict | None = None) -> None:
-        if strategy not in STRATEGIES:
-            raise ValueError(f"未知策略 {strategy}，可选：{', '.join(STRATEGIES)}")
+        if strategy not in ALL_STRATEGIES:
+            raise ValueError(f"未知策略 {strategy}，可选：{', '.join(ALL_STRATEGIES)}")
         if isinstance(config, dict):
             config = BacktestConfig(**config)
         self.cfg = config or BacktestConfig()
@@ -518,6 +544,96 @@ class BacktestEngine:
 
     def _last_quote_info(self, exchange: str, coin: str) -> dict | None:
         return self.last_quotes.get((exchange, coin))
+
+    def _is_basis_strategy(self) -> bool:
+        return self.strategy in ("funding_basis_raw", "funding_basis_conservative",
+                                 "funding_basis_conservative_expiry")
+
+    @staticmethod
+    def _basis_lookup(snap: dict | None, coin: str, long_ex: str, short_ex: str,
+                      long_symbol: str | None = None, short_symbol: str | None = None) -> dict | None:
+        if not isinstance(snap, dict):
+            return None
+        bmap = snap.get("basis")
+        if not isinstance(bmap, dict) or not bmap:
+            return None
+        c = str(coin or "").upper()
+        le, se = str(long_ex or "").lower(), str(short_ex or "").lower()
+        ls = str(long_symbol or coin or "").lower()
+        ss = str(short_symbol or coin or "").lower()
+        keys = [
+            f"{c}|{le}|{se}", f"{c}|{le}|{ls}|{se}|{ss}", c,
+            f"{c.lower()}|{le}|{se}", f"{le}|{se}",
+        ]
+        lower_map = {str(k).lower(): v for k, v in bmap.items() if isinstance(v, dict)}
+        for k in keys:
+            if k in bmap and isinstance(bmap[k], dict):
+                return bmap[k]
+            lk = str(k).lower()
+            if lk in lower_map:
+                return lower_map[lk]
+        return None
+
+    def _basis_signal(self, snap: dict | None, coin: str, long_ex: str, short_ex: str,
+                      t: float, *, long_symbol: str | None = None,
+                      short_symbol: str | None = None) -> dict:
+        """按策略读取 point-in-time 基差预测信号；原始/保守/有效期三种口径严格区分。"""
+        base = {"strategy": self.strategy, "available": False, "raw_pct": None,
+                "adjusted_pct": None, "applied_pct": 0.0, "as_of": None,
+                "expires_at": None, "source_quote_ts": None, "stale_reason": "",
+                "forecast": {}}
+        if not self._is_basis_strategy():
+            return base
+        f = self._basis_lookup(snap, coin, long_ex, short_ex, long_symbol, short_symbol)
+        if not isinstance(f, dict):
+            base["stale_reason"] = "no_forecast"
+            return base
+        base["forecast"] = copy.deepcopy(f)
+        as_of = _finite(f.get("as_of", f.get("prediction_as_of")), t)
+        if as_of is None:
+            as_of = t
+        if as_of > t + 1e-6:
+            base.update({"as_of": as_of, "stale_reason": "future_forecast_rejected"})
+            return base
+        raw = _finite(f.get("raw_expected_change_pct",
+                           f.get("expected_change_pct", f.get("raw_pct"))))
+        adj = _finite(f.get("adjusted_change_pct",
+                           f.get("conservative_change_pct",
+                                  f.get("adjusted_expected_change_pct",
+                                         f.get("adjusted_pct")))))
+        expires = _finite(f.get("expires_at", f.get("prediction_expires_at")))
+        quote_ts = _finite(f.get("source_quote_ts"), as_of)
+        stale_reason = str(f.get("prediction_stale_reason") or "")
+        base.update({"raw_pct": raw, "adjusted_pct": adj, "as_of": as_of,
+                     "expires_at": expires, "source_quote_ts": quote_ts,
+                     "stale_reason": stale_reason})
+        if self.strategy == "funding_basis_raw":
+            if raw is None:
+                base["stale_reason"] = stale_reason or "missing_raw_forecast"
+                return base
+            base.update({"available": True, "applied_pct": raw})
+            return base
+        if self.strategy == "funding_basis_conservative":
+            if adj is None:
+                base["stale_reason"] = stale_reason or "missing_adjusted_forecast"
+                return base
+            base.update({"available": True, "applied_pct": adj})
+            return base
+        # funding_basis_conservative_expiry
+        if stale_reason:
+            base["stale_reason"] = stale_reason
+            return base
+        if expires is None:
+            base["stale_reason"] = "missing_expiry"
+            return base
+        if float(expires) <= float(t) + 1e-9:
+            base["stale_reason"] = f"expired(expires_at={expires})"
+            return base
+        if adj is None:
+            base["stale_reason"] = "missing_adjusted_forecast"
+            return base
+        base.update({"available": True, "applied_pct": adj})
+        return base
 
     # ---------------- 资金划转规则 ----------------
     def _resolve_transfer_rule(self, src: str, dst: str) -> dict:
@@ -872,16 +988,23 @@ class BacktestEngine:
                     price_gap = (si["bid"] - li["ask"]) / li["ask"] * 100.0
                     self.candidate_stats["evaluated"] += 1
 
-                    # --- 资费候选 ---
-                    expected_f = gap_8h * horizon / 8.0 - roundtrip
+                    # --- 资费候选（原有资金费资格门槛保持不变；新策略仅将基差加入收益排序/轮换） ---
+                    expected_f_funding = gap_8h * horizon / 8.0 - roundtrip
+                    annual_f_funding = expected_f_funding / horizon * 24.0 * 365.0
+                    basis_sig = self._basis_signal(
+                        snap, coin, long_ex, short_ex, t,
+                        long_symbol=li["symbol"], short_symbol=si["symbol"],
+                    )
+                    basis_applied = float(basis_sig.get("applied_pct") or 0.0)
+                    expected_f = expected_f_funding + basis_applied
                     annual_f = expected_f / horizon * 24.0 * 365.0
                     reasons_f: list[str] = []
                     if gap_8h < float(cfg.min_gap_8h_pct) - 1e-12:
                         reasons_f.append(f"费率差 {gap_8h:+.4f}% < 下限 {cfg.min_gap_8h_pct:g}%")
-                    if expected_f <= 0:
-                        reasons_f.append(f"预期净收益 {expected_f:+.4f}% ≤ 0")
-                    if annual_f < float(cfg.min_apr_pct) - 1e-9:
-                        reasons_f.append(f"年化净收益 {annual_f:.1f}% < 下限 {cfg.min_apr_pct:g}%")
+                    if expected_f_funding <= 0:
+                        reasons_f.append(f"预期净收益 {expected_f_funding:+.4f}% ≤ 0")
+                    if annual_f_funding < float(cfg.min_apr_pct) - 1e-9:
+                        reasons_f.append(f"年化净收益 {annual_f_funding:.1f}% < 下限 {cfg.min_apr_pct:g}%")
                     fc = Candidate(
                         coin=coin, long_ex=long_ex, short_ex=short_ex,
                         long_symbol=li["symbol"], short_symbol=si["symbol"], mode="funding",
@@ -896,6 +1019,10 @@ class BacktestEngine:
                         fee_bps_long=fee_l, fee_bps_short=fee_s,
                         trade_cost_pct=trade_cost, roundtrip_cost_pct=roundtrip,
                         qualifies=not reasons_f, reject_reasons=reasons_f,
+                        basis_raw_pct=basis_sig.get("raw_pct"),
+                        basis_adjusted_pct=basis_sig.get("adjusted_pct"),
+                        basis_applied_pct=basis_applied,
+                        basis_signal=basis_sig,
                     )
                     self.candidate_stats["funding_candidates"] += 1
                     if fc.qualifies:
@@ -955,7 +1082,7 @@ class BacktestEngine:
     def _select_entry_candidate(self, cands: list[Candidate]) -> Candidate | None:
         fund = self._rank_entry([c for c in cands if c.mode == "funding" and c.qualifies])
         price = self._rank_entry([c for c in cands if c.mode == "price" and c.qualifies])
-        if self.strategy == "funding_only":
+        if self.strategy == "funding_only" or self.strategy in BASIS_STRATEGIES:
             return fund[0] if fund else None
         if self.strategy == "price_only":
             return price[0] if price else None
@@ -986,11 +1113,19 @@ class BacktestEngine:
         return ((pos.fee_bps_long + pos.fee_bps_short) / 100.0
                 + 2.0 * float(self.cfg.slippage_bps) / 100.0)
 
-    def _hold_window_usd(self, pos: Position, gap_8h: float) -> float:
+    def _hold_window_usd(self, pos: Position, gap_8h: float, snap: dict | None = None,
+                         t: float | None = None) -> float:
         hourly = gap_8h / 100.0 * pos.notional_usd() / 8.0
-        return hourly * float(self.cfg.horizon_h)
+        out = hourly * float(self.cfg.horizon_h)
+        if self._is_basis_strategy():
+            ts = float(t if t is not None else (snap or {}).get("ts") or pos.entry_ts)
+            sig = self._basis_signal(snap, pos.coin, pos.long_ex, pos.short_ex, ts,
+                                     long_symbol=pos.long_symbol, short_symbol=pos.short_symbol)
+            out += float(sig.get("applied_pct") or 0.0) / 100.0 * pos.notional_usd()
+        return out
 
-    def _switch_window_usd(self, pos: Position, cand: Candidate, pos_gap_8h: float) -> float:
+    def _switch_window_usd(self, pos: Position, cand: Candidate, pos_gap_8h: float,
+                           snap: dict | None = None, t: float | None = None) -> float:
         h = float(self.cfg.horizon_h)
         notional = pos.notional_usd()
         if cand.mode == "price" and cand.conv_ok and cand.conv_hours and cand.conv_hours > 0:
@@ -1007,9 +1142,10 @@ class BacktestEngine:
             return net / 100.0 * notional if math.isfinite(net) else float("-inf")
         return float(cand.expected_net_pct) / 100.0 * notional
 
-    def _rotate_advantage(self, pos: Position, cand: Candidate, pos_gap_8h: float) -> dict | None:
-        hold = self._hold_window_usd(pos, pos_gap_8h)
-        sw = self._switch_window_usd(pos, cand, pos_gap_8h)
+    def _rotate_advantage(self, pos: Position, cand: Candidate, pos_gap_8h: float,
+                          snap: dict | None = None, t: float | None = None) -> dict | None:
+        hold = self._hold_window_usd(pos, pos_gap_8h, snap=snap, t=t)
+        sw = self._switch_window_usd(pos, cand, pos_gap_8h, snap=snap, t=t)
         if not math.isfinite(sw):
             return None
         adv = sw - hold
@@ -1033,7 +1169,7 @@ class BacktestEngine:
         def ranked(pool: list[Candidate]) -> list[tuple[Candidate, dict]]:
             scored = []
             for c in pool:
-                info = self._rotate_advantage(pos, c, gap)
+                info = self._rotate_advantage(pos, c, gap, snap=snap, t=t)
                 if info is not None:
                     scored.append((c, info))
             scored.sort(key=lambda x: (x[1]["advantage_usd"], x[0].annualized_net_pct, x[0].coin),
@@ -1043,7 +1179,7 @@ class BacktestEngine:
         fund_ranked = ranked([c for c in qualified if c.mode == "funding"])
         price_ranked = ranked([c for c in qualified if c.mode == "price"])
         choice_pool: list[tuple[Candidate, dict]] = []
-        if self.strategy == "funding_only":
+        if self.strategy == "funding_only" or self.strategy in BASIS_STRATEGIES:
             choice_pool = fund_ranked
         elif self.strategy == "price_only":
             choice_pool = price_ranked
@@ -1406,6 +1542,8 @@ class BacktestEngine:
             transfer_delay_s=float(plan["transfer_delay_s"]),
             transfers=copy.deepcopy(plan["transfers"]), entry_fill=entry_fill,
             rotation_record=pending.rotation_record,
+            entry_regime=str(snap.get("market_regime") or ""),
+            entry_basis_signal=copy.deepcopy(cand.basis_signal),
         )
         self.position = pos
         self.opens_by_day[day] = self.opens_by_day.get(day, 0) + 1
@@ -1549,6 +1687,17 @@ class BacktestEngine:
         ideal_exit_short = (sum(float(f["ideal_price_short"]) * float(f["filled_qty"])
                                 for f in pos.exit_fills) / exit_qty) if exit_qty > 0 else None
         is_rotation = exit_reason == "rotation"
+        entry_basis_pct = ((pos.entry_exec_long - pos.entry_exec_short) / pos.entry_exec_long * 100.0
+                           if pos.entry_exec_long > 0 else None)
+        exit_basis_pct = ((exit_wavg_long - exit_wavg_short) / exit_wavg_long * 100.0
+                          if (exit_wavg_long and exit_wavg_short and exit_wavg_long > 0) else None)
+        realized_basis_change_pct = ((exit_basis_pct - entry_basis_pct)
+                                     if (entry_basis_pct is not None and exit_basis_pct is not None) else None)
+        sig = pos.entry_basis_signal if isinstance(pos.entry_basis_signal, dict) else {}
+        forecast_raw = _finite(sig.get("raw_pct"))
+        forecast_adj = _finite(sig.get("adjusted_pct"))
+        forecast_error = ((forecast_raw - realized_basis_change_pct)
+                          if (forecast_raw is not None and realized_basis_change_pct is not None) else None)
         return {
             "trade_id": pos.id, "coin": pos.coin, "mode": pos.mode,
             "long_exchange": pos.long_ex, "short_exchange": pos.short_ex,
@@ -1618,6 +1767,12 @@ class BacktestEngine:
             },
             "rotation_expected_advantage_usd": (
                 (pos.rotation_record or {}).get("advantage_usd") if is_rotation else None),
+            "market_regime": pos.entry_regime or "all",
+            "basis_signal_at_entry": copy.deepcopy(sig),
+            "basis_forecast_raw_pct": forecast_raw,
+            "basis_forecast_adjusted_pct": forecast_adj,
+            "basis_realized_change_pct": realized_basis_change_pct,
+            "basis_forecast_error_pct": forecast_error,
             "final_net_usd": final_net,
             "final_net_pct_on_notional": (final_net / notional * 100.0) if notional > 1e-12 else None,
             "attribution": {
@@ -1705,6 +1860,39 @@ class BacktestEngine:
         win_rate = (wins / len(self.trades) * 100.0) if self.trades else 0.0
         avg_hold_h = (statistics.fmean([float(t["hold_hours"]) for t in self.trades])
                       if self.trades else 0.0)
+        win_vals = [float(t["final_net_usd"]) for t in self.trades if float(t["final_net_usd"]) > 0]
+        loss_vals = [float(t["final_net_usd"]) for t in self.trades if float(t["final_net_usd"]) < 0]
+        gross_profit = sum(win_vals)
+        gross_loss = sum(loss_vals)
+        profit_loss_ratio = (gross_profit / abs(gross_loss)) if gross_loss < -1e-12 else None
+        avg_win = statistics.fmean(win_vals) if win_vals else 0.0
+        avg_loss = statistics.fmean(loss_vals) if loss_vals else 0.0
+        err_vals = [float(t["basis_forecast_error_pct"]) for t in self.trades
+                    if t.get("basis_forecast_error_pct") is not None]
+        pred_err = {
+            "count": len(err_vals),
+            "mae_pct": _round_opt(statistics.fmean([abs(x) for x in err_vals]), 8) if err_vals else None,
+            "rmse_pct": _round_opt(math.sqrt(statistics.fmean([x * x for x in err_vals])), 8) if err_vals else None,
+            "bias_pct": _round_opt(statistics.fmean(err_vals), 8) if err_vals else None,
+            "note": "entry raw forecast - realized basis change over holding period; strategy comparison only",
+        }
+        regimes: dict[str, dict] = {}
+        for t in self.trades:
+            rg = str(t.get("market_regime") or "all")
+            d = regimes.setdefault(rg, {"trades": 0, "net_usd": 0.0, "funding_usd": 0.0,
+                                        "basis_pnl_usd": 0.0, "fees_usd": 0.0, "wins": 0})
+            net_t = float(t["final_net_usd"])
+            d["trades"] += 1
+            d["net_usd"] += net_t
+            d["funding_usd"] += float(t["funding"]["net_usd"])
+            d["basis_pnl_usd"] += float(t["price_pnl"]["basis_pnl_usd"])
+            d["fees_usd"] += float(t["fees"]["total_usd"])
+            if net_t > 0:
+                d["wins"] += 1
+        for d in regimes.values():
+            d["win_rate_pct"] = round(d["wins"] / d["trades"] * 100.0, 4) if d["trades"] else 0.0
+            for k in ("net_usd", "funding_usd", "basis_pnl_usd", "fees_usd"):
+                d[k] = round(d[k], 6)
         # 最大回撤（含初始资金点）
         peak = initial
         max_dd = 0.0
@@ -1743,6 +1931,13 @@ class BacktestEngine:
             "annualized_return_pct": annualized,
             "trades": len(self.trades),
             "wins": wins, "win_rate_pct": win_rate,
+            "gross_profit_usd": round(gross_profit, 6),
+            "gross_loss_usd": round(gross_loss, 6),
+            "avg_win_usd": round(avg_win, 6), "avg_loss_usd": round(avg_loss, 6),
+            "profit_loss_ratio": _round_opt(profit_loss_ratio, 6),
+            "profit_loss_ratio_definition": "gross_profit / abs(gross_loss); None=无亏损交易",
+            "prediction_error": pred_err,
+            "regime_breakdown": regimes,
             "rotations": executed_rotation_exits,
             "rotation_decisions": len(self.rotations),
             "rotations_completed": rotations_completed,
@@ -1872,6 +2067,78 @@ def compare_strategies(snapshots: str | Path | list | tuple,
     }, 8)
 
 
+def compare_basis_strategies(snapshots: str | Path | list | tuple,
+                             strategies: tuple[str, ...] | list[str] = BASIS_STRATEGIES,
+                             config: BacktestConfig | dict | None = None) -> dict:
+    """在同一数据/初始资金/成本/执行假设下对比 A/B/C/D 基差策略。"""
+    snaps = load_snapshots(snapshots)
+    if isinstance(config, dict):
+        config = BacktestConfig(**config)
+    cfg = config or BacktestConfig()
+    results: dict[str, dict] = {}
+    comparison: list[dict] = []
+    for strat in strategies:
+        if strat not in BASIS_STRATEGIES:
+            raise ValueError(f"未知基差对照策略 {strat}，可选：{', '.join(BASIS_STRATEGIES)}")
+        res = run_backtest(snaps, strategy=strat, config=cfg)
+        results[strat] = res
+        m = res["metrics"]
+        comparison.append({
+            "strategy": strat, "description": STRATEGY_DESCRIPTIONS.get(strat, strat),
+            "net_profit_usd": m["net_profit_usd"],
+            "net_return_pct": m["net_return_pct"],
+            "annualized_return_pct": m["annualized_return_pct"],
+            "max_drawdown_usd": m["max_drawdown_usd"],
+            "max_drawdown_pct": m["max_drawdown_pct"],
+            "win_rate_pct": m["win_rate_pct"],
+            "profit_loss_ratio": m.get("profit_loss_ratio"),
+            "avg_hold_hours": m["avg_hold_hours"],
+            "trades": m["trades"], "rotations": m["rotations"],
+            "fees_usd": m["fees_usd"],
+            "slippage_cost_usd": m["slippage_cost_usd"],
+            "funding_usd": m["funding_usd"],
+            "basis_pnl_usd": m["basis_pnl_usd"],
+            "transfer_fees_usd": m["transfer_fees_usd"],
+            "prediction_error": m.get("prediction_error"),
+            "regime_breakdown": m.get("regime_breakdown"),
+        })
+    comparison.sort(key=lambda x: (x["net_profit_usd"], x["annualized_return_pct"]), reverse=True)
+    best = comparison[0]["strategy"] if comparison else None
+    return _round_floats({
+        "module": "research.backtest",
+        "comparison_type": "basis_strategy_ablation",
+        "live_engine_independent": True,
+        "generated_ts": time.time(),
+        "config": cfg.to_dict(),
+        "same_data_and_assumptions": True,
+        "data_summary": results[comparison[0]["strategy"]]["data_summary"] if comparison else {},
+        "no_lookahead_policy": {
+            "decision_data": "仅使用 ts <= 决策时刻的历史/当前快照（含 point-in-time 基差预测）",
+            "execution": "决策后首个 ts >= 决策时刻 + latency(+资金划转延迟) 的快照成交",
+            "funding_settlement": "到期结算先用结算前最后已知费率/周期，再应用新快照费率/周期",
+            "basis_signal": "快照内 basis 预测必须 as_of <= t；有效期策略要求 expires_at > t，过期按0",
+        },
+        "comparison": comparison,
+        "best_strategy": best,
+        "strategies": {k: v["metrics"] for k, v in results.items()},
+    }, 8)
+
+
+def format_basis_comparison(result: dict) -> str:
+    lines = ["基差策略对照（A 仅资金费 / B 原始基差 / C 保守基差 / D 保守基差+有效期）："]
+    for row in result.get("comparison", []):
+        pe = row.get("prediction_error") or {}
+        lines.append(
+            f"  {row['strategy']:<34} 净收益 ${row['net_profit_usd']:+.4f} "
+            f"({row['net_return_pct']:+.3f}% / 年化 {row['annualized_return_pct']:+.1f}%) "
+            f"回撤 {row['max_drawdown_pct']:.3f}% 胜率 {row['win_rate_pct']:.1f}% "
+            f"盈亏比 {row.get('profit_loss_ratio')} 平均持仓 {row.get('avg_hold_hours'):.2f}h "
+            f"交易 {row['trades']} 轮换 {row['rotations']} 手续费 ${row['fees_usd']:.4f} "
+            f"滑点 ${row['slippage_cost_usd']:.4f} 资金费 ${row['funding_usd']:+.4f} "
+            f"基差 ${row['basis_pnl_usd']:+.4f} 预测MAE {pe.get('mae_pct')}")
+    return "\n".join(lines)
+
+
 def format_comparison(result: dict) -> str:
     lines = ["策略对比（离线回测，已扣手续费/滑点/实际资金费/划转与轮换成本）："]
     for row in result.get("comparison", []):
@@ -1916,6 +2183,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                    help="轮换最小增量优势 USD（默认 0.10）")
     p.add_argument("--rotate-min-advantage-pct", type=float, default=0.10,
                    help="轮换最小增量优势占名义 %%（默认 0.10）")
+    p.add_argument("--basis-compare", action="store_true",
+                   help="运行 A/B/C/D 基差策略对照（funding_only / raw / conservative / expiry）")
     p.add_argument("--pretty", action="store_true", help="终端打印完整 JSON（默认打印对比摘要）")
     return p
 
@@ -1924,10 +2193,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     try:
-        strategies = [s.strip() for s in str(args.strategies).split(",") if s.strip()]
+        if args.basis_compare and args.strategies == ",".join(STRATEGIES):
+            strategies = list(BASIS_STRATEGIES)
+        else:
+            strategies = [s.strip() for s in str(args.strategies).split(",") if s.strip()]
+        valid = set(ALL_STRATEGIES)
         for s in strategies:
-            if s not in STRATEGIES:
-                raise ValueError(f"未知策略 {s}，可选：{', '.join(STRATEGIES)}")
+            if s not in valid:
+                raise ValueError(f"未知策略 {s}，可选：{', '.join(ALL_STRATEGIES)}")
         cfg = BacktestConfig(
             initial_capital_usd=float(args.capital),
             leverage=float(args.leverage),
@@ -1944,7 +2217,10 @@ def main(argv: list[str] | None = None) -> int:
             rotate_min_advantage_usd=float(args.rotate_min_advantage_usd),
             rotate_min_advantage_pct=float(args.rotate_min_advantage_pct),
         )
-        result = compare_strategies(args.input, strategies=strategies, config=cfg)
+        if args.basis_compare:
+            result = compare_basis_strategies(args.input, strategies=strategies, config=cfg)
+        else:
+            result = compare_strategies(args.input, strategies=strategies, config=cfg)
         if args.out:
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1953,7 +2229,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.pretty:
             print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         else:
-            print(format_comparison(result))
+            print(format_basis_comparison(result) if args.basis_compare else format_comparison(result))
             if args.out:
                 print(f"完整结果已写入：{args.out}")
         return 0
