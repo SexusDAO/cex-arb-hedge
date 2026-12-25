@@ -16,16 +16,25 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 from config import settings
 from config.console import ensure_utf8_stdout
+from core import runtime_state as rs
 from core.alerts import AlertManager
+from core.cashflow import (format_cashflow_line, record_settlement, simulate_candidate_cashflow,
+                           simulate_position_cashflow, summarize_settlements)
+from core.data_quality import (check_contract_specs, check_feed_status, check_funding_freshness,
+                               check_quote_freshness, check_quote_meta_present,
+                               validate_top_of_book)
 from core.funding import (FundingRouter, TRANSFER_ACTIVE_STATES, TRANSFER_COMPLETED,
                           TRANSFER_FAILED, TRANSFER_SKIPPED)
+from core.ledger import AuditLedger
 from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_HALT,
                               LEVEL_OK, LEVEL_WARN, entry_settlement_guard,
                               profit_leg_ttf_guard, reconcile_state_on_startup,
@@ -36,13 +45,14 @@ from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_
                          position_entry_price_gap_pct, price_carry_gone, trade_cost_pct)
 from core.state import Position, StateStore
 from executor.atomic_order import (CLOSE_NAKED, NAKED, NO_QTY, PARTIAL_CLOSED, PARTIAL_FAILED,
-                                   PARTIAL_NAKED, AtomicHedgeExecutor, CloseReport, HedgeReport,
-                                   PartialCloseReport)
+                                   PARTIAL_NAKED, PARTIAL_UNCERTAIN, AtomicHedgeExecutor,
+                                   CloseReport, HedgeReport, PartialCloseReport)
 from executor.clients import build_clients, describe
 from executor.clients.base import BUY, SELL
 from executor.scale_in import ScaledHedgeExecutor, ScaleInReport, UNCERTAIN, spread_pct
+from signals.funding_history import FundingHistoryProvider
 from signals.listener import SignalListener, format_opportunities
-from signals.models import Opportunity, match_pair_quote
+from signals.models import Opportunity, match_pair_quote, opportunity_identity
 from signals.spread_history import SpreadHistoryProvider
 
 
@@ -104,6 +114,8 @@ class ArbEngine:
         alerts: AlertManager | None = None,
         price_history: SpreadHistoryProvider | None = None,
         price_conv_top_n: int | None = None,
+        ledger: AuditLedger | None = None,
+        funding_history: FundingHistoryProvider | None = None,
     ) -> None:
         self.listener = listener
         self.executor = executor
@@ -132,6 +144,13 @@ class ArbEngine:
         self._data_stale_paused = False
         self._restore_log: dict[str, tuple[str, float]] = {}
         self.alerts = alerts if alerts is not None else AlertManager(log_fn=self._log)
+        # 独立审计账本（默认不启用，避免测试/临时实例写盘；main 显式注入开启）
+        self.ledger = ledger
+        self.funding_history = funding_history
+        self._run_id = ""
+        self._run_seq = 0
+        self._spike_log: dict[str, tuple[str, float]] = {}
+        self._cashflow_sig: dict[str, str] = {}
 
     # ------------------------------------------------------------------ 日志
     def _log(self, msg: str = "") -> None:
@@ -166,38 +185,145 @@ class ArbEngine:
         except Exception:  # noqa: BLE001
             return False
 
+
+    # ------------------------------------------------------------------ 审计 / 状态机
+    def _begin_run(self, now: float) -> str:
+        self._run_seq += 1
+        self._run_id = f"run-{int(now * 1000)}-{self._run_seq}-{uuid.uuid4().hex[:6]}"
+        return self._run_id
+
+    def _audit_event(self, event_type: str, data: dict, *, trade_id: str = "",
+                     event_id: str = "", run_id: str | None = None) -> None:
+        """审计账本事件写入；任何异常都被吞掉，绝不阻塞交易/紧急平仓。"""
+        led = self.ledger
+        if led is None:
+            return
+        try:
+            rid = self._run_id if run_id is None else run_id
+            led.append_event(event_type, data, trade_id=trade_id, run_id=rid,
+                             event_id=event_id, ts=self._now())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _audit_trade(self, trade_type: str, data: dict, *, trade_id: str = "",
+                     event_id: str = "", run_id: str | None = None) -> None:
+        led = self.ledger
+        if led is None:
+            return
+        try:
+            rid = self._run_id if run_id is None else run_id
+            led.append_trade(trade_type, data, trade_id=trade_id, run_id=rid,
+                             event_id=event_id, ts=self._now())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_state(self, state: str, reason: str, now: float, *,
+                   manual: bool = False, force: bool = False) -> bool:
+        """切换运行状态并持久化/审计；非法转换返回 False 且不改变状态。"""
+        before = rs.normalize_state(self.store.runtime_state, halted=self.store.halted)
+        dst = rs.normalize_state(state)
+        if dst == rs.HALTED:
+            # 走统一停机入口以保持 halted/halt_reason 语义一致（已停机时也刷新原因）
+            self.store.halt(reason, now=now)
+            ok = True
+        else:
+            ok = self.store.set_runtime_state(dst, reason, now=now, manual=manual, force=force)
+        if not ok:
+            return False
+        after = rs.normalize_state(self.store.runtime_state, halted=self.store.halted)
+        if after != before:
+            try:
+                self.store.save()
+            except Exception:  # noqa: BLE001
+                pass
+            self._audit_event("STATE_TRANSITION", {
+                "from": before, "to": after, "reason": str(reason or ""),
+                "state_snapshot": self.store.state_snapshot(),
+            })
+            self._log(f"运行状态：{before} → {after}（{reason}）")
+        elif dst == rs.HALTED:
+            try:
+                self.store.save()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def _runtime_state(self) -> str:
+        return rs.normalize_state(self.store.runtime_state, halted=self.store.halted)
+
+    def status_report(self) -> dict:
+        """人工查询用快照（停机状态也可调用，不触发交易/巡检）。"""
+        led_summary = None
+        led_verify = None
+        if self.ledger is not None:
+            try:
+                led_summary = self.ledger.summary()
+                led_verify = self.ledger.verify()
+            except Exception as exc:  # noqa: BLE001
+                led_summary = {"error": str(exc)}
+        return {
+            "ts": self._now(),
+            "state": self.store.state_snapshot(),
+            "positions": [p.to_dict() for p in self.store.positions],
+            "trades": len(self.store.trades),
+            "transfers": self.store.transfers[-10:],
+            "daily": dict(self.store.daily),
+            "realized_usd": round(self.store.realized_usd, 6),
+            "funding_usd": round(self.store.funding_usd, 6),
+            "risk_pause_until": self.store.risk_pause_until,
+            "ledger": led_summary,
+            "ledger_verify": ({"ok": led_verify.get("ok"), "issues": led_verify.get("issues", [])[:20]}
+                              if isinstance(led_verify, dict) else None),
+        }
+
     # ------------------------------------------------------------------ 单轮
     def run_once(self) -> dict:
         now = self._now()
+        self._begin_run(now)
         if self.store.halted:
             self._process_transfers(now)
             self._log(f"[已停机] {self.store.halt_reason or '需人工处理'}（排查后加 --clear-halt 恢复）")
-            return {"ts": now, "halted": True, "actions": [], "reports": [], "kept": 0}
+            return {"ts": now, "halted": True, "actions": [], "reports": [], "kept": 0,
+                    "state": rs.HALTED}
 
         # ---------- 0. 持仓维护巡检（极端风险优先处理，不等 60s 轮询） ----------
         guard = self.run_guard_once(now)
         if self.store.halted:
             self._log_status(now)
-            return {"ts": now, "halted": True, "actions": [], "reports": [], "kept": 0, "guard": guard}
+            return {"ts": now, "halted": True, "actions": [], "reports": [], "kept": 0,
+                    "guard": guard, "state": rs.HALTED}
         guard_results = guard.get("results") or []
         guard_incomplete = any(not c.data_ok for c in guard_results)
         if self._data_stale_paused or guard_incomplete:
             why = ("仓位数据连续拉取失败，自动暂停交易决策（不盲目平仓、未停机；数据恢复后自动继续）"
                    if self._data_stale_paused
                    else "本轮仓位数据不完整，暂缓交易决策（等待巡检恢复，不盲目平仓）")
+            if self._runtime_state() not in (rs.EMERGENCY, rs.RECOVERING):
+                self._set_state(rs.DEGRADED, why, now)
             self._log(f"数据保护：{why}")
             self._log_status(now)
             return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
-                    "reports": [], "kept": 0, "guard": guard}
+                    "reports": [], "kept": 0, "guard": guard, "state": self._runtime_state()}
+
+        cur_state = self._runtime_state()
+        if cur_state in (rs.RECOVERING, rs.EMERGENCY):
+            state_why = self.store.state_reason or "等待巡检/风险处置完成"
+            why = f"运行状态 {rs.describe(cur_state)}：{state_why}；暂停常规开仓/轮换"
+            self._log(why)
+            self._log_status(now)
+            return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
+                    "reports": [], "kept": 0, "guard": guard, "state": cur_state}
 
         # 分级减仓恢复 / 直连划转进行中：巡检继续，但本轮不做常规交易决策
         block = self._delever_policy_block()
         if block:
             why = f"分级减仓/划转补保证金进行中：{block}"
             self._log(f"{why}；本轮暂停常规交易决策（5s 巡检继续）")
+            if self._runtime_state() not in (rs.EMERGENCY, rs.HALTED):
+                self._set_state(rs.EMERGENCY, why, now)
             self._log_status(now)
             return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
-                    "reports": [], "kept": 0, "guard": guard}
+                    "reports": [], "kept": 0, "guard": guard, "state": self._runtime_state()}
 
         # ---------- 1. 拉信号（资费 + 价差双模式） ----------
         res = self.listener.poll_all(pages=self.pages)
@@ -213,12 +339,19 @@ class ArbEngine:
         # ---------- 1.6 价差收敛历史估计（对价差排名前 PRICE_CONV_TOP_N 的候选逐个校验） ----------
         self._estimate_price_convergence(res.opportunities, now)
 
+        # ---------- 1.7 资金费率异常尖峰检测（第一阶段仅记录/告警，不改排序/开仓） ----------
+        self._detect_funding_spikes(res.opportunities, now)
+
+        # ---------- 1.8 候选快照进入独立审计账本（原始候选 + 排名 + 费率/价差/期望/风险标记） ----------
+        self._audit_candidates(res.opportunities, now)
+
         # ---------- 2. 持仓盯市 ----------
         self._refresh_positions(now)
 
         # ---------- 3. 决策 ----------
         positions = list(self.store.positions)
         actions = self.policy.decide(positions=positions, opps=res.opportunities, store=self.store, now=now)
+        self._audit_decisions(actions, positions, now)
 
         # ---------- 4. 执行 ----------
         reports: list = []
@@ -260,9 +393,9 @@ class ArbEngine:
                     # 先比较已由 policy 完成；执行前按净时薪顺序逐个确认候选可开
                     # （首选不可执行时自动尝试次优候选），全部不通过则保留原仓，绝不先平旧仓。
                     cands = [act.candidate]
-                    seen = {act.candidate.coin.upper()}
+                    seen = {opportunity_identity(act.candidate)}
                     for c in (act.fallback_candidates or []):
-                        key = c.coin.upper()
+                        key = opportunity_identity(c)
                         if key not in seen:
                             seen.add(key)
                             cands.append(c)
@@ -301,22 +434,45 @@ class ArbEngine:
                         continue
                     if chosen is not act.candidate:
                         hourly = self.policy.expected_hourly_net_usd(chosen, pos.notional_usd)
+                        chosen_desc = f"{chosen.coin}({chosen.long.exchange}/{chosen.short.exchange})"
                         self._log(
-                            f"轮换备选：首选 {act.candidate.coin} 不可执行"
+                            f"轮换备选：首选 {act.candidate.coin}"
+                            f"({act.candidate.long.exchange}/{act.candidate.short.exchange}) 不可执行"
                             f"（{'; '.join(failures + [f'{c} 入场保护（{w}）' for c, w, _ in guards])}）；"
-                            f"按净时薪改选 {chosen.coin}（约 ${hourly:.4f}/h），先平 {pos.coin} 再开新仓"
+                            f"按净时薪改选 {chosen_desc}（约 ${hourly:.4f}/h），先平 {pos.coin} 再开新仓"
                         )
                     close_reason = act.reason
                     if chosen is not act.candidate:
-                        close_reason = (f"{act.reason}；首选 {act.candidate.coin} 不可执行，"
-                                        f"改换备选 {chosen.coin}")
+                        close_reason = (f"{act.reason}；首选 {act.candidate.coin}"
+                                        f"({act.candidate.long.exchange}/{act.candidate.short.exchange}) 不可执行，"
+                                        f"改换备选 {chosen.coin}({chosen.long.exchange}/{chosen.short.exchange})")
                     rep_close = self._close(pos, now, close_reason)
                     reports.append(rep_close)
+                    rot_new_id = ""
+                    rep_open = None
                     if not self.store.halted and rep_close.closed:
                         rep_open = self._open(chosen, now)
                         reports.append(rep_open)
                         if rep_open.ok:
                             self.store.bump("rotations", now)
+                            new_pos = self.store.positions[-1] if self.store.positions else None
+                            rot_new_id = new_pos.id if new_pos is not None else ""
+                    self._audit_event("ROTATION", {
+                        "old_position_id": pos.id, "old_coin": pos.coin,
+                        "new_position_id": rot_new_id, "new_coin": chosen.coin,
+                        "first_choice_coin": act.candidate.coin if act.candidate is not None else "",
+                        "reason": act.reason,
+                        "hold_value_usd": act.hold_value_usd,
+                        "arb_value_usd": act.arb_value_usd,
+                        "hold_window_h": act.hold_window_h,
+                        "hold_window_usd": act.hold_window_usd,
+                        "switch_window_usd": act.switch_window_usd,
+                        "advantage_usd": act.advantage_usd,
+                        "min_advantage_usd": act.min_advantage_usd,
+                        "old_closed": bool(rep_close.closed),
+                        "new_opened": bool(rep_open.ok) if rep_open is not None else False,
+                        "candidate": self._audit_opp(chosen, include_raw=True),
+                    }, trade_id=pos.id)
             self.store.save()
             if self.store.halted:
                 break
@@ -324,7 +480,8 @@ class ArbEngine:
         self.store.save()
         self._log_status(now)
         return {"ts": now, "halted": self.store.halted, "actions": actions,
-                "reports": reports, "kept": res.kept, "guard": guard}
+                "reports": reports, "kept": res.kept, "guard": guard,
+                "state": self._runtime_state()}
 
     # ------------------------------------------------------------------ 价差收敛估计
     def _estimate_price_convergence(self, opps: list[Opportunity], now: float) -> None:
@@ -364,6 +521,13 @@ class ArbEngine:
             top.conv_samples = int(est.samples or 0)
             top.conv_narrow_freq_pct = est.narrow_freq_pct
             top.conv_note = est.note
+            top.conv_median_speed_pct_h = getattr(est, "median_speed_pct_h", None)
+            top.conv_speed_std_pct_h = getattr(est, "speed_std_pct_h", None)
+            top.conv_max_adverse_pct = getattr(est, "max_adverse_expansion_pct", None)
+            top.conv_t_low_h = getattr(est, "t_low_h", None)
+            top.conv_t_high_h = getattr(est, "t_high_h", None)
+            top.conv_reliability = getattr(est, "reliability", "") or ""
+            top.conv_reliability_note = getattr(est, "reliability_note", "") or ""
             legs = f"{top.coin} 多{top.long.exchange}/空{top.short.exchange}"
             pos_txt = f"接口价差第 {rank}/{len(pool)}"
             if est.ok:
@@ -378,6 +542,184 @@ class ArbEngine:
                     f"价差收敛[{legs}] {pos_txt}（价差 {top.price_gap_pct:+.3f}%）："
                     f"不达标 — {est.note}（fail-closed，放弃该价差候选；其余 Top N 候选继续校验）"
                 )
+
+
+    # ------------------------------------------------------------------ 资金费率尖峰检测（只记录/告警）
+    def _detect_funding_spikes(self, opps: list[Opportunity], now: float) -> None:
+        """对候选做 72h 资金费率历史异常检测并打风险标记；不改变排序/开仓规则。"""
+        provider = self.funding_history
+        if provider is None or not getattr(settings, "FUNDING_SPIKE_ENABLED", True):
+            return
+        top_n = max(1, int(getattr(settings, "FUNDING_SPIKE_TOP_N", 10)))
+        groups: dict[str, list[Opportunity]] = {"funding": [], "price": []}
+        for o in opps:
+            groups.setdefault(o.mode or "funding", []).append(o)
+        picked: list[Opportunity] = []
+        for mode, items in groups.items():
+            if not items:
+                continue
+            if mode == "price":
+                items = sorted(items, key=lambda o: float(o.price_gap_pct or 0.0), reverse=True)
+            else:
+                items = sorted(items, key=lambda o: self._safe_annualized(o), reverse=True)
+            picked.extend(items[:top_n])
+        if not picked:
+            return
+        alert_on = bool(getattr(settings, "FUNDING_SPIKE_ALERT", True))
+        for o in picked:
+            try:
+                res = provider.analyze_opportunity(o, now=now)
+            except Exception as exc:  # noqa: BLE001
+                o.funding_spike_checked = True
+                o.funding_spike_level = "insufficient"
+                o.funding_spike_flags = [f"检测异常：{str(exc)[:120]}"]
+                o.funding_spike_note = f"资金费尖峰检测异常：{str(exc)[:160]}"
+                self._log(f"  ! 资金费尖峰检测异常 {o.coin}：{str(exc)[:120]}（仅记录，不影响排序/开仓）")
+                continue
+            o.funding_spike_checked = True
+            o.funding_spike_level = str(res.get("level") or "")
+            o.funding_spike_flags = list(res.get("flags") or [])
+            z = res.get("robust_z")
+            o.funding_spike_z = None if z is None else float(z)
+            o.funding_spike_note = str(res.get("note") or "")
+            o.funding_spike_legs = dict(res.get("legs") or {})
+            level = o.funding_spike_level
+            if level in ("watch", "spike"):
+                flags_txt = "；".join(o.funding_spike_flags) or "风险标记"
+                tag = f"{'极端尖峰' if level == 'spike' else '需关注'}"
+                self._log(
+                    f"⚠ 资金费异常[{tag}] {o.coin} 多{o.long.exchange}/空{o.short.exchange}："
+                    f"{flags_txt}（{o.funding_spike_note}；仅记录/告警，不改变排序与开仓规则）"
+                )
+                if alert_on:
+                    self._notify(
+                        f"资金费异常[{tag}] {o.coin} 多{o.long.exchange}/空{o.short.exchange}：{flags_txt}",
+                        key=f"funding-spike-{o.coin}-{level}", level="WARN",
+                    )
+            self._audit_event("FUNDING_SPIKE", {
+                "coin": o.coin, "mode": o.mode,
+                "long_exchange": o.long.exchange, "short_exchange": o.short.exchange,
+                "level": level, "flags": o.funding_spike_flags, "robust_z": o.funding_spike_z,
+                "note": o.funding_spike_note, "legs": o.funding_spike_legs,
+            }, trade_id="")
+
+    def _safe_expected(self, o: Opportunity) -> float | None:
+        try:
+            return float(self.policy.expected_net_pct(o))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _safe_annualized(self, o: Opportunity) -> float:
+        try:
+            return float(self.policy.annualized_net_pct(o))
+        except Exception:  # noqa: BLE001
+            return float(o.apr_pct or 0.0)
+
+    def _audit_opp(self, o: Opportunity, *, include_raw: bool = False) -> dict:
+        d = {
+            "coin": o.coin, "mode": o.mode, "source": o.source, "key": o.key,
+            "long_exchange": o.long.exchange, "long_symbol": o.long.symbol,
+            "short_exchange": o.short.exchange, "short_symbol": o.short.symbol,
+            "long_price": o.long.price, "short_price": o.short.price,
+            "long_mult": o.long.mult, "short_mult": o.short.mult,
+            "long_rate_raw": o.long.funding_rate, "short_rate_raw": o.short.funding_rate,
+            "long_rate_8h_pct": round(o.long.rate_8h_pct, 6),
+            "short_rate_8h_pct": round(o.short.rate_8h_pct, 6),
+            "long_interval_h": o.long.funding_interval_h,
+            "short_interval_h": o.short.funding_interval_h,
+            "long_next_ts": o.long.next_funding_ts, "short_next_ts": o.short.next_funding_ts,
+            "gap_8h_pct": round(o.gap_8h_pct, 6), "apr_pct": round(o.apr_pct, 3),
+            "price_gap_pct": o.price_gap_pct,
+            "expected_net_pct": self._safe_expected(o),
+            "annualized_net_pct": self._safe_annualized(o),
+            "realized_24h_pct": o.realized_24h_pct, "realized_7d_pct": o.realized_7d_pct,
+            "realized_30d_pct": o.realized_30d_pct, "payback_h": o.payback_h,
+            "transfer": o.transfer, "signal_ts": o.ts, "note": o.note,
+            "conv_checked": o.conv_checked, "conv_speed_pct_h": o.conv_speed_pct_h,
+            "conv_hours": o.conv_hours, "conv_samples": o.conv_samples,
+            "conv_narrow_freq_pct": o.conv_narrow_freq_pct,
+            "conv_median_speed_pct_h": o.conv_median_speed_pct_h,
+            "conv_speed_std_pct_h": o.conv_speed_std_pct_h,
+            "conv_max_adverse_pct": o.conv_max_adverse_pct,
+            "conv_t_low_h": o.conv_t_low_h, "conv_t_high_h": o.conv_t_high_h,
+            "conv_reliability": o.conv_reliability,
+            "conv_reliability_note": o.conv_reliability_note, "conv_note": o.conv_note,
+            "funding_spike_checked": o.funding_spike_checked,
+            "funding_spike_level": o.funding_spike_level,
+            "funding_spike_flags": list(o.funding_spike_flags or []),
+            "funding_spike_z": o.funding_spike_z,
+            "funding_spike_note": o.funding_spike_note,
+        }
+        if include_raw:
+            d["raw"] = copy.deepcopy(o.raw or {})
+        return d
+
+    def _audit_candidates(self, opps: list[Opportunity], now: float) -> None:
+        """每轮把原始候选、排序与期望收益写入 trade_events.jsonl。"""
+        if self.ledger is None:
+            return
+        top_n = max(1, int(getattr(settings, "AUDIT_TOP_N", 20)))
+        raw_n = max(0, int(getattr(settings, "AUDIT_RAW_TOP_N", 10)))
+        funding = sorted([o for o in opps if (o.mode or "funding") == "funding"],
+                         key=self._safe_annualized, reverse=True)
+        price_by_gap = sorted([o for o in opps if o.mode == "price"],
+                              key=lambda o: float(o.price_gap_pct or 0.0), reverse=True)
+        price_by_annual = sorted([o for o in opps if o.mode == "price"],
+                                 key=self._safe_annualized, reverse=True)
+        raw_keys: set[tuple] = set()
+        for o in funding[:raw_n] + price_by_gap[:raw_n]:
+            raw_keys.add((o.mode, o.coin.upper(), o.long.exchange, o.long.symbol,
+                          o.short.exchange, o.short.symbol))
+
+        def _ranked(items: list[Opportunity], limit: int) -> list[dict]:
+            out = []
+            for i, o in enumerate(items[:limit], 1):
+                d = self._audit_opp(o, include_raw=(
+                    (o.mode, o.coin.upper(), o.long.exchange, o.long.symbol,
+                     o.short.exchange, o.short.symbol) in raw_keys))
+                d["rank"] = i
+                out.append(d)
+            return out
+
+        data = {
+            "count": len(opps), "notional_usd": settings.per_leg_notional_usd(),
+            "horizon_h": self.policy.horizon_h,
+            "fee_bps": dict(self.fee_bps),
+            "funding_ranked": _ranked(funding, top_n),
+            "price_gap_ranked": _ranked(price_by_gap, top_n),
+            "price_annual_ranked": _ranked(price_by_annual, top_n),
+        }
+        self._audit_event("CANDIDATE_SNAPSHOT", data)
+
+    def _audit_decisions(self, actions: list[Action], positions: list[Position], now: float) -> None:
+        if self.ledger is None:
+            return
+        rows = []
+        for act in actions:
+            rows.append({
+                "type": act.type, "reason": act.reason, "coin": act.coin,
+                "position_id": act.position_id,
+                "live_apr_pct": act.live_apr_pct, "gain_pct": act.gain_pct,
+                "cost_pct": act.cost_pct,
+                "remaining_spread_usd": act.remaining_spread_usd,
+                "next_funding_usd": act.next_funding_usd,
+                "hold_value_usd": act.hold_value_usd, "arb_value_usd": act.arb_value_usd,
+                "current_hourly_usd": act.current_hourly_usd,
+                "best_hourly_usd": act.best_hourly_usd,
+                "hold_window_h": act.hold_window_h,
+                "hold_window_usd": act.hold_window_usd,
+                "switch_window_usd": act.switch_window_usd,
+                "advantage_usd": act.advantage_usd, "advantage_pct": act.advantage_pct,
+                "min_advantage_usd": act.min_advantage_usd,
+                "candidate": (self._audit_opp(act.candidate, include_raw=True)
+                              if act.candidate is not None else None),
+                "fallback_coins": [c.coin for c in (act.fallback_candidates or [])],
+            })
+        self._audit_event("DECISION", {
+            "state": self._runtime_state(),
+            "positions": [{"id": p.id, "coin": p.coin, "mode": p.mode} for p in positions],
+            "actions": rows,
+        })
 
     # ------------------------------------------------------------------ 盯市
     def _refresh_positions(self, now: float) -> None:
@@ -425,10 +767,19 @@ class ArbEngine:
                 pos.entry_funding_interval_short_h = float(old_iv_s or 8.0)
             new_iv_l = float(ll.funding_interval_h or old_iv_l or 8.0)
             new_iv_s = float(sl.funding_interval_h or old_iv_s or 8.0)
+            settled_events: list[dict] = []
             if ll.next_funding_ts:
                 new_ts_l = float(ll.next_funding_ts)
                 if pos.next_funding_long_ts > 0:
                     if new_ts_l > pos.next_funding_long_ts + 1.0:
+                        settled_ts_l = pos.next_funding_long_ts
+                        prev_rate_l = (pos.last_long_rate_8h_pct
+                                       if pos.last_long_rate_8h_pct is not None else ll.rate_8h_pct)
+                        settled_events.append(record_settlement(
+                            pos, side="long", exchange=pos.long_exchange,
+                            settled_ts=settled_ts_l, interval_h=old_iv_l,
+                            rate_8h_pct=float(prev_rate_l), notional_usd=pos.notional_usd,
+                            detected_ts=now))
                         pos.last_settlement_long_ts = max(pos.last_settlement_long_ts,
                                                           pos.next_funding_long_ts)
                 elif pos.last_settlement_long_ts <= 0:
@@ -441,6 +792,14 @@ class ArbEngine:
                 new_ts_s = float(sl.next_funding_ts)
                 if pos.next_funding_short_ts > 0:
                     if new_ts_s > pos.next_funding_short_ts + 1.0:
+                        settled_ts_s = pos.next_funding_short_ts
+                        prev_rate_s = (pos.last_short_rate_8h_pct
+                                       if pos.last_short_rate_8h_pct is not None else sl.rate_8h_pct)
+                        settled_events.append(record_settlement(
+                            pos, side="short", exchange=pos.short_exchange,
+                            settled_ts=settled_ts_s, interval_h=old_iv_s,
+                            rate_8h_pct=float(prev_rate_s), notional_usd=pos.notional_usd,
+                            detected_ts=now))
                         pos.last_settlement_short_ts = max(pos.last_settlement_short_ts,
                                                            pos.next_funding_short_ts)
                 elif pos.last_settlement_short_ts <= 0:
@@ -489,6 +848,38 @@ class ArbEngine:
                 short_interval_h=pos.funding_interval_short_h,
                 now=now,
             )
+            # 资金费逐笔现金流预测（6/12/24h；仅展示/审计，不参与任何决策）
+            forecast = simulate_position_cashflow(pos, now, tuple(settings.CASHFLOW_HORIZONS_H))
+            summary = summarize_settlements(pos.cashflow_settlements)
+            if summary.get("count"):
+                forecast["settlements_summary"] = summary
+            pos.cashflow_forecast = forecast
+            sig = json.dumps({
+                "inputs": forecast.get("inputs"),
+                "horizons": {k: {kk: vv for kk, vv in v.items() if kk != "events"}
+                             for k, v in (forecast.get("horizons") or {}).items()},
+                "n_events": {k: len(v.get("events") or [])
+                             for k, v in (forecast.get("horizons") or {}).items()},
+                "settlements": summary,
+            }, sort_keys=True, ensure_ascii=False, default=str)
+            if self._cashflow_sig.get(pos.id) != sig:
+                self._cashflow_sig[pos.id] = sig
+                self._audit_event("CASHFLOW_FORECAST", {
+                    "position_id": pos.id, "coin": pos.coin,
+                    "forecast": forecast, "settlements_summary": summary,
+                    "note": "第一阶段仅展示/审计，不参与开仓/轮换决策",
+                }, trade_id=pos.id)
+            for ev in settled_events:
+                self._audit_event("FUNDING_SETTLEMENT", {
+                    "position_id": pos.id, "coin": pos.coin, **ev,
+                }, trade_id=pos.id)
+                pred_txt = ("无对应预测" if ev.get("predicted_usd") is None
+                            else f"预测 ${ev['predicted_usd']:+.4f}，差异 ${ev['diff_usd']:+.4f}")
+                self._log(
+                    f"  资金费结算观测 {pos.coin} {'多' if ev['side'] == 'long' else '空'}腿 "
+                    f"{ev['exchange']}：{ev['actual_usd']:+.4f} USD（{pred_txt}；"
+                    f"来源 {ev['source']}，实际账单待接入交易所收入流水后替换）"
+                )
             pos.last_quote_ts = now
             if pos.mode == "price":
                 pos.low_apr_streak = pos.low_apr_streak + 1 if apr < self.policy.exit_min_apr else 0
@@ -536,12 +927,15 @@ class ArbEngine:
             mode_txt = "价差" if pos.mode == "price" else "资费"
             spread_profit_txt = (f" | 价差剩余面值 ${pos.last_spread_profit_usd:+.2f}"
                                  if pos.mode == "price" and pos.last_spread_profit_usd is not None else "")
+            cashflow_txt = ""
+            if getattr(settings, "CASHFLOW_LOG", True) and pos.cashflow_forecast:
+                cashflow_txt = f" | 现金流预测 {format_cashflow_line(pos.cashflow_forecast)}"
             self._log(
                 f"盯市 {pos.coin}[{mode_txt}]：gap {gap:+.4f}%/8h → APR {apr:,.0f}%{gap_txt} | "
                 f"多@{pos.long_exchange} {ll.price}（{ll.rate_8h_pct:+.4f}%/8h） "
                 f"空@{pos.short_exchange} {sl.price}（{sl.rate_8h_pct:+.4f}%/8h） | "
                 f"时薪 ${pos.funding_hourly_usd:+.4f}/h 下一笔资费 ${pos.next_funding_income_usd:+.4f}"
-                f"{spread_profit_txt}{basis_txt} | 累计预估资费 ${pos.funding_est_usd:+.4f}"
+                f"{spread_profit_txt}{basis_txt} | 累计预估资费 ${pos.funding_est_usd:+.4f}{cashflow_txt}"
             )
 
     # ------------------------------------------------------------------ 实时费率档
@@ -582,6 +976,12 @@ class ArbEngine:
             self.policy.fee_bps = self.fee_bps
             self._log("实时费率档更新：" + "，".join(changed))
 
+    @staticmethod
+    def _check_quote_freshness(legs: list[tuple[str, str]], metas: dict[str, dict],
+                               now_wall: float | None = None) -> str:
+        """盘口数据年龄与两腿交易所时间戳偏差检查；返回空串=通过。"""
+        return check_quote_freshness(legs, metas, now_wall)
+
     # ------------------------------------------------------------------ 开仓前检查
     def _preflight(self, cand: Opportunity, notional: float,
                    released_margin_usd: dict[str, float] | None = None) -> str:
@@ -609,6 +1009,7 @@ class ArbEngine:
 
         # ---------- 实时盘口（缺失时按 ENTRY_REQUIRE_BOOK fail-closed） ----------
         books: dict[str, tuple[float, float]] = {}
+        quote_metas: dict[str, dict] = {}
         for ex, sym in legs:
             try:
                 ba = self.clients[ex].best_bid_ask(sym)
@@ -618,10 +1019,43 @@ class ArbEngine:
             bid, ask = (float(ba[0]), float(ba[1])) if ba else (0.0, 0.0)
             if bid > 0 and ask > 0:
                 books[ex] = (bid, ask)
+                meta_fn = getattr(self.clients[ex], "quote_meta", None)
+                if callable(meta_fn):
+                    try:
+                        meta = meta_fn(sym)
+                    except Exception:  # noqa: BLE001
+                        meta = None
+                    if isinstance(meta, dict):
+                        quote_metas[ex] = meta
             elif settings.ENTRY_REQUIRE_BOOK:
                 return f"{ex} {sym} 实时盘口不可用（fail-closed，拒绝开仓）"
             else:
                 self._log(f"  ! {ex} {sym} 未取到盘口买卖价（ENTRY_REQUIRE_BOOK=false，跳过实时复验）")
+
+        # ---------- 数据质量硬门槛（独立检查，任一失败即拒绝开仓，无综合评分） ----------
+        # ENTRY_REQUIRE_BOOK=false 且两腿盘口均缺失时，尊重显式关闭实时盘口复验的配置；
+        # 只要取得盘口，时间戳元数据/新鲜度/连接状态/买卖价完整性都必须独立通过。
+        quote_legs = [(ex, sym) for ex, sym in legs if ex in books]
+        if quote_legs:
+            missing_meta = check_quote_meta_present(quote_legs, quote_metas)
+            if missing_meta:
+                return missing_meta
+            stale_why = self._check_quote_freshness(quote_legs, quote_metas)
+            if stale_why:
+                return stale_why
+            for ex, sym in quote_legs:
+                book_why = validate_top_of_book(ex, sym, books[ex][0], books[ex][1])
+                if book_why:
+                    return book_why
+            feed_why = check_feed_status(quote_legs, self.clients)
+            if feed_why:
+                return feed_why
+        funding_why = check_funding_freshness(cand)
+        if funding_why:
+            return funding_why
+        contract_why = check_contract_specs(cand, self.clients)
+        if contract_why:
+            return contract_why
 
         if settings.MAX_LEG_SPREAD_PCT > 0:
             for ex, sym in legs:
@@ -751,6 +1185,31 @@ class ArbEngine:
             out[ex] = out.get(ex, 0.0) + margin
         return out
 
+    @staticmethod
+    def _order_dict(r) -> dict | None:
+        if r is None:
+            return None
+        return {
+            "exchange": r.exchange, "symbol": r.symbol, "side": r.side,
+            "ok": bool(r.ok), "filled_qty": r.filled_qty, "avg_price": r.avg_price,
+            "order_id": r.order_id, "client_order_id": r.client_order_id,
+            "latency_ms": round(float(r.latency_ms or 0.0), 3),
+            "reduce_only": bool(r.reduce_only), "uncertain": bool(r.uncertain),
+            "error": r.error, "ts": r.ts,
+        }
+
+    def _maybe_leave_emergency(self, now: float, reason: str) -> bool:
+        """风险处置完成且无减仓/划转残留时退出 EMERGENCY；停机/仍有风险时保持。"""
+        if self.store.halted or self._runtime_state() != rs.EMERGENCY:
+            return False
+        if any(p.delever_active or p.status != "OPEN" for p in self.store.positions):
+            return False
+        if any(t.get("state") in TRANSFER_ACTIVE_STATES for t in self.store.transfers):
+            return False
+        if self._delever_policy_block():
+            return False
+        return self._set_state(rs.NORMAL, reason, now)
+
     # ------------------------------------------------------------------ 开仓
     def _open(self, cand: Opportunity, now: float) -> ScaleInReport:
         lx, sx = cand.long.exchange.lower(), cand.short.exchange.lower()
@@ -778,6 +1237,10 @@ class ArbEngine:
         if why:
             self._log(f"  ✗ 开仓前检查未通过：{why}")
             self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
+            self._audit_event("OPEN_REJECTED", {
+                "coin": cand.coin, "mode": mode, "stage": "preflight", "reason": why,
+                "notional_usd": notional, "candidate": self._audit_opp(cand),
+            }, trade_id="")
             return ScaleInReport(state="REJECTED", symbol=cand.coin, long_exchange=lx, short_exchange=sx,
                                  target_notional_usd=notional, detail=why)
 
@@ -875,11 +1338,70 @@ class ArbEngine:
                 note=f"分批 {report.filled_batches}/{len(report.batches)}",
                 orig_qty_base=base_qty,
                 orig_notional_usd=filled_notional,
+                entry_expected_net_pct=self._safe_expected(cand),
+                entry_conv_note=str(getattr(cand, "conv_note", "") or ""),
             )
+            init_forecast = simulate_position_cashflow(pos, now, tuple(settings.CASHFLOW_HORIZONS_H))
+            pos.cashflow_forecast = init_forecast
+            self._cashflow_sig[pos.id] = json.dumps({
+                "inputs": init_forecast.get("inputs"),
+                "horizons": {k: {kk: vv for kk, vv in v.items() if kk != "events"}
+                             for k, v in (init_forecast.get("horizons") or {}).items()},
+                "n_events": {k: len(v.get("events") or [])
+                             for k, v in (init_forecast.get("horizons") or {}).items()},
+                "settlements": summarize_settlements(pos.cashflow_settlements),
+            }, sort_keys=True, ensure_ascii=False, default=str)
             self.store.add_position(pos)
             self.store.bump("opens", now)
             usd_l = report.filled_notional_long_usd or filled_notional
             usd_s = report.filled_notional_short_usd or filled_notional
+            open_data = {
+                "id": pos.id, "coin": pos.coin, "mode": mode, "status": "OPEN",
+                "long_exchange": lx, "long_symbol": cand.long.symbol,
+                "short_exchange": sx, "short_symbol": cand.short.symbol,
+                "qty": base_qty, "qty_long_base": base_l, "qty_short_base": base_s,
+                "qty_long_native": qty_long_n, "qty_short_native": qty_short_n,
+                "notional_usd": filled_notional,
+                "filled_notional_long_usd": usd_l, "filled_notional_short_usd": usd_s,
+                "leverage": self.leverage, "opened_at": round(now, 3),
+                "entry_price_long": px_l, "entry_price_short": px_s,
+                "entry_price_long_native": px_l_native, "entry_price_short_native": px_s_native,
+                "entry_funding_gap_8h_pct": round(cand.gap_8h_pct, 6),
+                "entry_apr_pct": round(cand.apr_pct, 5),
+                "entry_price_gap_pct": (None if entry_gap is None else round(float(entry_gap), 6)),
+                "long_rate_8h_pct": cand.long.rate_8h_pct,
+                "short_rate_8h_pct": cand.short.rate_8h_pct,
+                "long_interval_h": pos.funding_interval_long_h,
+                "short_interval_h": pos.funding_interval_short_h,
+                "long_next_funding_ts": pos.next_funding_long_ts,
+                "short_next_funding_ts": pos.next_funding_short_ts,
+                "expected_net_pct": pos.entry_expected_net_pct,
+                "expected_annualized_net_pct": self._safe_annualized(cand),
+                "conv_note": pos.entry_conv_note,
+                "entry_cost_pct": entry_cost_pct_val,
+                "entry_fee_usd": round(entry_fee, 6),
+                "fee_source": "taker_fee_bps_estimate",
+                "entry_slippage_pct": entry_slip_pct,
+                "filled_batches": report.filled_batches, "batches_total": len(report.batches),
+                "entry_batches": [
+                    {"index": b.index, "state": b.state, "target_usd": b.target_usd,
+                     "filled_base": b.filled_base, "avg_price_long": b.avg_price_long,
+                     "avg_price_short": b.avg_price_short, "spread_pct": b.spread_pct,
+                     "long": self._order_dict(b.long_result),
+                     "short": self._order_dict(b.short_result)}
+                    for b in report.batches
+                ],
+                "cashflow_forecast": init_forecast,
+                "candidate": self._audit_opp(cand),
+                "run_id": self._run_id,
+            }
+            self._audit_trade("OPEN", open_data, trade_id=pos.id, event_id=f"open-{pos.id}")
+            self._audit_event("CASHFLOW_FORECAST", {
+                "position_id": pos.id, "coin": pos.coin, "source": "open",
+                "forecast": init_forecast,
+                "settlements_summary": summarize_settlements(pos.cashflow_settlements),
+                "note": "第一阶段仅展示/审计，不参与开仓/轮换决策",
+            }, trade_id=pos.id)
             self._log(f"  ✓ 已建仓 {pos.coin} 多 {base_l:g} 币(${usd_l:.2f}) / 空 {base_s:g} 币(${usd_s:.2f}) "
                       f"每腿名义≈${filled_notional:.2f} 均价价差 {entry_gap if entry_gap is not None else 0:+.4f}% "
                       f"入场费≈${entry_fee:.3f}（预估），开仓交易成本≈${filled_notional * entry_cost_pct_val / 100.0:.3f}"
@@ -889,21 +1411,36 @@ class ArbEngine:
             return report
 
         if report.state == UNCERTAIN:
-            self.store.halt(f"开仓 {cand.coin} 下单结果不明（禁止自动重试，需人工对账）：{report.detail}")
+            self._set_state(rs.HALTED,
+                            f"开仓 {cand.coin} 下单结果不明（禁止自动重试，需人工对账）：{report.detail}", now)
             self._log("  ❗下单结果不明，已停止后续批次且引擎停机，需人工核对交易所实际持仓/挂单后处理")
             self._notify(f"开仓 {cand.coin} 下单结果不明，引擎停机", key=f"open-uncertain-{cand.coin}",
                          level="CRITICAL")
+            self._audit_event("OPEN_UNCERTAIN", {
+                "coin": cand.coin, "mode": mode, "state": report.state,
+                "detail": report.detail, "notional_usd": notional,
+                "candidate": self._audit_opp(cand),
+            })
             return report
 
         if report.state == NAKED:
-            self.store.halt(f"开仓 {cand.coin} 出现裸仓：{report.detail}")
+            self._set_state(rs.HALTED, f"开仓 {cand.coin} 出现裸仓：{report.detail}", now)
             self._log("  ❗出现裸仓，引擎停机，需人工处理")
             self._notify(f"开仓 {cand.coin} 出现裸仓，引擎停机：{report.detail}",
                          key=f"open-naked-{cand.coin}", level="CRITICAL")
+            self._audit_event("OPEN_NAKED", {
+                "coin": cand.coin, "mode": mode, "state": report.state,
+                "detail": report.detail, "notional_usd": notional,
+                "candidate": self._audit_opp(cand),
+            })
             return report
 
         self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
         self._log(f"  ✗ 未建仓（{report.state}），{cand.coin} 冷却 {settings.OPEN_FAIL_COOLDOWN_MIN:g} 分钟")
+        self._audit_event("OPEN_FAILED", {
+            "coin": cand.coin, "mode": mode, "state": report.state, "detail": report.detail,
+            "notional_usd": notional, "candidate": self._audit_opp(cand),
+        })
         return report
 
     # ------------------------------------------------------------------ 平仓
@@ -926,12 +1463,24 @@ class ArbEngine:
         elif report.state == CLOSE_NAKED:
             pos.status = "CLOSE_NAKED"
             pos.note = f"平仓残余 多 {report.residual_long:+g} / 空 {report.residual_short:+g}"
-            self.store.halt(f"{pos.coin} 平仓未完成：{report.detail}")
+            self._set_state(rs.HALTED, f"{pos.coin} 平仓未完成：{report.detail}", now)
             self._log("  ❗平仓未完成有残余仓位，引擎停机，需人工处理")
             self._notify(f"平仓未完成 {pos.coin} 出现残余仓位，引擎停机：{report.detail}",
                          key=f"close-naked-{pos.coin}", level="CRITICAL")
+            self._audit_event("CLOSE_NAKED", {
+                "position_id": pos.id, "coin": pos.coin, "reason": reason,
+                "state": report.state, "detail": report.detail,
+                "residual_long": report.residual_long, "residual_short": report.residual_short,
+                "long": self._order_dict(report.long_close),
+                "short": self._order_dict(report.short_close),
+            }, trade_id=pos.id)
         else:
             self._log(f"  ✗ 平仓未执行（{report.state}）：{report.detail}")
+            self._audit_event("CLOSE_FAILED", {
+                "position_id": pos.id, "coin": pos.coin, "reason": reason,
+                "state": report.state, "detail": report.detail,
+                "residual_long": report.residual_long, "residual_short": report.residual_short,
+            }, trade_id=pos.id)
         return report
 
     def _realize(self, pos: Position, report: CloseReport, now: float, reason: str) -> None:
@@ -994,6 +1543,44 @@ class ArbEngine:
             "reason": reason,
         }
         self.store.record_trade(trade)
+        settlements = list(getattr(pos, "cashflow_settlements", []) or [])
+        funding_summary = summarize_settlements(settlements)
+        funding_diff = sum(float(e.get("diff_usd") or 0.0) for e in settlements
+                           if e.get("diff_usd") is not None)
+        ledger_close = dict(trade)
+        ledger_close.update({
+            "status": "CLOSED",
+            "long_symbol": pos.long_symbol, "short_symbol": pos.short_symbol,
+            "qty": pos.qty, "qty_long_base": base_l, "qty_short_base": base_s,
+            "qty_long_native": pos.qty_long, "qty_short_native": pos.qty_short,
+            "notional_usd": pos.notional_usd,
+            "entry_price_long_native": pos.entry_price_long * pm_l,
+            "entry_price_short_native": pos.entry_price_short * pm_s,
+            "exit_price_long_native": exit_l_native, "exit_price_short_native": exit_s_native,
+            "entry_fee_usd": round(pos.entry_fee_usd, 6),
+            "exit_fee_usd": round(exit_fee, 6),
+            "fee_source": "taker_fee_bps_estimate",
+            "basis_pnl_usd": round(price_pnl, 5),
+            "funding_est_usd": round(pos.funding_est_usd, 5),
+            "funding_observed_usd": funding_summary.get("actual_usd"),
+            "funding_predicted_usd": funding_summary.get("predicted_usd"),
+            "funding_settlements_count": funding_summary.get("count"),
+            "funding_settlements": settlements,
+            "funding_settlements_summary": funding_summary,
+            "funding_prediction_diff_usd": round(funding_diff, 6),
+            "entry_expected_net_pct": pos.entry_expected_net_pct,
+            "entry_conv_note": pos.entry_conv_note or "",
+            "final_net_usd": round(total, 5),
+            "final_net_pct_on_notional": (
+                round(total / pos.notional_usd * 100.0, 5) if pos.notional_usd > 0 else None),
+            "rotation_reason": reason,
+            "exit_orders": {
+                "long": self._order_dict(report.long_close),
+                "short": self._order_dict(report.short_close),
+                "retries": [self._order_dict(r) for r in report.retries],
+            },
+        })
+        self._audit_trade("CLOSE", ledger_close, trade_id=pos.id, event_id=f"close-{pos.id}")
         self._log(
             f"  $ 已实现（预估）{pos.coin}：基差/价差 {price_pnl:+.4f} + 资费 {pos.funding_est_usd:+.4f} "
             f"− 手续费 {fee_total:.4f} = {total:+.4f} USD | 持有 {(now - pos.entry_ts) / 60.0:.1f} 分钟"
@@ -1035,6 +1622,15 @@ class ArbEngine:
                 if task.get("last_error"):
                     msg += f" | {task['last_error']}"
                 self._log("  " + msg)
+                self._audit_event("TRANSFER_UPDATE", {
+                    "task_id": task.get("id"), "position_id": task.get("position_id"),
+                    "coin": task.get("coin"), "from_state": before, "to_state": after,
+                    "source_exchange": task.get("source_exchange"),
+                    "dest_exchange": task.get("dest_exchange"),
+                    "amount_usd": amt, "net_usd": net,
+                    "network": task.get("network"), "ambiguous": is_ambiguous,
+                    "last_error": task.get("last_error") or "",
+                }, trade_id=str(task.get("position_id") or ""))
             tid = task.get("id")
             route = f"{task.get('source_exchange')}→{task.get('dest_exchange')} ${float(task.get('amount_usd') or 0.0):.2f}"
             if is_ambiguous and not was_ambiguous:
@@ -1194,6 +1790,32 @@ class ArbEngine:
             "reason": f"分级减仓第{step}次：{reason}",
         }
         self.store.record_trade(trace)
+        partial_ledger = dict(trace)
+        partial_ledger.update({
+            "partial_state": rep.state, "target_base": rep.target_base,
+            "close_fraction": rep.close_fraction,
+            "entry_fee_alloc_usd": round(entry_fee_alloc, 6),
+            "entry_fee_long_usd": round(entry_fee_l, 6),
+            "entry_fee_short_usd": round(entry_fee_s, 6),
+            "exit_fee_long_usd": round(exit_fee_l, 6),
+            "exit_fee_short_usd": round(exit_fee_s, 6),
+            "fee_source": "taker_fee_bps_estimate",
+            "basis_pnl_usd": round(price_pnl, 5),
+            "funding_settlements_summary": summarize_settlements(
+                list(getattr(pos, "cashflow_settlements", []) or [])),
+            "entry_expected_net_pct": pos.entry_expected_net_pct,
+            "entry_conv_note": pos.entry_conv_note or "",
+            "exit_price_long_native": rep.avg_price_long,
+            "exit_price_short_native": rep.avg_price_short,
+            "exit_orders": {
+                "limits": [self._order_dict(r) for r in rep.limit_results],
+                "fallbacks": [self._order_dict(r) for r in rep.fallback_results],
+                "retries": [self._order_dict(r) for r in rep.retries],
+            },
+            "final_net_usd": round(total, 5),
+        })
+        self._audit_trade("PARTIAL_CLOSE", partial_ledger, trade_id=pos.id,
+                          event_id=f"partial-{pos.id}-{step}-{int(now * 1000)}")
 
         # 选择盈利腿 → 亏损腿直连划转
         if net_l > 0 and net_s < 0:
@@ -1295,6 +1917,22 @@ class ArbEngine:
             f"{settings.DELEVER_MAX_STEPS} 次，两腿同步减 {settings.DELEVER_CLOSE_PCT:g}%）",
             key=f"delever-{pos.coin}-{step}", level="CRITICAL",
         )
+        self._set_state(rs.EMERGENCY,
+                        f"{pos.coin} 强平缓冲消耗 {max_cons:.1f}% ≥ "
+                        f"{settings.DELEVER_TRIGGER_CONSUMED_PCT:g}%，触发分级减仓第 {step} 次", now)
+        self._audit_event("DELEVER_TRIGGER", {
+            "position_id": pos.id, "coin": pos.coin, "step": step,
+            "step_max": settings.DELEVER_MAX_STEPS,
+            "leg": leg, "consumed_pct": max_cons,
+            "consumed_long_pct": consumed_info[0], "consumed_short_pct": consumed_info[1],
+            "trigger_pct": settings.DELEVER_TRIGGER_CONSUMED_PCT,
+            "close_pct": settings.DELEVER_CLOSE_PCT,
+            "init_liq_dist_long_pct": pos.init_liq_dist_long_pct,
+            "init_liq_dist_short_pct": pos.init_liq_dist_short_pct,
+            "liq_dist_long_pct": chk.liq_dist_long_pct,
+            "liq_dist_short_pct": chk.liq_dist_short_pct,
+            "reason": "强平缓冲消耗触发",
+        }, trade_id=pos.id)
         try:
             rep = self.executor.close_partial(
                 pos.coin, pos.long_exchange, pos.long_symbol, pos.short_exchange, pos.short_symbol,
@@ -1322,10 +1960,40 @@ class ArbEngine:
                 f"  强平基线已按减仓后重置：多 {pos.init_liq_dist_long_pct:.2f}% / "
                 f"空 {pos.init_liq_dist_short_pct:.2f}%"
             )
-            self._create_delever_transfer(pos, now, info, step, max_cons)
+            task = self._create_delever_transfer(pos, now, info, step, max_cons)
             self._process_transfers(now)
+            self._audit_event("DELEVER_DONE", {
+                "position_id": pos.id, "coin": pos.coin, "step": step,
+                "remaining_base_long": info["remaining_l"], "remaining_base_short": info["remaining_s"],
+                "remaining_notional_usd": pos.notional_usd,
+                "closed_base": (info["closed_l"] + info["closed_s"]) / 2.0,
+                "closed_base_long": info["closed_l"], "closed_base_short": info["closed_s"],
+                "price_pnl_usd": round(info["price_pnl"], 6),
+                "fee_usd": round(info["fee_total"], 6),
+                "funding_alloc_usd": round(info["funding_alloc"], 6),
+                "final_step_net_usd": round(info["total"], 6),
+                "transfer_id": (task.get("id") if isinstance(task, dict) else None),
+            }, trade_id=pos.id)
             self.store.save()
             return "delevered", rep, None
+
+        if rep.state == PARTIAL_UNCERTAIN:
+            self._apply_partial_close(pos, rep, now, "强平缓冲消耗（下单结果不明）", step, chk)
+            pos.last_delever_ts = now
+            pos.status = "PARTIAL_NAKED"
+            self._set_state(rs.HALTED,
+                            f"{pos.coin} 分级减仓下单结果不明（禁止自动补单，需人工核对）：{rep.detail}", now)
+            self._log("  ❗分级减仓下单结果不明，已停止自动补单，引擎停机，需人工核对交易所持仓/挂单")
+            self._notify(
+                f"分级减仓 {pos.coin} 下单结果不明，引擎停机：{rep.detail}",
+                key=f"delever-partial-uncertain-{pos.coin}-{step}", level="CRITICAL",
+            )
+            self._audit_event("DELEVER_PARTIAL_UNCERTAIN", {
+                "position_id": pos.id, "coin": pos.coin, "step": step,
+                "detail": rep.detail, "closed_base_long": rep.closed_base_long,
+                "closed_base_short": rep.closed_base_short,
+            }, trade_id=pos.id)
+            return "partial_uncertain", rep, None
 
         if rep.state == PARTIAL_NAKED:
             self._apply_partial_close(pos, rep, now, "强平缓冲消耗（两腿成交不齐）", step, chk)
@@ -1341,6 +2009,13 @@ class ArbEngine:
                 f"{rep.remaining_base_short:g} 币），立即全平残余",
                 key=f"delever-partial-naked-{pos.coin}-{step}", level="CRITICAL",
             )
+            self._audit_event("DELEVER_PARTIAL_NAKED", {
+                "position_id": pos.id, "coin": pos.coin, "step": step,
+                "detail": rep.detail, "closed_base_long": rep.closed_base_long,
+                "closed_base_short": rep.closed_base_short,
+                "remaining_base_long": rep.remaining_base_long,
+                "remaining_base_short": rep.remaining_base_short,
+            }, trade_id=pos.id)
             crep = self._emergency_close(
                 pos, now,
                 f"分级减仓成交不齐（残余 多 {rep.remaining_base_long:g}/空 {rep.remaining_base_short:g} 币）",
@@ -1356,6 +2031,11 @@ class ArbEngine:
             )
         else:
             self._log(f"  ! 分级减仓未执行（{rep.state}）：{rep.detail}")
+        self._audit_event("DELEVER_FAILED", {
+            "position_id": pos.id, "coin": pos.coin, "step": step,
+            "state": rep.state, "detail": rep.detail,
+            "consumed_pct": max_cons, "leg": leg,
+        }, trade_id=pos.id)
         return "failed", rep, None
 
     def _maybe_restore(self, pos: Position, now: float, chk: HedgeCheck,
@@ -1477,6 +2157,12 @@ class ArbEngine:
             )
             self._notify(f"分级减仓恢复完成 {pos.coin}：剩余名义 ${cur_notional:.2f} 已达原目标，"
                          f"无需加仓，持仓恢复正常", key=f"restore-done-{pos.coin}", level="INFO")
+            self._audit_event("RESTORE", {
+                "position_id": pos.id, "coin": pos.coin, "action": "no_add_needed",
+                "remaining_notional_usd": cur_notional, "orig_notional_usd": orig_notional,
+                "remaining_base_long": cur_base_l, "remaining_base_short": cur_base_s,
+            }, trade_id=pos.id)
+            self._maybe_leave_emergency(now, f"{pos.coin} 分级减仓恢复完成（无需加仓），退出 EMERGENCY")
             return None
         budget = min(cap_notional, cap_avail)
         if budget < settings.DELEVER_RESTORE_MIN_USD or budget <= 0:
@@ -1506,6 +2192,13 @@ class ArbEngine:
             f"（每腿可恢复名义 ${budget:.2f}；当前 ${cur_notional:.2f} → 目标~${orig_notional:.2f}，"
             f"币数 {cur_base:g} → 原 {orig_base:g}，可用保证金 多 ${avail_l:.2f}/空 ${avail_s:.2f}）"
         )
+        self._set_state(rs.EMERGENCY, f"{pos.coin} 分级减仓恢复加仓执行中", now)
+        self._audit_event("RESTORE", {
+            "position_id": pos.id, "coin": pos.coin, "action": "add_position_start",
+            "budget_usd": budget, "cur_notional_usd": cur_notional,
+            "orig_notional_usd": orig_notional, "cur_base": cur_base, "orig_base": orig_base,
+            "avail_long_usd": avail_l, "avail_short_usd": avail_s,
+        }, trade_id=pos.id)
         try:
             report = self.scaled.execute(
                 pos.coin, lx, sx, budget,
@@ -1523,16 +2216,25 @@ class ArbEngine:
         self._log("  " + report.summary().replace("\n", "\n  "))
 
         if report.state == UNCERTAIN:
-            self.store.halt(f"分级减仓恢复 {pos.coin} 下单结果不明（禁止自动重试，需人工对账）：{report.detail}")
+            self._set_state(rs.HALTED,
+                            f"分级减仓恢复 {pos.coin} 下单结果不明（禁止自动重试，需人工对账）：{report.detail}", now)
             self._log("  ❗恢复加仓下单结果不明，已停止后续批次且引擎停机，需人工核对实际持仓/挂单")
             self._notify(f"分级减仓恢复 {pos.coin} 下单结果不明，引擎停机：{report.detail}",
                          key=f"restore-uncertain-{pos.coin}", level="CRITICAL")
+            self._audit_event("RESTORE_UNCERTAIN", {
+                "position_id": pos.id, "coin": pos.coin, "detail": report.detail,
+                "budget_usd": budget,
+            }, trade_id=pos.id)
             return report
         if report.state == NAKED:
-            self.store.halt(f"分级减仓恢复 {pos.coin} 出现裸仓：{report.detail}")
+            self._set_state(rs.HALTED, f"分级减仓恢复 {pos.coin} 出现裸仓：{report.detail}", now)
             self._log("  ❗恢复加仓出现裸仓，引擎停机，需人工处理")
             self._notify(f"分级减仓恢复 {pos.coin} 出现裸仓，引擎停机：{report.detail}",
                          key=f"restore-naked-{pos.coin}", level="CRITICAL")
+            self._audit_event("RESTORE_NAKED", {
+                "position_id": pos.id, "coin": pos.coin, "detail": report.detail,
+                "budget_usd": budget,
+            }, trade_id=pos.id)
             return report
         if not report.ok:
             self._log(
@@ -1605,6 +2307,22 @@ class ArbEngine:
             f"每腿名义≈${pos.notional_usd:.2f}，持仓恢复正常",
             key=f"restore-done-{pos.coin}", level="INFO",
         )
+        self._audit_event("RESTORE", {
+            "position_id": pos.id, "coin": pos.coin, "action": "add_position_done",
+            "add_base_long": add_l, "add_base_short": add_s,
+            "add_notional_usd": add_notional, "add_fee_usd": round(add_fee, 6),
+            "new_base_long": new_base_l, "new_base_short": new_base_s,
+            "new_notional_usd": pos.notional_usd,
+            "avg_add_price_long": avg_add_l_coin, "avg_add_price_short": avg_add_s_coin,
+            "entry_batches": [
+                {"index": b.index, "state": b.state, "filled_base": b.filled_base,
+                 "avg_price_long": b.avg_price_long, "avg_price_short": b.avg_price_short,
+                 "long": self._order_dict(b.long_result),
+                 "short": self._order_dict(b.short_result)}
+                for b in report.batches
+            ],
+        }, trade_id=pos.id)
+        self._maybe_leave_emergency(now, f"{pos.coin} 分级减仓恢复完成，退出 EMERGENCY")
         return report
 
     # ------------------------------------------------------------------ 仓位维护 / 紧急风控
@@ -1617,7 +2335,8 @@ class ArbEngine:
         now = self._now() if now is None else float(now)
         self._process_transfers(now)
         if self.store.halted:
-            return {"ts": now, "halted": True, "checked": 0, "results": [], "closed": []}
+            return {"ts": now, "halted": True, "checked": 0, "results": [], "closed": [],
+                    "state": rs.HALTED}
         positions = [p for p in self.store.positions if p.status == "OPEN"]
         if not positions:
             self._guard_stale_cycles = 0
@@ -1626,14 +2345,20 @@ class ArbEngine:
                 self._log("  ✓ 当前无持仓，解除数据暂停")
                 self._notify("仓位数据暂停已解除：当前无持仓，恢复交易决策", key="data-stale-recovered",
                              level="INFO")
+            cur = self._runtime_state()
+            if cur == rs.EMERGENCY:
+                self._maybe_leave_emergency(now, "当前无持仓且无减仓/划转残留，退出 EMERGENCY")
+            elif cur in (rs.RECOVERING, rs.DEGRADED):
+                self._set_state(rs.NORMAL, f"当前无持仓，{cur} 确认无风险后恢复 NORMAL", now)
             return {"ts": now, "halted": False, "checked": 0, "results": [], "closed": [],
-                    "stale_paused": False}
+                    "stale_paused": False, "state": self._runtime_state()}
 
         results: list[HedgeCheck] = []
         closed: list[dict] = []
         delevered: list[dict] = []
         restored: list[dict] = []
         any_state_changed = False
+        risk_pending = False
         for pos in positions:
             chk = self.monitor.check(pos, now)
             results.append(chk)
@@ -1657,6 +2382,8 @@ class ArbEngine:
                 closed.append({"coin": pos.coin, "report": rep})
                 self._guard_log.pop(pos.id, None)
                 any_state_changed = True
+                if not rep.closed and not self.store.halted:
+                    risk_pending = True
                 if self.store.halted:
                     break
                 continue
@@ -1664,9 +2391,8 @@ class ArbEngine:
             if chk.level == LEVEL_HALT:
                 reason = "；".join(chk.issues)
                 self._log(f"❗仓位巡检异常 {pos.coin}：{reason}")
-                self.store.halt(f"仓位巡检异常（{pos.coin}）：{reason}")
+                self._set_state(rs.HALTED, f"仓位巡检异常（{pos.coin}）：{reason}", now)
                 self._guard_log[pos.id] = (LEVEL_HALT, now, reason)
-                self.store.save()
                 self._notify(f"仓位巡检异常 {pos.coin}，引擎停机：{reason}",
                              key=f"guard-halt-{pos.coin}", level="CRITICAL")
                 any_state_changed = True
@@ -1689,6 +2415,8 @@ class ArbEngine:
                     closed.append({"coin": pos.coin, "report": rep})
                     self._guard_log.pop(pos.id, None)
                     any_state_changed = True
+                    if not rep.closed and not self.store.halted:
+                        risk_pending = True
                     if self.store.halted:
                         break
                     continue
@@ -1710,6 +2438,10 @@ class ArbEngine:
                     if crep is not None:
                         closed.append({"coin": pos.coin, "report": crep})
                     self._guard_log.pop(pos.id, None)
+                    if crep is not None and not crep.closed and not self.store.halted:
+                        risk_pending = True
+                elif outcome in ("failed", "partial_uncertain"):
+                    risk_pending = True
                 if self.store.halted:
                     break
                 continue
@@ -1723,8 +2455,8 @@ class ArbEngine:
                     if self.store.halted:
                         break
 
+        all_data_ok = bool(results) and all(c.data_ok for c in results)
         if not self.store.halted:
-            all_data_ok = bool(results) and all(c.data_ok for c in results)
             if all_data_ok or closed:
                 self._guard_stale_cycles = 0
                 if self._data_stale_paused:
@@ -1752,11 +2484,25 @@ class ArbEngine:
                         key="data-stale-pause", level="CRITICAL",
                     )
 
+            # 状态机收敛：数据恢复解除 DEGRADED；恢复对账确认后退出 RECOVERING；
+            # 风险处置完成且无减仓/划转残留时退出 EMERGENCY。
+            if all_data_ok:
+                cur = self._runtime_state()
+                if cur == rs.DEGRADED:
+                    self._set_state(rs.NORMAL, "仓位巡检数据恢复完整，解除 DEGRADED", now)
+                elif cur == rs.RECOVERING:
+                    if self._delever_policy_block() or any(p.delever_active for p in positions):
+                        self._set_state(rs.EMERGENCY, "恢复期发现减仓/划转/未完成风险处置，转 EMERGENCY", now)
+                    else:
+                        self._set_state(rs.NORMAL, "启动/恢复对账后首轮巡检确认持仓完整，退出 RECOVERING", now)
+                elif cur == rs.EMERGENCY and not risk_pending:
+                    self._maybe_leave_emergency(now, "巡检确认风险处置完成且无减仓/划转残留，退出 EMERGENCY")
+
         if any_state_changed and not self.store.halted:
             self.store.save()
         return {"ts": now, "halted": self.store.halted, "checked": len(positions),
                 "results": results, "closed": closed, "stale_paused": self._data_stale_paused,
-                "delevered": delevered, "restored": restored}
+                "delevered": delevered, "restored": restored, "state": self._runtime_state()}
 
     def _log_guard_check(self, pos: Position, chk: HedgeCheck, now: float) -> None:
         prev = self._guard_log.get(pos.id)
@@ -1777,6 +2523,7 @@ class ArbEngine:
                      key=f"emergency-{pos.coin}", level="CRITICAL")
         if check is not None and check.summary():
             self._log(f"  巡检快照：{check.summary()}")
+        self._set_state(rs.EMERGENCY, f"紧急风控 {pos.coin}：{reason}", now)
         rep = self._close(pos, now, f"紧急风控：{reason}")
         if rep.closed:
             self.store.set_cooldown(pos.coin, settings.EMERGENCY_COOLDOWN_MIN, now)
@@ -1788,11 +2535,29 @@ class ArbEngine:
                 f"（{settings.EMERGENCY_PAUSE_MIN:g} 分钟）"
             )
             self.store.save()
+            self._audit_event("EMERGENCY_CLOSE", {
+                "position_id": pos.id, "coin": pos.coin, "reason": reason,
+                "closed": True, "state": rep.state,
+                "cooldown_until": self.store.cooldowns.get(pos.coin),
+                "risk_pause_until": pause_until,
+            }, trade_id=pos.id)
+            self._maybe_leave_emergency(now, f"{pos.coin} 紧急平仓完成且无残留风险，退出 EMERGENCY")
+        else:
+            self._audit_event("EMERGENCY_CLOSE", {
+                "position_id": pos.id, "coin": pos.coin, "reason": reason,
+                "closed": False, "state": rep.state, "detail": rep.detail,
+                "residual_long": rep.residual_long, "residual_short": rep.residual_short,
+            }, trade_id=pos.id)
         return rep
 
     # ------------------------------------------------------------------ 状态
     def _log_status(self, now: float) -> None:
-        extra = f" | 停机：{self.store.halt_reason}" if self.store.halted else ""
+        cur = self._runtime_state()
+        extra = f" | 运行状态：{rs.describe(cur)}"
+        if self.store.state_reason:
+            extra += f"（{self.store.state_reason}）"
+        if self.store.halted:
+            extra += f" | 停机：{self.store.halt_reason}"
         if self._data_stale_paused:
             extra += " | 数据暂停（等待数据恢复，不盲目平仓）"
         self._log(
@@ -1843,6 +2608,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--clear-halt", action="store_true", help="清除停机标志后启动")
     ap.add_argument("--reconcile", action="store_true",
                     help="仅执行启动对账并退出：核对账本与交易所实际持仓（不自动改账本/仓位）")
+    ap.add_argument("--status", action="store_true",
+                    help="仅打印运行状态/持仓/账本概览并退出（停机状态也可查询）")
+    ap.add_argument("--ledger-verify", action="store_true",
+                    help="仅校验独立审计账本哈希链/校验和并退出")
+    ap.add_argument("--backup-ledger", action="store_true",
+                    help="立即备份独立审计账本并退出")
     ap.add_argument("--no-log-file", action="store_true", help="不写 logs/engine_*.log")
     return ap.parse_args(argv)
 
@@ -1851,12 +2622,27 @@ def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdout()
     args = _parse_args(argv)
     state_path = Path(args.state) if args.state else settings.DATA_DIR / "state.json"
+
+    # 账本离线维护命令不依赖交易客户端/停机状态，人工随时可执行
+    if args.ledger_verify or args.backup_ledger:
+        led = AuditLedger(state_path.parent)
+        if args.backup_ledger:
+            res = led.backup_now()
+            out = res if res is not None else {"error": "backup failed", "errors": led.errors[-5:]}
+            print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+            return 0 if res is not None else 1
+        ver = led.verify()
+        print(json.dumps(ver, ensure_ascii=False, indent=2, default=str))
+        return 0 if ver.get("ok") else 2
+
     if args.reset_state and state_path.exists():
         state_path.unlink()
 
     store = StateStore(state_path)
+    clear_next = ""
     if args.clear_halt:
-        store.clear_halt()
+        clear_next = rs.RECOVERING if store.positions else rs.NORMAL
+        store.clear_halt(next_state=clear_next, reason="人工清除停机")
         store.save()
 
     listener = SignalListener(min_apr=args.min_apr)
@@ -1865,10 +2651,22 @@ def main(argv: list[str] | None = None) -> int:
     policy = RotationPolicy(fee_bps=listener.fee_bps, max_positions=args.max_positions,
                             exit_min_apr=args.exit_min_apr)
     price_history = SpreadHistoryProvider() if settings.PRICE_CONV_ENABLED else None
+    ledger = AuditLedger(state_path.parent)
+    funding_history = FundingHistoryProvider() if settings.FUNDING_SPIKE_ENABLED else None
     log_file = None if args.no_log_file else settings.LOG_DIR / f"engine_{datetime.now():%Y%m%d}.log"
     engine = ArbEngine(listener, executor, clients, store, policy,
                        log_fn=print, log_file=log_file, pages=args.pages,
-                       price_history=price_history)
+                       price_history=price_history, ledger=ledger,
+                       funding_history=funding_history)
+    if args.clear_halt:
+        engine._audit_event("STATE_TRANSITION", {
+            "from": rs.HALTED, "to": clear_next, "reason": "人工清除停机",
+            "state_snapshot": store.state_snapshot(),
+        })
+    if args.status:
+        print(json.dumps(engine.status_report(), ensure_ascii=False, indent=2, default=str))
+        engine.alerts.close(timeout=2.0)
+        return 0
 
     # 启动强制对账：纸面跳过；实盘/模拟盘不一致、孤立持仓或查询失败 → fail-closed 停机
     rec = reconcile_state_on_startup(store, clients, log_fn=engine._log)
@@ -1878,19 +2676,31 @@ def main(argv: list[str] | None = None) -> int:
         if not rec.ok:
             engine._log("对账未通过：未自动修改账本或交易所仓位；请人工核对后修正 state 文件/手动处理"
                         "孤立持仓，再运行 --reconcile 复检")
+        engine._audit_event("RECONCILE", {"ok": bool(rec.ok), "issues": list(rec.issues)})
         engine.alerts.close(timeout=2.0)
         return 0 if rec.ok else 2
     if not rec.ok:
         msg = "启动对账失败（fail-closed，未自动改账本/仓位）：" + "；".join(rec.issues)
+        engine._audit_event("RECONCILE", {"ok": False, "issues": list(rec.issues)})
         if not store.halted:
-            store.halt(msg)
-            store.save()
+            engine._set_state(rs.HALTED, msg, engine._now())
         engine._notify(msg + "；请人工核对后处理，再运行 --clear-halt", key="startup-reconcile-failed",
                        level="CRITICAL", force=True)
+    else:
+        engine._audit_event("RECONCILE", {"ok": True, "issues": list(rec.issues)})
+        cur = engine._runtime_state()
+        if store.positions and cur == rs.NORMAL:
+            engine._set_state(rs.RECOVERING,
+                              "启动对账通过，存在持仓，等待首轮巡检确认后恢复 NORMAL", engine._now())
+        elif not store.positions and cur == rs.RECOVERING:
+            engine._set_state(rs.NORMAL, "启动对账通过且无持仓，恢复 NORMAL", engine._now())
 
     live = any(c.live for c in clients.values())
     if live and settings.SANDBOX:
         mode = "模拟盘 DEMO（SANDBOX=true，不碰真钱）"
+        if getattr(settings, "SANDBOX_MAINNET_MARKET_DATA", True) and any(
+                getattr(c, "market_data_source", "") == "mainnet_public" for c in clients.values()):
+            mode += "；行情=主网公开只读接口，下单/账户/持仓=模拟盘"
     elif live:
         mode = "真实下单 LIVE"
     else:

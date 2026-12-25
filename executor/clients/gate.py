@@ -13,8 +13,9 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo,
-                                   TradingClient, is_uncertain_error, make_client_order_id)
+from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
+                                   OrderState, RiskInfo, TradingClient, is_uncertain_error,
+                                   make_client_order_id)
 
 
 class GateClient(TradingClient):
@@ -26,10 +27,13 @@ class GateClient(TradingClient):
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
                  timeout: float = 5.0, base_url: str | None = None,
-                 order_timeout: float | None = None) -> None:
+                 order_timeout: float | None = None,
+                 market_data_base: str | None = None) -> None:
         if not api_key or not api_secret:
             raise LiveClientUnavailable("gate: 缺少 API Key/Secret（GATE_API_KEY / GATE_API_SECRET）")
         self.base = (base_url or self.BASE).rstrip("/")
+        self.market_data_base = (market_data_base or "").rstrip("/")
+        self.market_data_source = "mainnet_public" if self.market_data_base else "direct"
         self.api_key = api_key
         self.api_secret = api_secret.encode()
         self.proxies = proxies
@@ -47,12 +51,16 @@ class GateClient(TradingClient):
         qs = urlencode(query or {})
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        # 沙盒混合行情：只读盘口/深度走主网公开接口（无需 Key、不签名）
+        public = (not signed and method.upper() == "GET" and bool(self.market_data_base)
+                  and path == f"/api/v4/futures/{self.SETTLE}/order_book")
         if signed:
             ts = str(int(time.time()))
             payload = f"{method.upper()}\n{path}\n{qs}\n{hashlib.sha512(body_str.encode()).hexdigest()}\n{ts}"
             sign = hmac.new(self.api_secret, payload.encode(), hashlib.sha512).hexdigest()
             headers.update({"KEY": self.api_key, "Timestamp": ts, "SIGN": sign})
-        url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+        base = self.market_data_base if public else self.base
+        url = f"{base}{path}" + (f"?{qs}" if qs else "")
         resp = self.session.request(method, url, data=body_str if body is not None else None,
                                     headers=headers, proxies=self.proxies,
                                     timeout=self.timeout if timeout is None else timeout)
@@ -126,6 +134,71 @@ class GateClient(TradingClient):
         d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/positions/{symbol}", signed=True)
         return float(d.get("size") or 0)
 
+    @staticmethod
+    def _gate_text(cid: str) -> str:
+        return f"t-{cid}"[:28]
+
+    def _order_state(self, data: dict, symbol: str, cid: str) -> OrderState:
+        total = abs(float(data.get("size") or 0))
+        left = abs(float(data.get("left") or 0))
+        filled = max(0.0, total - left)
+        raw_status = str(data.get("status") or "").lower()
+        finish_as = str(data.get("finish_as") or "").lower()
+        if raw_status == "open":
+            status = "open"
+        elif raw_status == "finished" or finish_as:
+            if finish_as in ("filled", "reduce_only") or (not finish_as and left <= 0 and filled > 0):
+                status = "filled"
+            elif finish_as:
+                status = finish_as
+            else:
+                status = "finished"
+        else:
+            status = raw_status or ("filled" if filled > 0 and left <= 0 else "open")
+        return OrderState(
+            found=True, exchange=self.name, symbol=str(data.get("contract") or symbol),
+            client_order_id=str(data.get("text") or "").removeprefix("t-") or cid,
+            order_id=str(data.get("id") or ""), status=status, qty=total, filled_qty=filled,
+            avg_price=float(data.get("fill_price") or 0),
+            reduce_only=bool(data.get("is_reduce_only")), raw=data, ts=time.time(),
+        )
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        want = self._gate_text(client_order_id)
+        for st in ("open", "finished"):
+            try:
+                rows = self._request("GET", f"/api/v4/futures/{self.SETTLE}/orders",
+                                     query={"contract": symbol, "status": st, "limit": 100},
+                                     signed=True) or []
+            except Exception:  # noqa: BLE001
+                if st == "open":
+                    continue
+                raise
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("text") or "") == want:
+                    return self._order_state(row, symbol, client_order_id)
+        return OrderState(found=False, exchange=self.name, symbol=symbol,
+                          client_order_id=client_order_id, ts=time.time())
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        st = self.query_order(client_order_id, symbol)
+        if st is None or not st.found or st.terminal:
+            return st
+        try:
+            data = self._request("DELETE",
+                                 f"/api/v4/futures/{self.SETTLE}/orders/{st.order_id}",
+                                 signed=True)
+        except Exception as exc:  # noqa: BLE001
+            t = str(exc).lower()
+            if "order_not_found" in t or "not found" in t or "not exist" in t:
+                return self.query_order(client_order_id, symbol)
+            raise
+        if not isinstance(data, dict):
+            return self.query_order(client_order_id, symbol)
+        return self._order_state(data, symbol, client_order_id)
+
     def ping(self) -> tuple[bool, str]:
         try:
             self._request("GET", f"/api/v4/futures/{self.SETTLE}/contracts/BTC_USDT")
@@ -176,6 +249,7 @@ class GateClient(TradingClient):
         try:
             d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/order_book",
                               query={"contract": symbol, "limit": "1"})
+            received = time.time()
             bids, asks = d.get("bids") or [], d.get("asks") or []
             if not bids or not asks:
                 return None
@@ -186,7 +260,11 @@ class GateClient(TradingClient):
                 return float(row[0])
 
             bid, ask = _price(bids[0]), _price(asks[0])
-            return (bid, ask) if bid > 0 and ask > 0 else None
+            if bid > 0 and ask > 0:
+                self._record_quote_meta(symbol, d.get("current") or d.get("update"),
+                                        received, "order_book")
+                return (bid, ask)
+            return None
         except Exception:  # noqa: BLE001
             return None
 
@@ -195,6 +273,7 @@ class GateClient(TradingClient):
         try:
             d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/order_book",
                               query={"contract": symbol, "limit": str(int(limit))})
+            received = time.time()
         except Exception:  # noqa: BLE001
             return None
 
@@ -209,7 +288,11 @@ class GateClient(TradingClient):
 
         bids = [x for x in (_level(r) for r in (d.get("bids") or [])) if x]
         asks = [x for x in (_level(r) for r in (d.get("asks") or [])) if x]
-        return (bids, asks) if bids and asks else None
+        if bids and asks:
+            self._record_quote_meta(symbol, d.get("current") or d.get("update"),
+                                    received, "order_book")
+            return (bids, asks)
+        return None
 
     def open_positions(self) -> dict[str, float] | None:
         try:

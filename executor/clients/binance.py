@@ -13,7 +13,8 @@ from urllib.parse import urlencode
 import requests
 
 from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
-                                   TradingClient, is_uncertain_error, make_client_order_id)
+                                   OrderState, TradingClient, is_uncertain_error,
+                                   make_client_order_id)
 
 
 class BinanceClient(TradingClient):
@@ -21,13 +22,17 @@ class BinanceClient(TradingClient):
     live = True
     live_tested = False
     BASE = "https://fapi.binance.com"
+    PUBLIC_MARKET_PATHS = frozenset({"/fapi/v1/ticker/bookTicker", "/fapi/v1/depth"})
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
                  timeout: float = 5.0, recv_window: int = 5000, base_url: str | None = None,
-                 order_timeout: float | None = None) -> None:
+                 order_timeout: float | None = None,
+                 market_data_base: str | None = None) -> None:
         if not api_key or not api_secret:
             raise LiveClientUnavailable("binance: 缺少 API Key/Secret（BINANCE_API_KEY / BINANCE_API_SECRET）")
         self.base = (base_url or self.BASE).rstrip("/")
+        self.market_data_base = (market_data_base or "").rstrip("/")
+        self.market_data_source = "mainnet_public" if self.market_data_base else "direct"
         self.api_key = api_key
         self.api_secret = api_secret.encode()
         self.proxies = proxies
@@ -51,19 +56,24 @@ class BinanceClient(TradingClient):
     def _request(self, method: str, path: str, params: dict, signed: bool,
                  timeout: float | None = None) -> dict:
         params = dict(params)
+        # 沙盒混合行情：只读盘口/深度走主网公开接口，不带模拟盘 API Key、不签名
+        public = (not signed and bool(self.market_data_base)
+                  and path in self.PUBLIC_MARKET_PATHS)
+        base = self.market_data_base if public else self.base
         if signed:
             params["timestamp"] = int((time.time() + self._offset) * 1000)
             params["recvWindow"] = self.recv_window
             qs = urlencode(params)
             sig = hmac.new(self.api_secret, qs.encode(), hashlib.sha256).hexdigest()
             qs = f"{qs}&signature={sig}"
-            url = f"{self.base}{path}?{qs}"
+            url = f"{base}{path}?{qs}"
             data = None
         else:
-            url = f"{self.base}{path}"
+            url = f"{base}{path}"
             data = params
         resp = self.session.request(method, url, data=data if signed else None,
                                     params=None if signed else params,
+                                    headers={"X-MBX-APIKEY": ""} if public else None,
                                     proxies=self.proxies, timeout=self.timeout if timeout is None else timeout)
         try:
             payload = resp.json()
@@ -174,6 +184,53 @@ class BinanceClient(TradingClient):
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
                            reduce_only=reduce_only, client_order_id=cid, raw=data, ts=time.time())
 
+    @staticmethod
+    def _order_state(data: dict, symbol: str, cid: str) -> OrderState:
+        filled = float(data.get("executedQty") or 0)
+        avg = float(data.get("avgPrice") or 0) or (
+            float(data.get("cumQuote") or 0) / filled if filled else 0.0
+        )
+        ro = data.get("reduceOnly")
+        return OrderState(
+            found=True, exchange="binance", symbol=str(data.get("symbol") or symbol),
+            client_order_id=str(data.get("clientOrderId") or cid),
+            order_id=str(data.get("orderId") or ""), status=str(data.get("status") or ""),
+            qty=float(data.get("origQty") or 0), filled_qty=filled, avg_price=avg,
+            reduce_only=bool(ro) if isinstance(ro, bool) else str(ro).lower() == "true",
+            raw=data, ts=time.time(),
+        )
+
+    @staticmethod
+    def _not_found(exc: BaseException) -> bool:
+        t = str(exc).lower()
+        return "-2013" in t or "does not exist" in t or "unknown order" in t
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        try:
+            data = self._request("GET", "/fapi/v1/order",
+                                 {"symbol": symbol, "origClientOrderId": client_order_id}, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if self._not_found(exc):
+                return OrderState(found=False, exchange=self.name, symbol=symbol,
+                                  client_order_id=client_order_id, ts=time.time())
+            raise
+        if not isinstance(data, dict):
+            raise LiveClientUnavailable(f"binance 查单响应异常: {str(data)[:120]}")
+        return self._order_state(data, symbol, client_order_id)
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        try:
+            data = self._request("DELETE", "/fapi/v1/order",
+                                 {"symbol": symbol, "origClientOrderId": client_order_id}, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if self._not_found(exc):
+                return OrderState(found=False, exchange=self.name, symbol=symbol,
+                                  client_order_id=client_order_id, ts=time.time())
+            raise
+        if not isinstance(data, dict):
+            raise LiveClientUnavailable(f"binance 撤单响应异常: {str(data)[:120]}")
+        return self._order_state(data, symbol, client_order_id)
+
     def ping(self) -> tuple[bool, str]:
         try:
             self._request("GET", "/fapi/v1/ping", {}, signed=False)
@@ -229,8 +286,12 @@ class BinanceClient(TradingClient):
     def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
         try:
             d = self._request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol}, signed=False)
+            received = time.time()
             bid, ask = float(d.get("bidPrice") or 0), float(d.get("askPrice") or 0)
-            return (bid, ask) if bid > 0 and ask > 0 else None
+            if bid > 0 and ask > 0:
+                self._record_quote_meta(symbol, d.get("time"), received, "bookTicker")
+                return (bid, ask)
+            return None
         except Exception:  # noqa: BLE001
             return None
 
@@ -238,9 +299,13 @@ class BinanceClient(TradingClient):
                    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
         try:
             d = self._request("GET", "/fapi/v1/depth", {"symbol": symbol, "limit": int(limit)}, signed=False)
+            received = time.time()
             bids = [(float(p), float(q)) for p, q in (d.get("bids") or []) if float(p) > 0 and float(q) > 0]
             asks = [(float(p), float(q)) for p, q in (d.get("asks") or []) if float(p) > 0 and float(q) > 0]
-            return (bids, asks) if bids and asks else None
+            if bids and asks:
+                self._record_quote_meta(symbol, d.get("E") or d.get("T"), received, "depth")
+                return (bids, asks)
+            return None
         except Exception:  # noqa: BLE001
             return None
 

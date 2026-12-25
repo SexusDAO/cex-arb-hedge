@@ -27,6 +27,21 @@ def make_client_order_id(tag: str = "arb") -> str:
     return f"{clean}{int(time.time() * 1000):x}{secrets.token_hex(3)}"
 
 
+def normalize_exchange_ts(value) -> float:
+    """把交易所时间戳归一化为 epoch 秒（兼容秒/毫秒/微秒/字符串）。"""
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if ts <= 0:
+        return 0.0
+    if ts > 1e14:
+        ts /= 1_000_000.0
+    elif ts > 1e11:
+        ts /= 1000.0
+    return ts
+
+
 def is_uncertain_error(exc: BaseException) -> bool:
     """下单/查单异常是否属于「结果不明」（超时、断连、5xx/非 JSON）：禁止盲目重试。"""
     if isinstance(exc, (TimeoutError, ConnectionError)):
@@ -112,6 +127,125 @@ class OrderResult:
 
 
 @dataclass
+class OrderState:
+    """按幂等单号回查到的订单状态（各所统一归一化）。"""
+    found: bool
+    exchange: str = ""
+    symbol: str = ""
+    client_order_id: str = ""
+    order_id: str = ""
+    status: str = ""
+    qty: float = 0.0
+    filled_qty: float = 0.0
+    avg_price: float = 0.0
+    reduce_only: bool = False
+    error: str = ""
+    raw: dict = field(default_factory=dict)
+    ts: float = 0.0
+
+    @property
+    def kind(self) -> str:
+        s = str(self.status or "").strip().lower().replace(" ", "").replace("_", "")
+        if s in ("filled", "finished"):
+            return "filled" if self.filled_qty > 0 or s == "filled" else "canceled"
+        if "filled" in s and "partially" not in s and "cancel" not in s and "expire" not in s:
+            return "filled"
+        if any(k in s for k in ("cancel", "reject", "expire", "deactivat", "failed")):
+            return "canceled"
+        if s in ("new", "open", "live", "created", "untriggered", "init", "partiallyfilled",
+                 "partiallyfilledremaining"):
+            return "open"
+        return "unknown"
+
+    @property
+    def terminal(self) -> bool:
+        return self.kind in ("filled", "canceled")
+
+    @property
+    def is_open(self) -> bool:
+        return self.kind == "open"
+
+    @property
+    def filled(self) -> bool:
+        return self.filled_qty > 0
+
+
+def _append_note(text: str, note: str) -> str:
+    text = str(text or "")
+    if not note or note in text:
+        return text
+    return f"{text}；{note}" if text else note
+
+
+def resolve_uncertain_order_result(client: "TradingClient", result: OrderResult, *,
+                                   attempts: int = 2, delay: float = 0.05) -> OrderResult:
+    """对「结果不明」的订单按 client_order_id 查单确认；挂单则先撤再查。
+
+    只有拿到明确终态（全部/部分成交后撤销/拒单）才返回确定结果；
+    查不到、仍挂单、接口不支持或反复异常时保留 uncertain=True，由上层禁止盲目重试/回撤。
+    """
+    if not result.uncertain:
+        return result
+    cid = str(result.client_order_id or "")
+    if not cid:
+        result.error = _append_note(result.error, "缺少幂等单号，无法查单")
+        return result
+    query = getattr(client, "query_order", None)
+    cancel = getattr(client, "cancel_order", None)
+    if query is None:
+        result.error = _append_note(result.error, "客户端不支持查单")
+        return result
+    note = ""
+    for i in range(max(1, int(attempts))):
+        try:
+            st = query(cid, result.symbol)
+        except Exception as exc:  # noqa: BLE001
+            st = None
+            note = f"查单异常:{str(exc)[:60]}"
+        if st is not None and st.found:
+            if st.is_open and cancel is not None:
+                try:
+                    st2 = cancel(cid, result.symbol)
+                    if st2 is not None and st2.found:
+                        st = st2
+                except Exception as exc:  # noqa: BLE001
+                    note = f"撤单异常:{str(exc)[:60]}"
+                if not st.terminal:
+                    try:
+                        st3 = query(cid, result.symbol)
+                        if st3 is not None and st3.found:
+                            st = st3
+                    except Exception:  # noqa: BLE001
+                        pass
+            if st.terminal:
+                filled = max(0.0, float(st.filled_qty or 0.0))
+                ok = filled > 0
+                if ok:
+                    err = ""
+                elif st.kind == "canceled":
+                    err = f"查单确认未成交（{st.status or 'canceled'}）"
+                else:
+                    err = f"查单确认未成交（{st.status or 'unknown'}）"
+                return OrderResult(
+                    ok=ok, exchange=client.name, symbol=result.symbol, side=result.side,
+                    qty=result.qty, filled_qty=filled, avg_price=float(st.avg_price or 0.0),
+                    order_id=str(st.order_id or result.order_id or ""),
+                    error=err, latency_ms=result.latency_ms, reduce_only=result.reduce_only,
+                    client_order_id=cid, uncertain=False, raw={"query": st.raw or {}},
+                    ts=time.time(),
+                )
+            note = f"订单未到终态({st.status or 'open'})"
+        elif st is not None and not st.found:
+            note = "查无此单"
+        else:
+            note = "客户端不支持查单"
+        if i + 1 < max(1, int(attempts)) and delay > 0:
+            time.sleep(delay)
+    result.error = _append_note(result.error, f"查单未确认（{note or '无结果'}）")
+    return result
+
+
+@dataclass
 class RiskInfo:
     """单个持仓的风险快照（用于保证金监控 / 强平预警）。"""
     exchange: str
@@ -147,6 +281,8 @@ class TradingClient(ABC):
     live: bool = False
     #: 是否真的用密钥跑过一笔（未联调的客户端不要直接上真钱）
     live_tested: bool = False
+    #: 行情来源标记：direct=与交易同端点；mainnet_public=模拟盘交易+主网公开只读行情
+    market_data_source: str = "direct"
 
     @abstractmethod
     def instrument(self, symbol: str) -> InstrumentRules:
@@ -193,6 +329,42 @@ class TradingClient(ABC):
         """盘口最优买卖价；取不到返回 None。"""
         return None
 
+    def _record_quote_meta(self, symbol: str, exchange_ts, received_ts: float | None = None,
+                           source: str = "") -> dict:
+        """记录最近一次行情响应的交易所时间与本地接收时间（用于数据质量/时钟偏差检查）。"""
+        recv = float(received_ts if received_ts is not None else time.time())
+        meta = {
+            "exchange": self.name,
+            "symbol": symbol,
+            "exchange_ts": normalize_exchange_ts(exchange_ts),
+            "received_ts": recv,
+            "source": source,
+            "market_source": getattr(self, "market_data_source", "direct"),
+        }
+        store = getattr(self, "_quote_meta", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._quote_meta = store
+        store[symbol] = meta
+        return meta
+
+    def quote_meta(self, symbol: str) -> dict | None:
+        """最近一次行情元数据 {exchange_ts, received_ts, source}；无记录返回 None。"""
+        store = getattr(self, "_quote_meta", None)
+        if not isinstance(store, dict):
+            return None
+        meta = store.get(symbol)
+        return dict(meta) if meta else None
+
+    def feed_status(self, symbol: str) -> dict | None:
+        """行情连接状态（供数据质量硬门槛检查）。
+        REST 客户端默认返回 mode=rest（以盘口时间戳兜底）；WebSocket 客户端应返回
+        {"mode": "ws", "connected": bool, "last_ts": 最新消息时间}。
+        """
+        meta = self.quote_meta(symbol) or {}
+        return {"mode": "rest", "connected": None,
+                "last_ts": meta.get("received_ts") or 0.0}
+
     def order_book(self, symbol: str, limit: int = 20
                    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
         """盘口档位 (bids, asks)，每档 (价格, 原生张数)；买盘价降序、卖盘价升序。取不到返回 None。"""
@@ -200,6 +372,14 @@ class TradingClient(ABC):
 
     def open_positions(self) -> dict[str, float] | None:
         """账户全部非零持仓 {symbol: 带符号原生张数}；不支持/查询失败返回 None（实盘对账将 fail-closed）。"""
+        return None
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        """按幂等单号查单。不支持/无记录返回 None，查无此单返回 OrderState(found=False)。"""
+        return None
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        """按幂等单号撤单并返回撤单后的状态；不支持返回 None。"""
         return None
 
     def contract_mult(self, symbol: str) -> float:

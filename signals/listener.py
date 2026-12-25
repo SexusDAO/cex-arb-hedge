@@ -3,7 +3,8 @@
 过滤链（顺序即 dropped 计数口径）：
   1) 交易所白名单 / 剔现货腿   2) 成交额下限   3) APR 阈值
   4) 8h 归一化费率差下限        5) 信号时效      6) 充提锁死
-  7) 同币种同交易所对去重（保留最优）
+  7) 组合身份去重（币种+多腿交易所/合约+空腿交易所/合约，保留最优；同币不同组合均保留，
+     由策略层单仓约束防同币冲突）
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from config import settings
-from signals.models import Opportunity
+from signals.models import Opportunity, opportunity_identity
 from signals.sources import SOURCE_CLASSES, SignalSource, SourceUnavailable
 
 
@@ -150,6 +151,7 @@ class SignalListener:
         self.fee_bps = fee_bps or settings.TAKER_FEE_BPS
         self.top_n = settings.TOP_N if top_n is None else top_n
         self.max_age_s = settings.SIGNAL_MAX_AGE_S if max_age_s is None else max_age_s
+        # 兼容旧参数保留；去重已改为按组合身份（同币不同组合均保留）
         self.unique_coin = settings.UNIQUE_COIN if unique_coin is None else unique_coin
         self.max_entry_cost_pct = settings.MAX_ENTRY_COST_PCT if max_entry_cost_pct is None else max_entry_cost_pct
         self.suspect_gap_pct = settings.SUSPECT_GAP_PCT if suspect_gap_pct is None else suspect_gap_pct
@@ -243,8 +245,9 @@ class SignalListener:
                     continue
                 o.note = f"疑似同名不同标的（价差 {o.price_gap_pct:+.2f}%）"
 
-            sig = ((o.mode, o.coin) if self.unique_coin
-                   else (o.mode, o.coin, o.pairs))
+            # 组合身份去重：同币不同交易所/方向/合约组合均保留并参与竞争，
+            # 仅同一模式下的完全相同组合保留得分最高的一条；同币冲突由策略层单仓约束
+            sig = (o.mode, *opportunity_identity(o))
             prev = best.get(sig)
             if prev is not None:
                 dropped["重复"] += 1
@@ -300,7 +303,7 @@ class SignalListener:
         return self._poll([mode], pages)
 
     def poll_all(self, pages: int = 1) -> PollResult:
-        """同时拉资费模式和价差模式，合并过滤（同币去重按模式分别保留最优对）。"""
+        """同时拉资费模式和价差模式，合并过滤（同币不同组合均保留，仅同一组合去重）。"""
         return self._poll(["funding", "price"], pages)
 
     # ---------------- 循环 ----------------

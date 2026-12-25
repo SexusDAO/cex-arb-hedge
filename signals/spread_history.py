@@ -39,12 +39,63 @@ class ConvergenceEstimate:
     narrow_freq_pct: float | None = None
     coverage_bars: int = 0
     note: str = ""
+    # 4h 窗口内部统计（仅展示/可靠性评估，不改变原有 ok / 主模型判定）
+    median_speed_pct_h: float | None = None
+    speed_std_pct_h: float | None = None
+    max_adverse_expansion_pct: float | None = None
+    t_low_h: float | None = None
+    t_high_h: float | None = None
+    reliability: str = ""
+    reliability_note: str = ""
 
 
 def _fail(note: str, *, samples: int = 0, freq: float | None = None,
-          speed: float | None = None, bars: int = 0) -> ConvergenceEstimate:
+          speed: float | None = None, bars: int = 0, **extra: Any) -> ConvergenceEstimate:
+    allowed = {f for f in ConvergenceEstimate.__dataclass_fields__ if f not in ("ok", "note")}
+    kw = {k: v for k, v in extra.items() if k in allowed}
     return ConvergenceEstimate(ok=False, speed_pct_h=speed, hours=None, samples=samples,
-                               narrow_freq_pct=freq, coverage_bars=bars, note=note)
+                               narrow_freq_pct=freq, coverage_bars=bars, note=note, **kw)
+
+
+def _window_stats(samples: list[float], step_min: float, gap: float, *,
+                  min_samples: int, min_freq_pct: float) -> dict[str, Any]:
+    """4h 窗口内部统计：速度中位数、样本波动、单步最大不利扩张、收敛时间区间与可靠性。"""
+    n = len(samples)
+    factor = 60.0 / max(step_min, 1e-9)
+    speeds = [x * factor for x in samples]
+    mean_speed = statistics.fmean(speeds)
+    median_speed = statistics.median(speeds)
+    std_speed = statistics.pstdev(speeds) if n > 1 else 0.0
+    freq = 100.0 * sum(1 for x in samples if x > 0) / max(n, 1)
+    max_adverse = max(0.0, -min(samples)) if samples else 0.0   # 单步最大不利扩张（价差扩大幅度，%）
+    cv = (std_speed / abs(mean_speed)) if abs(mean_speed) > 1e-12 else float("inf")
+    adverse_ratio = (max_adverse / gap) if gap > 0 else float("inf")
+    score = 0
+    score += 2 if n >= max(int(min_samples) * 2, 12) else (1 if n >= int(min_samples) else 0)
+    score += 2 if freq >= 75.0 else (1 if freq >= float(min_freq_pct) else 0)
+    score += 2 if cv <= 0.5 else (1 if cv <= 1.0 else 0)
+    score += 2 if adverse_ratio <= 0.15 else (1 if adverse_ratio <= 0.35 else 0)
+    grade = "高" if score >= 7 else ("中" if score >= 4 else "低")
+    if mean_speed > 0:
+        hours = gap / mean_speed
+        t_low = gap / (mean_speed + std_speed) if mean_speed + std_speed > 1e-12 else None
+        if std_speed <= 1e-12:
+            t_high = hours
+        elif mean_speed - std_speed > 1e-12:
+            t_high = gap / (mean_speed - std_speed)
+        else:
+            t_high = None   # 波动超过均值，上界不可估
+    else:
+        hours, t_low, t_high = None, None, None
+    rel_note = (f"可靠性{grade}（{score}/8：样本{n}、缩小频率{freq:.0f}%、"
+                f"变异系数{cv:.2f}、单步最大不利扩张{max_adverse:.3f}%"
+                f"（占价差{adverse_ratio * 100:.0f}%））")
+    return {
+        "mean_speed": mean_speed, "median_speed": median_speed, "std_speed": std_speed,
+        "freq": freq, "max_adverse": max_adverse, "hours": hours,
+        "t_low": t_low, "t_high": t_high, "reliability": grade,
+        "reliability_note": rel_note, "cv": cv,
+    }
 
 
 def analyze_spread_series(
@@ -63,7 +114,11 @@ def analyze_spread_series(
     sanity_tol_pct: float = 2.0,
     sanity_ratio: float = 0.5,
 ) -> ConvergenceEstimate:
-    """根据窗口内对齐后的价差序列（时间升序）估计收敛速度与预计收敛时间。"""
+    """根据窗口内对齐后的价差序列（时间升序）估计收敛速度、预计收敛时间与窗口内可靠性统计。
+
+    原有 4h 主模型判定（ok / speed_pct_h / hours / narrow_freq_pct）保持不变；
+    新增中位数速度、样本波动、最大不利扩张、T 区间与可靠性仅作为展示/审计信息。
+    """
     gap = float(current_gap_pct or 0.0)
     if gap <= 0:
         return _fail("当前价差 ≤ 0，无法估计收敛")
@@ -89,23 +144,38 @@ def analyze_spread_series(
     if n < max(1, int(min_samples)):
         return _fail(f"{window_h:g}h 内同档价差样本不足（{n} < {min_samples}，档位 ≥ {anchor:.2f}%）",
                      samples=n, bars=len(series))
-    mean_step = statistics.fmean(samples)
     step_min = max(step * bar_ms / 60_000.0, 1e-9)
-    speed_h = mean_step * (60.0 / step_min)
-    freq = 100.0 * sum(1 for x in samples if x > 0) / n
+    st = _window_stats(samples, step_min, gap, min_samples=min_samples, min_freq_pct=min_freq_pct)
+    speed_h = st["mean_speed"]
+    freq = st["freq"]
+    extra = {
+        "median_speed_pct_h": st["median_speed"],
+        "speed_std_pct_h": st["std_speed"],
+        "max_adverse_expansion_pct": st["max_adverse"],
+        "t_low_h": st["t_low"], "t_high_h": st["t_high"],
+        "reliability": st["reliability"], "reliability_note": st["reliability_note"],
+    }
+    suffix = (f"；中位速度 {st['median_speed']:+.3f}%/h，样本波动 σ={st['std_speed']:.3f}%/h，"
+              f"单步最大不利扩张 {st['max_adverse']:.3f}%，{st['reliability_note']}")
     if speed_h <= float(min_speed_pct_h):
-        return _fail(f"{window_h:g}h 同档样本 {n}，缩小频率 {freq:.0f}%，"
-                     f"均速 {speed_h:+.3f}%/h ≤ {min_speed_pct_h:g}%（无收敛趋势）",
-                     samples=n, freq=freq, speed=speed_h, bars=len(series))
+        base = (f"{window_h:g}h 同档样本 {n}，缩小频率 {freq:.0f}%，"
+                f"均速 {speed_h:+.3f}%/h ≤ {min_speed_pct_h:g}%（无收敛趋势）")
+        return _fail(base + suffix, samples=n, freq=freq, speed=speed_h,
+                     bars=len(series), **extra)
     if freq < float(min_freq_pct) - 1e-9:
-        return _fail(f"{window_h:g}h 同档样本 {n}，缩小频率 {freq:.0f}% < 下限 {min_freq_pct:g}%"
-                     f"（均速 {speed_h:+.3f}%/h）",
-                     samples=n, freq=freq, speed=speed_h, bars=len(series))
+        base = (f"{window_h:g}h 同档样本 {n}，缩小频率 {freq:.0f}% < 下限 {min_freq_pct:g}%"
+                f"（均速 {speed_h:+.3f}%/h）")
+        return _fail(base + suffix, samples=n, freq=freq, speed=speed_h,
+                     bars=len(series), **extra)
     hours = gap / speed_h
+    t_txt = ""
+    if st["t_low"] is not None and st["t_high"] is not None and st["t_high"] > st["t_low"]:
+        t_txt = f"（区间 {st['t_low']:.1f}~{st['t_high']:.1f}h）"
     note = (f"{window_h:g}h 同档样本 {n}，缩小频率 {freq:.0f}%，"
-            f"均速 {speed_h:.3f}%/h → 预计 {hours:.1f}h 收敛")
+            f"均速 {speed_h:.3f}%/h → 预计 {hours:.1f}h 收敛{t_txt}" + suffix)
     return ConvergenceEstimate(ok=True, speed_pct_h=speed_h, hours=hours, samples=n,
-                               narrow_freq_pct=freq, coverage_bars=len(series), note=note)
+                               narrow_freq_pct=freq, coverage_bars=len(series),
+                               note=note, **extra)
 
 
 class SpreadHistoryProvider:

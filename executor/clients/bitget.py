@@ -15,8 +15,9 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo,
-                                   TradingClient, is_uncertain_error, make_client_order_id)
+from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
+                                   OrderState, RiskInfo, TradingClient, is_uncertain_error,
+                                   make_client_order_id)
 
 
 class BitgetClient(TradingClient):
@@ -26,15 +27,19 @@ class BitgetClient(TradingClient):
     BASE = "https://api.bitget.com"
     CATEGORY = "USDT-FUTURES"
     ANCHOR = "BTCUSDT"
+    PUBLIC_MARKET_PATHS = frozenset({"/api/v3/market/tickers", "/api/v3/market/orderbook"})
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
                  proxies: dict | None = None, timeout: float = 5.0,
                  base_url: str | None = None, demo: bool = False,
-                 order_timeout: float | None = None) -> None:
+                 order_timeout: float | None = None,
+                 market_data_base: str | None = None) -> None:
         if not api_key or not api_secret or not passphrase:
             raise LiveClientUnavailable(
                 "bitget: 缺少 API Key/Secret/Passphrase（BITGET_API_KEY / BITGET_API_SECRET / BITGET_API_PASSPHRASE）")
         self.base = (base_url or self.BASE).rstrip("/")
+        self.market_data_base = (market_data_base or "").rstrip("/")
+        self.market_data_source = "mainnet_public" if self.market_data_base else "direct"
         self.demo = bool(demo)  # 模拟盘：同域名 + 请求头 paptrading: 1 + 模拟盘专用 API Key
         self.api_key = api_key
         self.api_secret = api_secret.encode()
@@ -46,6 +51,7 @@ class BitgetClient(TradingClient):
         self._rules: dict[str, InstrumentRules] = {}
         self._fees: dict[str, float] = {}
         self._mult: dict[str, float] = {}
+        self._cid_oid: dict[str, str] = {}
 
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
@@ -55,7 +61,10 @@ class BitgetClient(TradingClient):
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
         request_path = path + (f"?{qs}" if qs and method.upper() == "GET" else "")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self.demo:
+        # 沙盒混合行情：只读盘口/深度走主网公开接口，不带模拟盘 paptrading 头与 API Key
+        public = (not signed and method.upper() == "GET" and bool(self.market_data_base)
+                  and path in self.PUBLIC_MARKET_PATHS)
+        if self.demo and not public:
             # 模拟盘网关的公开行情/合约列表同样要带 paptrading: 1，否则会拿到主站标的（模拟盘并不支持）
             headers["paptrading"] = "1"
         if signed:
@@ -64,7 +73,8 @@ class BitgetClient(TradingClient):
             sign = base64.b64encode(hmac.new(self.api_secret, payload.encode(), hashlib.sha256).digest()).decode()
             headers.update({"ACCESS-KEY": self.api_key, "ACCESS-SIGN": sign,
                             "ACCESS-TIMESTAMP": ts, "ACCESS-PASSPHRASE": self.passphrase})
-        url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+        base = self.market_data_base if public else self.base
+        url = f"{base}{path}" + (f"?{qs}" if qs else "")
         resp = self.session.request(method, url, data=body_str if body is not None else None,
                                     headers=headers, proxies=self.proxies,
                                     timeout=self.timeout if timeout is None else timeout)
@@ -136,6 +146,8 @@ class BitgetClient(TradingClient):
                                reduce_only=reduce_only, client_order_id=cid,
                                uncertain=is_uncertain_error(exc), ts=time.time())
         order_id = str((placed or {}).get("orderId", "")) if isinstance(placed, dict) else ""
+        if order_id:
+            self._cid_oid[cid] = order_id
         try:
             detail = self._request("GET", "/api/v3/trade/order-info",
                                    query={"orderId": order_id}, signed=True) or {}
@@ -198,6 +210,64 @@ class BitgetClient(TradingClient):
 
     def position_qty(self, symbol: str) -> float:
         return sum(self._signed_qty(r) for r in self._positions(symbol))
+
+    @staticmethod
+    def _order_state(row: dict, symbol: str, cid: str) -> OrderState:
+        filled = float(row.get("cumExecQty") or 0)
+        avg = float(row.get("avgPrice") or 0) or (
+            float(row.get("cumExecValue") or 0) / filled if filled else 0.0
+        )
+        ro = row.get("reduceOnly")
+        return OrderState(
+            found=True, exchange="bitget", symbol=str(row.get("symbol") or symbol),
+            client_order_id=str(row.get("clientOid") or cid),
+            order_id=str(row.get("orderId") or ""), status=str(row.get("orderStatus") or ""),
+            qty=float(row.get("qty") or 0), filled_qty=filled, avg_price=avg,
+            reduce_only=bool(ro) if isinstance(ro, bool) else str(ro).lower() in ("yes", "true"),
+            raw=row, ts=time.time(),
+        )
+
+    @staticmethod
+    def _not_found(exc: BaseException) -> bool:
+        t = str(exc).lower()
+        return ("not exist" in t or "not found" in t or "does not exist" in t
+                or "order_not_found" in t or "43025" in t)
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        oid = self._cid_oid.get(client_order_id, "")
+        query = ({"orderId": oid} if oid else
+                 {"clientOid": client_order_id, "category": self.CATEGORY, "symbol": symbol})
+        try:
+            data = self._request("GET", "/api/v3/trade/order-info", query=query, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if self._not_found(exc):
+                return OrderState(found=False, exchange=self.name, symbol=symbol,
+                                  client_order_id=client_order_id, ts=time.time())
+            raise
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not data:
+            return OrderState(found=False, exchange=self.name, symbol=symbol,
+                              client_order_id=client_order_id, ts=time.time())
+        st = self._order_state(data, symbol, client_order_id)
+        if st.order_id:
+            self._cid_oid[client_order_id] = st.order_id
+        return st
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        oid = self._cid_oid.get(client_order_id, "")
+        body: dict = {"category": self.CATEGORY, "symbol": symbol}
+        if oid:
+            body["orderId"] = oid
+        else:
+            body["clientOid"] = client_order_id
+        try:
+            self._request("POST", "/api/v3/trade/cancel-order", body=body, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if self._not_found(exc):
+                return self.query_order(client_order_id, symbol)
+            raise
+        return self.query_order(client_order_id, symbol)
 
     def ping(self) -> tuple[bool, str]:
         try:
@@ -267,12 +337,17 @@ class BitgetClient(TradingClient):
         try:
             data = self._request("GET", "/api/v3/market/tickers",
                                  query={"category": self.CATEGORY, "symbol": symbol})
+            received = time.time()
             if isinstance(data, list):
                 data = data[0] if data else {}
             d = data or {}
             bid = float(d.get("bid1Price") or d.get("bidPr") or 0)
             ask = float(d.get("ask1Price") or d.get("askPr") or 0)
-            return (bid, ask) if bid > 0 and ask > 0 else None
+            if bid > 0 and ask > 0:
+                self._record_quote_meta(symbol, d.get("ts") or d.get("timestamp"),
+                                        received, "tickers")
+                return (bid, ask)
+            return None
         except Exception:  # noqa: BLE001
             return None
 
@@ -281,6 +356,7 @@ class BitgetClient(TradingClient):
         try:
             d = self._request("GET", "/api/v3/market/orderbook",
                               query={"category": self.CATEGORY, "symbol": symbol, "limit": str(int(limit))})
+            received = time.time()
         except Exception:  # noqa: BLE001
             return None
         if isinstance(d, list):
@@ -305,7 +381,11 @@ class BitgetClient(TradingClient):
 
         bids = _levels(d.get("bids") or d.get("buy") or d.get("b"))
         asks = _levels(d.get("asks") or d.get("sell") or d.get("a"))
-        return (bids, asks) if bids and asks else None
+        if bids and asks:
+            self._record_quote_meta(symbol, d.get("ts") or d.get("timestamp"),
+                                    received, "orderbook")
+            return (bids, asks)
+        return None
 
     def open_positions(self) -> dict[str, float] | None:
         try:

@@ -60,7 +60,7 @@ def probe_exchange(ex: str, symbol: str, do_order: bool) -> tuple[str, list[str]
     """返回 (状态, 明细)。状态：OK / WARN / FAIL / ORDER_OK / ORDER_FAIL。"""
     lines: list[str] = []
     try:
-        client = build_clients([ex], dry_run=False, sandbox=True)[ex]
+        client = build_clients([ex], dry_run=False, sandbox=True, mainnet_market_data=False)[ex]
     except Exception as exc:  # noqa: BLE001
         return "FAIL", [f"初始化失败：{str(exc)[:180]}"]
     lines.append(f"模拟盘地址：{getattr(client, 'base', settings.sandbox_base(ex))}")

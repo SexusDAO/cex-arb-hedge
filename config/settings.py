@@ -60,7 +60,7 @@ MIN_GAP_8H = _f("MIN_GAP_8H", 0.02)            # 归一化后 8h 费率差下限
 MIN_REALIZED_7D_APR_PCT = _f("MIN_REALIZED_7D_APR_PCT", 0.0)  # [默认关闭] 7日已实现资费折年化下限；我们主动监控，先保留新机会
 AVOID_FAST_PAY_LEG = _b("AVOID_FAST_PAY_LEG", False)  # [默认关闭] 付费腿结算快于收款腿时丢弃；靠实时监控/离场规则兜底
 MAX_ENTRY_COST_PCT = _f("MAX_ENTRY_COST_PCT", 0.0)   # 负基差风险上限（仅过滤，不扣成本；0=不限制）
-UNIQUE_COIN = _b("UNIQUE_COIN", True)          # 同一币种只留最优的一对交易所
+UNIQUE_COIN = _b("UNIQUE_COIN", False)         # 兼容保留；去重按组合身份（同币不同组合均保留）
 SUSPECT_GAP_PCT = _f("SUSPECT_GAP_PCT", 2.0)   # 盘口价差超过此值 -> 疑似同名不同标的
 DROP_SUSPECT = _b("DROP_SUSPECT", False)       # True=直接丢弃可疑配对，False=只打标记
 SIGNAL_MAX_AGE_S = _f("SIGNAL_MAX_AGE_S", 180)
@@ -86,6 +86,8 @@ UNWIND_DEADLINE_S = _f("UNWIND_DEADLINE_S", 1.0)     # 单腿保护网目标时�
 UNWIND_HARD_LIMIT_S = _f("UNWIND_HARD_LIMIT_S", 3.0)  # 兜底上限，超时告警
 MAX_SLIPPAGE_BPS = _f("MAX_SLIPPAGE_BPS", 30.0)
 MAX_LEG_SPREAD_PCT = _f("MAX_LEG_SPREAD_PCT", 2.0)   # 单腿盘口买一卖一价差上限（%），超过视为薄盘口拒绝开仓；0=不限制
+MAX_BOOK_AGE_MS = _f("MAX_BOOK_AGE_MS", 2000.0)      # 盘口数据最大年龄（ms，接收时间/交易所时间戳），过期拒开；0=关闭
+MAX_CROSS_EXCHANGE_SKEW_MS = _f("MAX_CROSS_EXCHANGE_SKEW_MS", 1000.0)  # 两腿盘口交易所时间戳最大偏差（ms），超限视为不同步拒开；0=关闭
 # 开仓前实时复验（fail-closed）：盘口取不到/信号价差漂移/实时净期望<=0 一律拒绝开仓
 ENTRY_REQUIRE_BOOK = _b("ENTRY_REQUIRE_BOOK", True)
 ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT = _f("ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT", 1.0)  # 实时跨腿价差与信号价差最大漂移（%）
@@ -191,6 +193,46 @@ TRANSFER_MEMOS = {
     for ex in ("binance", "gate", "bybit", "bitget", "okx")
 }
 
+# ---------------- 独立审计账本（append-only JSONL + 校验和 + 定期备份；写失败不阻塞交易/紧急平仓） ----------------
+LEDGER_ENABLED = _b("LEDGER_ENABLED", True)
+LEDGER_BACKUP_INTERVAL_S = _f("LEDGER_BACKUP_INTERVAL_S", 3600.0)
+LEDGER_BACKUP_KEEP = _i("LEDGER_BACKUP_KEEP", 24)
+AUDIT_TOP_N = _i("AUDIT_TOP_N", 20)          # 候选快照每类排名最多记录条数
+AUDIT_RAW_TOP_N = _i("AUDIT_RAW_TOP_N", 10)  # 额外附带原始字段的候选条数
+
+# ---------------- 资金费率异常尖峰检测（第一阶段只记录/告警，不改变候选排序与开仓规则） ----------------
+FUNDING_SPIKE_ENABLED = _b("FUNDING_SPIKE_ENABLED", True)
+FUNDING_SPIKE_LOOKBACK_H = _f("FUNDING_SPIKE_LOOKBACK_H", 72.0)
+FUNDING_SPIKE_MIN_SAMPLES = _i("FUNDING_SPIKE_MIN_SAMPLES", 6)
+FUNDING_SPIKE_Z = _f("FUNDING_SPIKE_Z", 4.0)                  # 稳健 z 阈值（与绝对偏离下限同时满足才算极端）
+FUNDING_SPIKE_DEV_PCT = _f("FUNDING_SPIKE_DEV_PCT", 0.05)     # 相对中位数的最小绝对偏离（每期 %）
+FUNDING_SPIKE_MAD_FLOOR_PCT = _f("FUNDING_SPIKE_MAD_FLOOR_PCT", 0.005)  # MAD 地板值，避免低波动币噪声误报
+FUNDING_SPIKE_RECENT_N = _i("FUNDING_SPIKE_RECENT_N", 3)
+FUNDING_SPIKE_CACHE_S = _f("FUNDING_SPIKE_CACHE_S", 1800.0)
+FUNDING_SPIKE_TOP_N = _i("FUNDING_SPIKE_TOP_N", 10)           # 每轮最多检查（按模式分别）前 N 个候选
+FUNDING_SPIKE_ALERT = _b("FUNDING_SPIKE_ALERT", True)
+
+# ---------------- 数据质量独立硬门槛（无综合评分；任一关键项失败即拒绝开仓） ----------------
+MAX_FUNDING_AGE_S = _f("MAX_FUNDING_AGE_S", 180.0)            # 资金费率信号最大年龄（秒）；0=关闭
+MAX_CONTRACT_MULT_DIFF_PCT = _f("MAX_CONTRACT_MULT_DIFF_PCT", 1.0)  # 信号乘数与交易所规格允许偏差（%）
+
+# ---------------- 资金费逐笔现金流模拟（仅展示/审计，不参与决策） ----------------
+def _horizons() -> tuple[float, ...]:
+    raw = _s("CASHFLOW_HORIZONS_H", "6,12,24")
+    vals = []
+    for part in str(raw).split(","):
+        try:
+            v = float(part.strip())
+        except ValueError:
+            continue
+        if 0 < v <= 168:
+            vals.append(v)
+    return tuple(vals) or (6.0, 12.0, 24.0)
+
+CASHFLOW_HORIZONS_H = _horizons()
+CASHFLOW_LOG = _b("CASHFLOW_LOG", True)                       # 持仓每轮是否在日志打印 6/12/24h 预测
+
+
 def per_leg_notional_usd() -> float:
     """每腿目标名义仓位：ORDER_SIZE_USD 显式设置时优先，否则 本金/2 × 杠杆。"""
     if ORDER_SIZE_USD > 0:
@@ -234,6 +276,8 @@ ALERT_DEDUP_S = _f("ALERT_DEDUP_S", 60.0)
 
 # ---------------- 模拟盘 / 沙盒（SANDBOX=true 时实时客户端改连模拟盘） ----------------
 SANDBOX = _b("SANDBOX", False)
+# 沙盒混合行情：交易/账户/持仓走模拟盘，盘口与深度走主网公开只读接口（无需 Key，不下单）
+SANDBOX_MAINNET_MARKET_DATA = _b("SANDBOX_MAINNET_MARKET_DATA", True)
 
 # 默认模拟盘地址：binance/bybit/gate 走独立域名；bitget/okx 同主域名，靠请求头切换
 SANDBOX_BASE_URLS = {

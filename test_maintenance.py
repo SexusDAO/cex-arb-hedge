@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from config import settings
@@ -523,7 +524,11 @@ def scenario_entry_spread_guard(results: list[bool]) -> None:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
         src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
-        clients["binance"].best_bid_ask = lambda symbol: (0.98, 1.02)   # 约 4% 盘口价差
+        def _thin_book(symbol):   # 约 4% 盘口价差；同时写入合法盘口时间戳元数据以通过数据质量门槛
+            now_w = time.time()
+            clients["binance"]._record_quote_meta(symbol, now_w, now_w, "test")
+            return (0.98, 1.02)
+        clients["binance"].best_bid_ask = _thin_book
         out = eng.run_once()
         expect(results, "单腿盘口价差超过上限 → 开仓前检查拒绝，不下单、进入短冷却",
                len(store.positions) == 0 and total_calls(clients) == 0
@@ -536,7 +541,11 @@ def scenario_entry_spread_guard(results: list[bool]) -> None:
         eng, src, clients, store, logs = build_engine(tmp, clock)
         cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
         orig_book = clients["binance"].best_bid_ask
-        clients["binance"].best_bid_ask = lambda symbol: (0.98, 1.02)
+        def _thin_book2(symbol):
+            now_w = time.time()
+            clients["binance"]._record_quote_meta(symbol, now_w, now_w, "test")
+            return (0.98, 1.02)
+        clients["binance"].best_bid_ask = _thin_book2
         why_on = eng._preflight(cand, settings.per_leg_notional_usd())
         clients["binance"].best_bid_ask = orig_book
         old = settings.MAX_LEG_SPREAD_PCT

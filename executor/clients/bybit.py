@@ -9,8 +9,8 @@ import time
 
 import requests
 
-from executor.clients.base import (InstrumentRules, LiveClientUnavailable, OrderResult, TradingClient,
-                                   is_uncertain_error, make_client_order_id)
+from executor.clients.base import (InstrumentRules, LiveClientUnavailable, OrderResult, OrderState,
+                                   TradingClient, is_uncertain_error, make_client_order_id)
 
 
 class BybitClient(TradingClient):
@@ -19,12 +19,16 @@ class BybitClient(TradingClient):
     live_tested = False
     BASE = "https://api.bybit.com"
     RECV_WINDOW = "5000"
+    PUBLIC_MARKET_PATHS = frozenset({"/v5/market/tickers", "/v5/market/orderbook"})
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0,
-                 base_url: str | None = None, order_timeout: float | None = None) -> None:
+                 base_url: str | None = None, order_timeout: float | None = None,
+                 market_data_base: str | None = None) -> None:
         if not api_key or not api_secret:
             raise LiveClientUnavailable("bybit: 缺少 API Key/Secret（BYBIT_API_KEY / BYBIT_API_SECRET）")
         self.base = (base_url or self.BASE).rstrip("/")
+        self.market_data_base = (market_data_base or "").rstrip("/")
+        self.market_data_source = "mainnet_public" if self.market_data_base else "direct"
         self.api_key = api_key
         self.api_secret = api_secret
         self.proxies = proxies
@@ -49,24 +53,32 @@ class BybitClient(TradingClient):
 
     def _call(self, method: str, path: str, params: dict | None = None,
               timeout: float | None = None) -> dict:
-        ts = str(int((time.time() + self._offset) * 1000))
         params = params or {}
-        if method.upper() == "GET":
-            qs = "&".join(f"{k}={v}" for k, v in params.items())
-            sign = self._sign(ts, qs)
-            url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+        is_get = method.upper() == "GET"
+        qs = "&".join(f"{k}={v}" for k, v in params.items()) if is_get else ""
+        # 沙盒混合行情：只读盘口/深度走主网公开接口，不签名、不带模拟盘 API Key
+        public = is_get and bool(self.market_data_base) and path in self.PUBLIC_MARKET_PATHS
+        if public:
+            url = f"{self.market_data_base}{path}" + (f"?{qs}" if qs else "")
             body = None
+            headers = {"Content-Type": "application/json"}
         else:
-            body = json.dumps(params, separators=(",", ":"))
-            sign = self._sign(ts, body)
-            url = f"{self.base}{path}"
-        headers = {
-            "X-BAPI-API-KEY": self.api_key,
-            "X-BAPI-TIMESTAMP": ts,
-            "X-BAPI-RECV-WINDOW": self.RECV_WINDOW,
-            "X-BAPI-SIGN": sign,
-            "Content-Type": "application/json",
-        }
+            ts = str(int((time.time() + self._offset) * 1000))
+            if is_get:
+                sign = self._sign(ts, qs)
+                url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+                body = None
+            else:
+                body = json.dumps(params, separators=(",", ":"))
+                sign = self._sign(ts, body)
+                url = f"{self.base}{path}"
+            headers = {
+                "X-BAPI-API-KEY": self.api_key,
+                "X-BAPI-TIMESTAMP": ts,
+                "X-BAPI-RECV-WINDOW": self.RECV_WINDOW,
+                "X-BAPI-SIGN": sign,
+                "Content-Type": "application/json",
+            }
         resp = self.session.request(method, url, data=body, headers=headers,
                                     proxies=self.proxies, timeout=self.timeout if timeout is None else timeout)
         try:
@@ -75,6 +87,7 @@ class BybitClient(TradingClient):
             raise LiveClientUnavailable(f"bybit {path} 非 JSON 响应: {resp.text[:120]}") from None
         if str(payload.get("retCode")) != "0":
             raise LiveClientUnavailable(f"bybit {path} retCode={payload.get('retCode')} {payload.get('retMsg')}")
+        self._last_server_ts = payload.get("time") or ""
         return payload.get("result") or {}
 
     # ---------------- 接口 ----------------
@@ -203,6 +216,45 @@ class BybitClient(TradingClient):
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
                            reduce_only=reduce_only, client_order_id=cid, raw=od, ts=time.time())
 
+    @staticmethod
+    def _order_state(row: dict, symbol: str, cid: str) -> OrderState:
+        return OrderState(
+            found=True, exchange="bybit", symbol=str(row.get("symbol") or symbol),
+            client_order_id=str(row.get("orderLinkId") or cid),
+            order_id=str(row.get("orderId") or ""), status=str(row.get("orderStatus") or ""),
+            qty=float(row.get("qty") or 0), filled_qty=float(row.get("cumExecQty") or 0),
+            avg_price=float(row.get("avgPrice") or 0),
+            reduce_only=bool(row.get("reduceOnly")),
+            raw=row, ts=time.time(),
+        )
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        try:
+            res = self._call("GET", "/v5/order/realtime",
+                             {"category": "linear", "symbol": symbol, "orderLinkId": client_order_id})
+        except Exception as exc:  # noqa: BLE001
+            t = str(exc).lower()
+            if "110001" in t or "not exist" in t or "not found" in t:
+                return OrderState(found=False, exchange=self.name, symbol=symbol,
+                                  client_order_id=client_order_id, ts=time.time())
+            raise
+        rows = res.get("list") or []
+        if not rows:
+            return OrderState(found=False, exchange=self.name, symbol=symbol,
+                              client_order_id=client_order_id, ts=time.time())
+        return self._order_state(rows[0], symbol, client_order_id)
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        try:
+            self._call("POST", "/v5/order/cancel",
+                       {"category": "linear", "symbol": symbol, "orderLinkId": client_order_id})
+        except Exception as exc:  # noqa: BLE001
+            t = str(exc).lower()
+            if "110001" in t or "not exist" in t or "not found" in t:
+                return self.query_order(client_order_id, symbol)
+            raise
+        return self.query_order(client_order_id, symbol)
+
     def ping(self) -> tuple[bool, str]:
         try:
             self._call("GET", "/v5/market/time", {})
@@ -269,11 +321,18 @@ class BybitClient(TradingClient):
     def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
         try:
             res = self._call("GET", "/v5/market/tickers", {"category": "linear", "symbol": symbol})
+            received = time.time()
             rows = res.get("list") or []
             if not rows:
                 return None
-            bid, ask = float(rows[0].get("bid1Price") or 0), float(rows[0].get("ask1Price") or 0)
-            return (bid, ask) if bid > 0 and ask > 0 else None
+            row = rows[0]
+            bid, ask = float(row.get("bid1Price") or 0), float(row.get("ask1Price") or 0)
+            if bid > 0 and ask > 0:
+                self._record_quote_meta(
+                    symbol, row.get("time") or res.get("time") or getattr(self, "_last_server_ts", ""),
+                    received, "tickers")
+                return (bid, ask)
+            return None
         except Exception:  # noqa: BLE001
             return None
 
@@ -282,9 +341,14 @@ class BybitClient(TradingClient):
         try:
             res = self._call("GET", "/v5/market/orderbook",
                              {"category": "linear", "symbol": symbol, "limit": int(limit)})
+            received = time.time()
             bids = [(float(p), float(q)) for p, q in (res.get("b") or []) if float(p) > 0 and float(q) > 0]
             asks = [(float(p), float(q)) for p, q in (res.get("a") or []) if float(p) > 0 and float(q) > 0]
-            return (bids, asks) if bids and asks else None
+            if bids and asks:
+                self._record_quote_meta(symbol, res.get("ts") or getattr(self, "_last_server_ts", ""),
+                                        received, "orderbook")
+                return (bids, asks)
+            return None
         except Exception:  # noqa: BLE001
             return None
 

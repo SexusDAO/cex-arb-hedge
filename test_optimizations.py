@@ -21,14 +21,17 @@ from core.maintenance import profit_leg_ttf_guard, reconcile_state_on_startup
 from core.policy import funding_both_legs_settled
 from core.state import Position, StateStore
 from engine import depth_vwap_impact_bps
-from executor.clients.base import (BUY, SELL, LiveClientUnavailable, OrderResult,
-                                   is_uncertain_error, make_client_order_id)
+from executor.clients.base import (BUY, SELL, LiveClientUnavailable, OrderResult, OrderState,
+                                   is_uncertain_error, make_client_order_id,
+                                   normalize_exchange_ts, resolve_uncertain_order_result)
 from executor.clients.binance import BinanceClient
 from executor.clients.bitget import BitgetClient
 from executor.clients.bybit import BybitClient
 from executor.clients.gate import GateClient
 from executor.clients.okx import OkxClient
 from executor.clients.paper import PaperClient
+from executor.atomic_order import (AtomicHedgeExecutor, CLOSE_NAKED, CLOSED,
+                                   PARTIAL_UNCERTAIN)
 from executor.scale_in import (B_UNCERTAIN, HEDGED, NAKED, UNCERTAIN, ScaleInReport,
                                ScaledHedgeExecutor)
 from test_engine import (BASE_T, Clock, _sym, build_engine, expect, is_flat, make_opp,
@@ -41,6 +44,7 @@ ENTRY_DEFAULTS = dict(
     ENTRY_DEPTH_CHECK=True, ENTRY_DEPTH_LIMIT=20, ENTRY_MAX_DEPTH_IMPACT_BPS=50.0,
     ENTRY_BLACKLIST_COINS=[], ENTRY_BLACKLIST_SYMBOLS=[], MAX_LEG_SPREAD_PCT=2.0,
     PROFIT_LEG_TTF_GUARD_S=0.0, RECONCILE_TOL_PCT=0.01,
+    MAX_BOOK_AGE_MS=2000.0, MAX_CROSS_EXCHANGE_SKEW_MS=1000.0,
 )
 
 
@@ -1215,6 +1219,569 @@ def scenario_client_books_positions(results: list[bool]) -> None:
            ox.open_positions() is None and ox.order_book("A-USDT-SWAP") is None)
 
 
+# ====================================================================== 11 订单超时/查单恢复
+class _OpenOrderClient(PaperClient):
+    """查单返回挂单、撤单返回终态的假客户端，用于覆盖「先撤再查」路径。"""
+
+    def __init__(self, name: str = "gate", *, cancel_fill: float = 0.0) -> None:
+        super().__init__(name, price=1.0, latency_ms=0.1, slippage_bps=0.0)
+        self.cancel_fill = float(cancel_fill)
+        self.cancels: list[str] = []
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState:
+        return OrderState(found=True, exchange=self.name, symbol=symbol,
+                          client_order_id=client_order_id, status="live", qty=1.0,
+                          filled_qty=0.0, ts=time.time())
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState:
+        self.cancels.append(client_order_id)
+        return OrderState(found=True, exchange=self.name, symbol=symbol,
+                          client_order_id=client_order_id, status="canceled", qty=1.0,
+                          filled_qty=self.cancel_fill,
+                          avg_price=1.0 if self.cancel_fill > 0 else 0.0, ts=time.time())
+
+
+def _paper_pair() -> dict[str, PaperClient]:
+    return {
+        "binance": PaperClient("binance", price=1.0, latency_ms=0.1, slippage_bps=0.0),
+        "bybit": PaperClient("bybit", price=1.0, latency_ms=0.1, slippage_bps=0.0),
+    }
+
+
+def _atomic_pair() -> dict[str, PaperClient]:
+    return {
+        "binance": PaperClient("binance", price=0.94, latency_ms=0.1, slippage_bps=0.0),
+        "gate": PaperClient("gate", price=0.94, latency_ms=0.1, slippage_bps=0.0),
+    }
+
+
+ATOMIC_SYMS = {"binance": "BTWUSDT", "gate": "BTW_USDT"}
+ATOMIC_PX = {"binance": 0.94, "gate": 0.94}
+
+
+def scenario_uncertain_order_recovery(results: list[bool]) -> None:
+    print("\n优化 11：订单超时/不确定结果查单恢复（纸面超时模拟 + 原子/分批执行器）")
+    # ---- 纸面客户端：回包超时但实际已成交 → 查单确认 ----
+    p = PaperClient("binance", price=1.0, latency_ms=0.1, slippage_bps=0.0)
+    p.timeout(BUY, filled=True)
+    msg = ""
+    try:
+        p.place_ioc_market("AUSDT", BUY, 2.0, client_order_id="cid_fill_to")
+    except TimeoutError as exc:
+        msg = str(exc)
+    st = p.query_order("cid_fill_to", "AUSDT")
+    expect(results, "纸面超时(已成交)：抛 TimeoutError 但实际落账且可按 cid 查到 FILLED",
+           "已成交" in msg and st.found and st.kind == "filled" and st.terminal
+           and abs(st.filled_qty - 2.0) < 1e-9 and abs(p.position_qty("AUSDT") - 2.0) < 1e-9,
+           f"msg={msg} st={st.status} filled={st.filled_qty}")
+
+    # ---- 纸面客户端：请求超时未成交 → 查无此单 → 保留 uncertain ----
+    p2 = PaperClient("binance", price=1.0, latency_ms=0.1, slippage_bps=0.0)
+    p2.timeout(BUY, filled=False)
+    msg2 = ""
+    try:
+        p2.place_ioc_market("AUSDT", BUY, 2.0, client_order_id="cid_nofill_to")
+    except TimeoutError as exc:
+        msg2 = str(exc)
+    st2 = p2.query_order("cid_nofill_to", "AUSDT")
+    pending = OrderResult(ok=False, exchange="binance", symbol="AUSDT", side=BUY, qty=2.0,
+                          error="timeout", client_order_id="cid_nofill_to", uncertain=True)
+    resolved_pending = resolve_uncertain_order_result(p2, pending, attempts=2, delay=0.0)
+    expect(results, "纸面超时(未成交)：查无此单，resolve 保留 uncertain 并注明原因",
+           "请求超时" in msg2 and not st2.found and abs(p2.position_qty("AUSDT")) < 1e-12
+           and resolved_pending.uncertain and "查单未确认（查无此单）" in resolved_pending.error,
+           f"found={st2.found} err={resolved_pending.error}")
+
+    # ---- 缺少 cid / 挂单先撤再查 ----
+    no_cid = OrderResult(ok=False, exchange="binance", symbol="AUSDT", side=BUY, qty=1.0,
+                         error="timeout", uncertain=True)
+    r_nocid = resolve_uncertain_order_result(p2, no_cid, attempts=1, delay=0.0)
+    open_client = _OpenOrderClient("gate", cancel_fill=0.0)
+    r_open = resolve_uncertain_order_result(
+        open_client, OrderResult(ok=False, exchange="gate", symbol="AUSDT", side=SELL, qty=1.0,
+                                 error="timeout", client_order_id="cid_open", uncertain=True),
+        attempts=1, delay=0.0)
+    open_partial = _OpenOrderClient("gate", cancel_fill=0.4)
+    r_partial = resolve_uncertain_order_result(
+        open_partial, OrderResult(ok=False, exchange="gate", symbol="AUSDT", side=SELL, qty=1.0,
+                                  error="timeout", client_order_id="cid_open_p", uncertain=True),
+        attempts=1, delay=0.0)
+    expect(results, "查单确认：缺 cid 保留 uncertain；挂单先撤再查（撤单未成交/部分成交）",
+           r_nocid.uncertain and "缺少幂等单号" in r_nocid.error
+           and open_client.cancels == ["cid_open"] and not r_open.uncertain and not r_open.ok
+           and "查单确认未成交（canceled）" in r_open.error
+           and open_partial.cancels == ["cid_open_p"] and not r_partial.uncertain and r_partial.ok
+           and abs(r_partial.filled_qty - 0.4) < 1e-9 and abs(r_partial.avg_price - 1.0) < 1e-9,
+           f"nocid={r_nocid.uncertain} cancels={open_client.cancels} partial={r_partial.filled_qty}")
+
+    # ---- 分批执行器：首腿回包超时但已成交 → 查单恢复并继续后续批次 ----
+    c = _paper_pair()
+    c["binance"].timeout(BUY, filled=True)
+    ex = ScaledHedgeExecutor(c, batches=2, slip_tol_pct=0.3, batch_tol_bps=10.0, retries=0,
+                             pause_s=0.0, hard_limit=0.5, logger=lambda *_: None)
+    rep = ex.execute("A", "binance", "bybit", 100.0,
+                     symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                     price_map={"binance": 1.0, "bybit": 1.0})
+    b0 = rep.batches[0] if rep.batches else None
+    expect(results, "分批执行器：批1多头回包超时但已成交，查单确认后继续批2并保持币数对齐",
+           rep.state == HEDGED and rep.filled_batches == 2 and len(rep.batches) == 2
+           and b0 is not None and b0.long_result is not None and not b0.long_result.uncertain
+           and abs(b0.long_result.filled_qty - 50.0) < 1e-9
+           and abs(rep.filled_qty_base_long - 100.0) < 1e-9
+           and abs(rep.filled_qty_base_short - 100.0) < 1e-9
+           and abs(c["binance"].position_qty("AUSDT") - 100.0) < 1e-9
+           and abs(c["bybit"].position_qty("AUSDT") + 100.0) < 1e-9
+           and not c["binance"].timeout_plan.get(BUY),
+           f"state={rep.state} batches={len(rep.batches)} pos_long={c['binance'].position_qty('AUSDT')} "
+           f"pos_short={c['bybit'].position_qty('AUSDT')} detail={rep.detail}")
+
+    # ---- 分批执行器：请求超时未成交 → 查无此单 → UNCERTAIN，禁止重试/回撤 ----
+    c = _paper_pair()
+    c["binance"].timeout(BUY, filled=False)
+    ex = ScaledHedgeExecutor(c, batches=2, slip_tol_pct=0.3, batch_tol_bps=10.0, retries=0,
+                             pause_s=0.0, hard_limit=0.5, logger=lambda *_: None)
+    rep = ex.execute("A", "binance", "bybit", 100.0,
+                     symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                     price_map={"binance": 1.0, "bybit": 1.0})
+    b0 = rep.batches[0] if rep.batches else None
+    expect(results, "分批执行器：批1多头请求超时未成交且查无此单 → UNCERTAIN，不重试/不回撤/不开批2",
+           rep.state == UNCERTAIN and len(rep.batches) == 1 and b0 is not None
+           and b0.state == B_UNCERTAIN and "禁止自动重试/回撤" in b0.detail
+           and "查单未确认（查无此单）" in b0.detail
+           and abs(c["binance"].position_qty("AUSDT")) < 1e-12
+           and abs(c["bybit"].position_qty("AUSDT") + 50.0) < 1e-9
+           and len(c["binance"].calls) == 0 and len(c["bybit"].calls) == 1,
+           f"state={rep.state} batches={len(rep.batches)} detail={rep.detail} "
+           f"bin_calls={len(c['binance'].calls)} by_calls={len(c['bybit'].calls)}")
+
+    # ---- 原子执行器开仓：回包超时但已成交 → 查单恢复 HEDGED ----
+    c = _atomic_pair()
+    c["binance"].timeout(BUY, filled=True)
+    ex = AtomicHedgeExecutor(c, hard_limit=0.5, leg_timeout=1.0, logger=lambda *_: None)
+    rep = ex.execute("BTW", "binance", "gate", 200.0, symbol_map=ATOMIC_SYMS, price_map=ATOMIC_PX)
+    q = 200.0 / 0.94
+    expect(results, "原子执行器：多头回包超时但已成交，查单确认后判定 HEDGED 且两腿对齐",
+           rep.state == HEDGED and rep.long_result is not None and not rep.long_result.uncertain
+           and abs(rep.long_result.filled_qty - q) < 1e-6
+           and abs(c["binance"].position_qty("BTWUSDT") - q) < 1e-6
+           and abs(c["gate"].position_qty("BTW_USDT") + q) < 1e-6
+           and rep.residual_qty < 1e-6,
+           f"state={rep.state} detail={rep.detail} net={rep.residual_qty}")
+
+    # ---- 原子执行器开仓：请求超时未成交 → UNCERTAIN，不盲目回撤空头 ----
+    c = _atomic_pair()
+    c["binance"].timeout(BUY, filled=False)
+    ex = AtomicHedgeExecutor(c, hard_limit=0.5, leg_timeout=1.0, logger=lambda *_: None)
+    rep = ex.execute("BTW", "binance", "gate", 200.0, symbol_map=ATOMIC_SYMS, price_map=ATOMIC_PX)
+    expect(results, "原子执行器：多头请求超时未成交且查无此单 → UNCERTAIN，禁止自动重试/回撤",
+           rep.state == UNCERTAIN and "禁止自动重试/回撤" in rep.detail
+           and "查单未确认（查无此单）" in rep.detail and not rep.unwind
+           and abs(c["binance"].position_qty("BTWUSDT")) < 1e-12
+           and abs(c["gate"].position_qty("BTW_USDT") + q) < 1e-6,
+           f"state={rep.state} detail={rep.detail} short_pos={c['gate'].position_qty('BTW_USDT')}")
+
+    # ---- 原子执行器平仓：回包超时但已成交 → 查单恢复 CLOSED ----
+    c = _atomic_pair()
+    ex = AtomicHedgeExecutor(c, hard_limit=0.5, leg_timeout=1.0, logger=lambda *_: None)
+    ex.execute("BTW", "binance", "gate", 200.0, symbol_map=ATOMIC_SYMS, price_map=ATOMIC_PX)
+    c["binance"].timeout(SELL, filled=True)
+    cr = ex.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT")
+    expect(results, "原子执行器平仓：多头回包超时但实际已成交，查单确认后 CLOSED",
+           cr.state == CLOSED and cr.long_close is not None and not cr.long_close.uncertain
+           and cr.long_close.filled and abs(cr.residual_long) < 1e-9
+           and abs(cr.residual_short) < 1e-9
+           and abs(c["binance"].position_qty("BTWUSDT")) < 1e-9
+           and abs(c["gate"].position_qty("BTW_USDT")) < 1e-9,
+           f"state={cr.state} res_long={cr.residual_long} res_short={cr.residual_short} detail={cr.detail}")
+
+    # ---- 原子执行器平仓：请求超时未成交 → 查无此单 → CLOSE_NAKED，禁止自动补单 ----
+    c = _atomic_pair()
+    ex = AtomicHedgeExecutor(c, hard_limit=0.5, leg_timeout=1.0, logger=lambda *_: None)
+    ex.execute("BTW", "binance", "gate", 200.0, symbol_map=ATOMIC_SYMS, price_map=ATOMIC_PX)
+    calls_before = len(c["binance"].calls)
+    c["binance"].timeout(SELL, filled=False)
+    cr = ex.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT")
+    expect(results, "原子执行器平仓：多头请求超时未成交且查无此单 → CLOSE_NAKED，禁止盲目补单需人工核对",
+           cr.state == CLOSE_NAKED and "平仓下单结果不明（long 腿）" in cr.detail
+           and "禁止自动补单" in cr.detail and "需人工核对" in cr.detail
+           and cr.long_close is not None and cr.long_close.uncertain
+           and "查单未确认（查无此单）" in cr.long_close.error
+           and not cr.retries and len(c["binance"].calls) == calls_before
+           and abs(cr.residual_long - q) < 1e-6 and abs(cr.residual_short) < 1e-9,
+           f"state={cr.state} detail={cr.detail} retries={len(cr.retries)}")
+
+    # ---- 原子执行器分级减仓：请求超时未成交 → PARTIAL_UNCERTAIN，无市价补单/回撤 ----
+    c = _atomic_pair()
+    ex = AtomicHedgeExecutor(c, hard_limit=0.5, leg_timeout=1.0, logger=lambda *_: None)
+    ex.execute("BTW", "binance", "gate", 200.0, symbol_map=ATOMIC_SYMS, price_map=ATOMIC_PX)
+    calls_before = len(c["binance"].calls)
+    c["binance"].timeout(SELL, filled=False)
+    pr = ex.close_partial("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT", close_fraction=0.3,
+                          fallback_price_long=0.94, fallback_price_short=0.94)
+    expect(results, "原子执行器分级减仓：多头请求超时未成交 → PARTIAL_UNCERTAIN，禁止补单/回撤",
+           pr.state == PARTIAL_UNCERTAIN and "分级减仓下单结果不明" in pr.detail
+           and "禁止自动补单/回撤" in pr.detail and "需人工核对" in pr.detail
+           and not pr.fallback_results and not pr.retries
+           and len(c["binance"].calls) == calls_before
+           and abs(c["binance"].position_qty("BTWUSDT") - q) < 1e-6
+           and abs(c["gate"].position_qty("BTW_USDT") + q * 0.7) < 1e-6,
+           f"state={pr.state} detail={pr.detail} fb={len(pr.fallback_results)} retries={len(pr.retries)}")
+
+
+# ====================================================================== 12 五所查单/撤单
+def scenario_client_query_cancel(results: list[bool]) -> None:
+    print("\n优化 12：五所客户端按幂等单号查单 / 撤单归一化（订单状态机数据源）")
+    # ---- Binance ----
+    b = FakeBinance("key", "secret", timeout=5.0)
+
+    def b_q(method, path, params, signed, timeout):
+        if method == "GET":
+            return {"orderId": 321, "symbol": params["symbol"], "clientOrderId": "cid_bin_q",
+                    "status": "FILLED", "origQty": "10", "executedQty": "10",
+                    "avgPrice": "2.5", "reduceOnly": False}
+        return {"orderId": 321, "symbol": params["symbol"], "clientOrderId": "cid_bin_q",
+                "status": "CANCELED", "origQty": "10", "executedQty": "0",
+                "avgPrice": "0", "reduceOnly": True}
+
+    b.handler = b_q
+    st = b.query_order("cid_bin_q", "AUSDT")
+    q_req = b.reqs[-1]
+    stc = b.cancel_order("cid_bin_q", "AUSDT")
+    c_req = b.reqs[-1]
+    b.handler = lambda *a: (_ for _ in ()).throw(LiveClientUnavailable(
+        "binance /fapi/v1/order HTTP 400: {'code': -2013, 'msg': 'Order does not exist.'}"))
+    st_nf = b.query_order("missing", "AUSDT")
+    expect(results, "Binance 查单/撤单：origClientOrderId、FILLED/CANCELED 归一化、-2013 视为查无此单",
+           st.found and st.kind == "filled" and st.terminal and abs(st.filled_qty - 10.0) < 1e-9
+           and abs(st.avg_price - 2.5) < 1e-9 and st.order_id == "321"
+           and q_req["path"] == "/fapi/v1/order" and q_req["params"].get("origClientOrderId") == "cid_bin_q"
+           and stc.found and stc.kind == "canceled" and stc.terminal and stc.reduce_only
+           and c_req["method"] == "DELETE" and c_req["params"].get("origClientOrderId") == "cid_bin_q"
+           and not st_nf.found,
+           f"q={st.kind}/{st.filled_qty} c={stc.kind} nf={st_nf.found}")
+
+    # ---- Bybit ----
+    by = FakeBybit("key", "secret", timeout=5.0)
+
+    def by_q(method, path, params, timeout):
+        if path == "/v5/order/realtime":
+            return {"list": [{"symbol": "AUSDT", "orderLinkId": "cid_by_q", "orderId": "by1",
+                              "orderStatus": "Filled", "qty": "5", "cumExecQty": "5",
+                              "avgPrice": "3.1", "reduceOnly": True}]}
+        if path == "/v5/order/cancel":
+            return {}
+        raise AssertionError(path)
+
+    by.handler = by_q
+    st = by.query_order("cid_by_q", "AUSDT")
+    q_call = by.calls[-1]
+    stc = by.cancel_order("cid_by_q", "AUSDT")
+    c_call = next(c for c in reversed(by.calls) if c["path"] == "/v5/order/cancel")
+    by.handler = lambda *a: {"list": []}
+    st_nf = by.query_order("missing", "AUSDT")
+    expect(results, "Bybit 查单/撤单：orderLinkId、realtime/cancel 路径、空 list 查无此单",
+           st.found and st.kind == "filled" and abs(st.filled_qty - 5.0) < 1e-9
+           and abs(st.avg_price - 3.1) < 1e-9 and st.reduce_only and st.order_id == "by1"
+           and q_call["params"].get("orderLinkId") == "cid_by_q"
+           and q_call["params"].get("category") == "linear"
+           and stc.found and stc.kind == "filled"
+           and c_call["method"] == "POST" and c_call["params"].get("orderLinkId") == "cid_by_q"
+           and not st_nf.found,
+           f"q={st.kind}/{st.filled_qty} c={stc.kind} nf={st_nf.found}")
+
+    # ---- Gate ----
+    gt = FakeGate("key", "secret", timeout=5.0)
+
+    def gt_q(method, path, query, body, signed, timeout):
+        if method == "GET":
+            if query.get("status") == "open":
+                return []
+            return [{"id": "g1", "contract": "A_USDT", "text": "t-cid_gt_q", "size": 4,
+                     "left": 0, "fill_price": "2.5", "status": "finished",
+                     "finish_as": "filled", "is_reduce_only": True}]
+        raise AssertionError(path)
+
+    gt.handler = gt_q
+    st = gt.query_order("cid_gt_q", "A_USDT")
+    stc = gt.cancel_order("cid_gt_q", "A_USDT")
+
+    def gt_cancel(method, path, query, body, signed, timeout):
+        if method == "GET":
+            return [{"id": "g1", "contract": "A_USDT", "text": "t-cid_gt_q", "size": 4,
+                     "left": 4, "fill_price": "0", "status": "open", "is_reduce_only": True}]
+        return {"id": "g1", "contract": "A_USDT", "text": "t-cid_gt_q", "size": 4,
+                "left": 4, "fill_price": "0", "status": "finished",
+                "finish_as": "cancelled", "is_reduce_only": True}
+
+    gt.reqs.clear()
+    gt.handler = gt_cancel
+    st_open = gt.query_order("cid_gt_q", "A_USDT")
+    st_canceled = gt.cancel_order("cid_gt_q", "A_USDT")
+    del_call = next(r for r in gt.reqs if r["method"] == "DELETE")
+    gt.handler = lambda *a: []
+    st_nf = gt.query_order("missing", "A_USDT")
+    expect(results, "Gate 查单/撤单：open→finished 列表匹配 t- 前缀单号、撤单 DELETE、查无此单",
+           st.found and st.kind == "filled" and abs(st.filled_qty - 4.0) < 1e-9
+           and abs(st.avg_price - 2.5) < 1e-9 and st.client_order_id == "cid_gt_q"
+           and st.order_id == "g1" and st.reduce_only
+           and st_open.kind == "open" and not st_open.terminal
+           and st_canceled.kind == "canceled" and st_canceled.terminal
+           and del_call["path"].endswith("/orders/g1") and not st_nf.found,
+           f"q={st.kind}/{st.filled_qty} open={st_open.kind} c={st_canceled.kind} nf={st_nf.found}")
+
+    # ---- Bitget ----
+    bg = FakeBitget("key", "secret", "pass", timeout=5.0)
+
+    def bg_q(method, path, query, body, signed, timeout):
+        if path == "/api/v3/trade/order-info":
+            return {"orderId": "bg1", "symbol": "AUSDT", "clientOid": "cid_bg_q",
+                    "orderStatus": "filled", "qty": "4", "cumExecQty": "4",
+                    "avgPrice": "3.0", "reduceOnly": "no"}
+        if path == "/api/v3/trade/cancel-order":
+            return {}
+        raise AssertionError(path)
+
+    bg.handler = bg_q
+    st = bg.query_order("cid_bg_q", "AUSDT")
+    q1 = bg.reqs[-1]
+    st2 = bg.query_order("cid_bg_q", "AUSDT")
+    q2 = bg.reqs[-1]
+    stc = bg.cancel_order("cid_bg_q", "AUSDT")
+    c_req = next(r for r in reversed(bg.reqs) if r["path"] == "/api/v3/trade/cancel-order")
+    bg.handler = lambda *a: (_ for _ in ()).throw(LiveClientUnavailable(
+        "bitget /api/v3/trade/order-info HTTP 400: order does not exist"))
+    st_nf = bg.query_order("missing", "AUSDT")
+    expect(results, "Bitget 查单/撤单：首查用 clientOid、回填 orderId 后改用 orderId、查无此单",
+           st.found and st.kind == "filled" and abs(st.filled_qty - 4.0) < 1e-9
+           and abs(st.avg_price - 3.0) < 1e-9 and st.order_id == "bg1"
+           and q1["query"].get("clientOid") == "cid_bg_q"
+           and q1["query"].get("symbol") == "AUSDT"
+           and st2.found and q2["query"].get("orderId") == "bg1"
+           and "clientOid" not in q2["query"]
+           and c_req["body"].get("orderId") == "bg1" and stc.found
+           and not st_nf.found,
+           f"q={st.kind}/{st.filled_qty} q1={q1['query']} q2={q2['query']} nf={st_nf.found}")
+
+    # ---- OKX ----
+    ox = _okx_client()
+
+    def ox_q(method, path, query, body, signed, timeout):
+        if path == "/api/v5/trade/order" and method == "GET":
+            return [{"instId": "A-USDT-SWAP", "clOrdId": "cid_ok_q", "ordId": "ok1",
+                     "state": "filled", "sz": "6", "accFillSz": "6", "avgPx": "2.5",
+                     "reduceOnly": "false"}]
+        if path == "/api/v5/trade/cancel-order":
+            return [{"ordId": "ok1", "clOrdId": "cid_ok_q", "sCode": "0", "sMsg": ""}]
+        raise AssertionError(path)
+
+    ox.handler = ox_q
+    st = ox.query_order("cid_ok_q", "A-USDT-SWAP")
+    q_req = ox.reqs[-1]
+    stc = ox.cancel_order("cid_ok_q", "A-USDT-SWAP")
+    c_req = next(r for r in ox.reqs if r["path"] == "/api/v5/trade/cancel-order")
+    ox.handler = lambda *a: (_ for _ in ()).throw(LiveClientUnavailable(
+        "okx /api/v5/trade/order HTTP 400 code=51603: Order does not exist"))
+    st_nf = ox.query_order("missing", "A-USDT-SWAP")
+    expect(results, "OKX 查单/撤单：clOrdId、instId 查询、cancel-order 后回查、51603 查无此单",
+           st.found and st.kind == "filled" and abs(st.filled_qty - 6.0) < 1e-9
+           and abs(st.avg_price - 2.5) < 1e-9 and not st.reduce_only and st.order_id == "ok1"
+           and q_req["path"] == "/api/v5/trade/order" and q_req["query"].get("clOrdId") == "cid_ok_q"
+           and q_req["query"].get("instId") == "A-USDT-SWAP"
+           and c_req["body"].get("clOrdId") == "cid_ok_q"
+           and stc.found and stc.kind == "filled" and not st_nf.found,
+           f"q={st.kind}/{st.filled_qty} c={stc.kind} nf={st_nf.found}")
+
+
+# ====================================================================== 13 行情数据质量
+def scenario_quote_quality(results: list[bool]) -> None:
+    print("\n优化 13：盘口数据质量（交易所时间戳采集 + 接收年龄/两腿时间偏差 fail-closed）")
+    # ---- 时间戳归一化 ----
+    norm_ok = (abs(normalize_exchange_ts(1700000000) - 1700000000.0) < 1e-9
+               and abs(normalize_exchange_ts(1700000000000) - 1700000000.0) < 1e-9
+               and abs(normalize_exchange_ts(1700000000000000) - 1700000000.0) < 1e-9
+               and abs(normalize_exchange_ts("1700000000500") - 1700000000.5) < 1e-9
+               and normalize_exchange_ts("bad") == 0.0 and normalize_exchange_ts(0) == 0.0)
+    expect(results, "normalize_exchange_ts：秒/毫秒/微秒/字符串归一化，非法值=0", norm_ok)
+
+    # ---- PaperClient 记录元数据 ----
+    p = PaperClient("paperx", price=2.0, latency_ms=0.1)
+    ba = p.best_bid_ask("AUSDT")
+    pm = p.quote_meta("AUSDT")
+    expect(results, "PaperClient 盘口记录 quote_meta（exchange_ts/received_ts/source）",
+           ba == (2.0, 2.0) and isinstance(pm, dict) and pm.get("exchange") == "paperx"
+           and pm.get("symbol") == "AUSDT" and pm.get("source") == "paper"
+           and pm.get("exchange_ts", 0) > 0 and pm.get("received_ts", 0) > 0
+           and abs(pm["exchange_ts"] - pm["received_ts"]) < 0.5, str(pm))
+
+    # ---- 五所假客户端采集 exchange_ts ----
+    b = FakeBinance("key", "secret", timeout=5.0)
+
+    def b_meta(method, path, params, signed, timeout):
+        if path == "/fapi/v1/ticker/bookTicker":
+            return {"bidPrice": "1.0", "askPrice": "1.1", "time": 1700000000000}
+        if path == "/fapi/v1/depth":
+            return {"E": 1700000000123, "bids": [["1.0", "5"]], "asks": [["1.1", "3"]]}
+        raise AssertionError(path)
+
+    b.handler = b_meta
+    b.best_bid_ask("AUSDT")
+    mb = b.quote_meta("AUSDT")
+    b.order_book("AUSDT")
+    mb2 = b.quote_meta("AUSDT")
+    expect(results, "Binance bookTicker/depth 记录 exchange_ts（毫秒归一化）与 source",
+           mb and mb2 and mb.get("source") == "bookTicker"
+           and abs(mb.get("exchange_ts", 0) - 1700000000.0) < 1e-9
+           and mb2.get("source") == "depth"
+           and abs(mb2.get("exchange_ts", 0) - 1700000000.123) < 1e-6, f"{mb} / {mb2}")
+
+    by = FakeBybit("key", "secret", timeout=5.0)
+
+    def by_meta(method, path, params, timeout):
+        if path == "/v5/market/tickers":
+            return {"list": [{"bid1Price": "1.0", "ask1Price": "1.1", "time": 1700000000000}]}
+        if path == "/v5/market/orderbook":
+            return {"ts": 1700000000456, "b": [["1.0", "5"]], "a": [["1.1", "3"]]}
+        raise AssertionError(path)
+
+    by.handler = by_meta
+    by.best_bid_ask("AUSDT")
+    mby = by.quote_meta("AUSDT")
+    by.order_book("AUSDT")
+    mby2 = by.quote_meta("AUSDT")
+    expect(results, "Bybit tickers/orderbook 记录 exchange_ts 与 source",
+           mby and mby2 and mby.get("source") == "tickers"
+           and abs(mby.get("exchange_ts", 0) - 1700000000.0) < 1e-9
+           and mby2.get("source") == "orderbook"
+           and abs(mby2.get("exchange_ts", 0) - 1700000000.456) < 1e-6, f"{mby} / {mby2}")
+
+    gt = FakeGate("key", "secret", timeout=5.0)
+
+    def gt_meta(method, path, query, body, signed, timeout):
+        if path.endswith("/order_book"):
+            return {"bids": [{"p": "1.0", "s": "5"}], "asks": [{"p": "1.1", "s": "3"}],
+                    "current": 1700000000000}
+        raise AssertionError(path)
+
+    gt.handler = gt_meta
+    gt.best_bid_ask("A_USDT")
+    mgt = gt.quote_meta("A_USDT")
+    expect(results, "Gate order_book 记录 current 时间戳与 source",
+           mgt and mgt.get("source") == "order_book"
+           and abs(mgt.get("exchange_ts", 0) - 1700000000.0) < 1e-9, str(mgt))
+
+    bg = FakeBitget("key", "secret", "pass", timeout=5.0)
+
+    def bg_meta(method, path, query, body, signed, timeout):
+        if path == "/api/v3/market/tickers":
+            return {"bid1Price": "1.0", "ask1Price": "1.1", "ts": "1700000000000"}
+        if path == "/api/v3/market/orderbook":
+            return {"ts": 1700000000789, "b": [[1.0, 5]], "a": [[1.1, 3]]}
+        raise AssertionError(path)
+
+    bg.handler = bg_meta
+    bg.best_bid_ask("AUSDT")
+    mbg = bg.quote_meta("AUSDT")
+    bg.order_book("AUSDT")
+    mbg2 = bg.quote_meta("AUSDT")
+    expect(results, "Bitget tickers/orderbook 记录 ts（字符串毫秒归一化）与 source",
+           mbg and mbg2 and mbg.get("source") == "tickers"
+           and abs(mbg.get("exchange_ts", 0) - 1700000000.0) < 1e-9
+           and mbg2.get("source") == "orderbook"
+           and abs(mbg2.get("exchange_ts", 0) - 1700000000.789) < 1e-6, f"{mbg} / {mbg2}")
+
+    ox = _okx_client()
+
+    def ox_meta(method, path, query, body, signed, timeout):
+        if path == "/api/v5/market/ticker":
+            return [{"bidPx": "1.0", "askPx": "1.1", "ts": "1700000000000"}]
+        if path == "/api/v5/market/books":
+            return [{"ts": 1700000000111, "bids": [["1.0", "5"]], "asks": [["1.1", "3"]]}]
+        raise AssertionError(path)
+
+    ox.handler = ox_meta
+    ox.best_bid_ask("A-USDT-SWAP")
+    mox = ox.quote_meta("A-USDT-SWAP")
+    ox.order_book("A-USDT-SWAP")
+    mox2 = ox.quote_meta("A-USDT-SWAP")
+    expect(results, "OKX ticker/books 记录 ts 与 source",
+           mox and mox2 and mox.get("source") == "ticker"
+           and abs(mox.get("exchange_ts", 0) - 1700000000.0) < 1e-9
+           and mox2.get("source") == "books"
+           and abs(mox2.get("exchange_ts", 0) - 1700000000.111) < 1e-6, f"{mox} / {mox2}")
+
+    # ---- _check_quote_freshness 单测 ----
+    now = 1_700_000_000.0
+    legs = [("binance", "BTWUSDT"), ("gate", "BTW_USDT")]
+
+    def meta(recv: float, exch: float) -> dict:
+        return {"received_ts": recv, "exchange_ts": exch}
+
+    with settings_override(MAX_BOOK_AGE_MS=2000.0, MAX_CROSS_EXCHANGE_SKEW_MS=1000.0):
+        why_ok = engine_mod.ArbEngine._check_quote_freshness(
+            legs, {"binance": meta(now - 0.1, now - 0.1), "gate": meta(now - 0.1, now - 0.1)}, now)
+        why_recv = engine_mod.ArbEngine._check_quote_freshness(
+            legs, {"binance": meta(now - 2.5, now - 0.1), "gate": meta(now - 0.1, now - 0.1)}, now)
+        why_exch = engine_mod.ArbEngine._check_quote_freshness(
+            legs, {"binance": meta(now - 0.1, now - 3.5), "gate": meta(now - 0.1, now - 0.1)}, now)
+        why_skew = engine_mod.ArbEngine._check_quote_freshness(
+            legs, {"binance": meta(now - 0.1, now - 1.8), "gate": meta(now - 0.1, now - 0.1)}, now)
+        expect(results, "_check_quote_freshness：新鲜通过；接收过期/交易所时间戳过期/两腿偏差均拒绝",
+               why_ok == "" and "binance BTWUSDT 盘口数据过期" in why_recv and "拒绝开仓" in why_recv
+               and "binance BTWUSDT 交易所盘口时间戳过期" in why_exch
+               and "上限 3000ms" in why_exch
+               and "两腿盘口时间偏差" in why_skew and "拒绝开仓" in why_skew,
+               f"ok={why_ok!r} recv={why_recv!r} exch={why_exch!r} skew={why_skew!r}")
+        with settings_override(MAX_BOOK_AGE_MS=0.0, MAX_CROSS_EXCHANGE_SKEW_MS=0.0):
+            why_off = engine_mod.ArbEngine._check_quote_freshness(
+                legs, {"binance": meta(now - 99.0, now - 99.0),
+                       "gate": meta(now - 0.1, now - 99.0)}, now)
+        expect(results, "数据质量开关=0：关闭检查直接放行", why_off == "", why_off)
+
+    # ---- _preflight 集成：盘口元数据过期/偏差即 fail-closed ----
+    with settings_override(**ENTRY_DEFAULTS), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        notional = settings.per_leg_notional_usd()
+        cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
+        syms = {"binance": cand.long.symbol, "bybit": cand.short.symbol}
+        clients["binance"].best_bid_ask = lambda symbol: (1.0, 1.0)
+        clients["bybit"].best_bid_ask = lambda symbol: (1.0, 1.0)
+        now = time.time()
+        clients["binance"]._record_quote_meta(syms["binance"], now - 0.1, now - 0.1, "test")
+        clients["bybit"]._record_quote_meta(syms["bybit"], now - 0.1, now - 0.1, "test")
+        why = eng._preflight(cand, notional)
+        expect(results, "预检集成：新鲜盘口元数据正常通过", why == "", why)
+
+        now = time.time()
+        clients["binance"]._record_quote_meta(syms["binance"], now - 0.1, now - 3.0, "test")
+        clients["bybit"]._record_quote_meta(syms["bybit"], now - 0.1, now - 0.1, "test")
+        why = eng._preflight(cand, notional)
+        expect(results, "预检集成：多头腿接收时间过期 → 拒绝开仓",
+               "盘口数据过期" in why and "拒绝开仓" in why, why)
+
+        now = time.time()
+        clients["binance"]._record_quote_meta(syms["binance"], now - 3.6, now - 0.05, "test")
+        clients["bybit"]._record_quote_meta(syms["bybit"], now - 0.05, now - 0.05, "test")
+        why = eng._preflight(cand, notional)
+        expect(results, "预检集成：多头腿交易所时间戳过期 → 拒绝开仓",
+               "交易所盘口时间戳过期" in why and "拒绝开仓" in why, why)
+
+        now = time.time()
+        clients["binance"]._record_quote_meta(syms["binance"], now - 1.8, now - 0.05, "test")
+        clients["bybit"]._record_quote_meta(syms["bybit"], now - 0.05, now - 0.05, "test")
+        why = eng._preflight(cand, notional)
+        expect(results, "预检集成：两腿交易所时间戳偏差超限 → 拒绝开仓",
+               "两腿盘口时间偏差" in why and "拒绝开仓" in why, why)
+
+        now = time.time()
+        clients["binance"]._record_quote_meta(syms["binance"], now - 0.05, now - 1.8, "test")
+        clients["bybit"]._record_quote_meta(syms["bybit"], now - 0.05, now - 0.05, "test")
+        with settings_override(MAX_BOOK_AGE_MS=0.0, MAX_CROSS_EXCHANGE_SKEW_MS=0.0):
+            why = eng._preflight(cand, notional)
+        expect(results, "预检集成：数据质量开关=0 时放行", why == "", why)
+
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -1229,6 +1796,9 @@ def main() -> int:
     scenario_legacy_settlement_infer(results)
     scenario_client_orders(results)
     scenario_client_books_positions(results)
+    scenario_uncertain_order_recovery(results)
+    scenario_client_query_cancel(results)
+    scenario_quote_quality(results)
     passed = sum(1 for x in results if x)
     print(f"\n{'=' * 70}\n优化自检结果：{passed}/{len(results)} 通过")
     return 0 if passed == len(results) else 1

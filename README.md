@@ -30,11 +30,16 @@ signals/models.py           Leg / Opportunity / PairQuote，费率一律归一�
 signals/sources/artemon.py  ArtemonTools 适配器（信号 + 按币实时双边报价 fetch_pair_quotes）
 signals/sources/arbitron.py Arbitron 骨架（需订阅凭证）
 signals/listener.py         过滤链 + 表格输出 + 轮询 watch()
-core/state.py               仓位/成交/冷却/停机标志落盘 data/state.json（原子写）
+signals/funding_history.py  72h 资金费历史拉取/缓存 + 异常尖峰检测（中位数/MAD/稳健z/近期方向；只记录告警）
+core/state.py               仓位/成交/冷却/停机标志/运行状态机落盘 data/state.json（v2，原子写）
+core/runtime_state.py       五态运行状态机定义 NORMAL/DEGRADED/RECOVERING/EMERGENCY/HALTED（阶段一：定义/转换/持久化）
 core/policy.py              轮换决策：开仓 / 持有 / 优势消失平仓 / 更优机会轮换（纯逻辑可测）
 core/funding.py             直连白名单划转状态机（期货→现货→提现→到账→现货→期货；防重复提现/持久化）
 core/maintenance.py         启动强制对账、收益腿 TTF 保护、结算窗口、5 秒持仓巡检与分级风控
 core/alerts.py              单向 Webhook 告警（通用/Telegram/Discord/企业微信；未配置关闭、异步去重、脱敏日志）
+core/data_quality.py        开仓前数据质量独立硬门槛（无综合评分；任一关键项失败即拒开）
+core/cashflow.py            资金费逐笔现金流模拟 6/12/24h + 已观测结算对账（只展示/审计，不改决策）
+core/ledger.py              独立 append-only 审计账本（trade_ledger.jsonl + trade_events.jsonl，哈希链/备份/失败不阻塞）
 engine.py                   24 小时引擎：信号 → 盯市 → 决策 → 执行 → 落盘（默认 DRY_RUN）
 executor/clients/base.py    TradingClient 抽象（幂等单号/结果不明判定/下单与查询超时/持仓/盘口/划转）、InstrumentRules、OrderResult
 executor/clients/paper.py   纸面客户端（延迟/滑点/拒单/限价 IOC/余额/杠杆/盘口，可精确制造单腿失败；含划转模拟）
@@ -46,13 +51,15 @@ executor/clients/okx.py     OKX SWAP 真实客户端（同上，需 passphrase�
 executor/clients/pending.py Bitunix 占位（未联调，明确抛错）
 executor/atomic_order.py    原子对冲执行器 + 单腿保护网 + 并发平仓 close_position + 分级减仓 close_partial
 executor/scale_in.py        分批建仓执行器：拆 N 批两腿 IOC 限价，按累计开仓均价动态决定下一批挂单
+research/backtest.py        独立离线回测与收益归因（四策略对比；不接入实盘引擎，仅标准库）
 test_signal_fetch.py        信号抓取验证
 test_atomic_hedge.py        执行器五场景自检（含合约乘数 1000 倍，全纸面）
 test_scale_in.py            分批建仓八场景自检（全成/乘数/收紧/破下限停手/单腿回撤/不齐削减/无成交/拒单）
 test_engine.py              引擎+轮换九场景自检（含开仓前检查与实时费率档，合成源+假时钟，全纸面）
 test_delever.py             强平预防自检（分级减仓/直连划转/防重复提现/恢复门控/失败与状态不明）
 test_maintenance.py         维护自检（结算窗口、启动对账、收益腿 TTF、持仓巡检等）
-test_optimizations.py       本轮优化自检（实时复验/深度、强对账、幂等单号/结果不明、单向告警、TTF，全离线）
+test_optimizations.py       本轮优化自检（实时复验/深度、强对账、幂等单号/结果不明/查单恢复、五所查单撤单、盘口时间戳质量、单向告警、TTF，全离线）
+test_new_features.py        审查项 1/2/4/5/6/7/8 独立场景自检（多窗口统计/现金流/尖峰/数据质量/账本/状态机/离线回测，全离线）
 testnet_probe.py            模拟盘联调探针（只打各所 testnet/demo：只读检查 + 可选最小下单往返）
 ```
 
@@ -73,6 +80,8 @@ python test_engine.py           # 引擎：开仓→持有→轮换→平仓→�
 python test_delever.py          # 强平预防：分级减仓 / 直连划转状态机 / 防重复提现 / 恢复门控
 python test_maintenance.py      # 维护：结算窗口 / 启动对账 / 收益腿 TTF / 巡检
 python test_optimizations.py    # 本轮优化：实时复验与深度 / 启动强对账 / 幂等与结果不明 / 告警 / TTF
+python test_new_features.py     # 审查项 1/2/4/5/6/7/8 全部场景（全离线）
+python test_new_features.py 8   # 单独跑第 8 项（可传任意子集：1 2 4 5 6 7 8）
 
 # 2.5) 模拟盘联调（先在 .env 填 *_SANDBOX_API_* 模拟盘密钥；只打模拟盘，不碰实盘）
 python testnet_probe.py                 # 只读：连通 / 合约规格 / 盘口 / 余额 / 费率档 / 设杠杆
@@ -86,6 +95,14 @@ python engine.py --reset-state            # 清空纸面状态重来
 python engine.py --clear-halt             # 人工处理完裸仓/对账问题后解除停机
 python engine.py --reconcile              # 仅核对账本与交易所实际持仓并退出（0=一致，2=不一致/查询失败；不改账本/仓位）
 python engine.py --state data/state_test.json   # 指定状态文件（多实例/测试）
+python engine.py --status                 # 只读状态快照：运行状态/仓位/停机原因/账本校验摘要并退出
+python engine.py --ledger-verify          # 校验审计账本哈希链（0=一致，2=损坏/不一致）
+python engine.py --backup-ledger          # 立即创建一份账本备份（默认另定时备份）
+python engine.py --no-log-file            # 不写 logs/engine_YYYYMMDD.log（调试/测试用）
+
+# 3.5) 离线回测（独立研究模块，不接实盘引擎；输入为点对点快照 JSON/JSONL）
+python -m research.backtest --input snaps.json --out out/result.json --min-hold-min 1000000000
+python -m research.backtest --input snaps.jsonl --strategies funding_only price_only --pretty
 
 # 4) 仅监听信号（不下单）
 python -m signals.listener --mode funding --interval 60 --iterations 0
@@ -99,7 +116,7 @@ python -m signals.listener --mode funding --interval 60 --iterations 0
 4. 信号时效 ≤ `SIGNAL_MAX_AGE_S`
 5. 充提：`locked` 直接丢；`unknown` 默认保留并标 `?`（`REQUIRE_TRANSFER_OK=true` 则丢弃）
 6. 盘口价差 |gap| > 疑似阈值 → 标记 ⚠「疑似同名不同标的」（资费模式 `SUSPECT_GAP_PCT=2%`；价差模式 `PRICE_SUSPECT_GAP_PCT=10%`）
-7. 同模式同币种只留最优一对（`UNIQUE_COIN`）；价差模式严格按接口原始价差降序去重/排序（价差最大优先，保留接口排名第一的配对），年化比较交给策略统一处理
+7. 组合身份去重：同模式内按「币种+多腿交易所/合约+空腿交易所/合约」保留最优，完全相同组合只留一条；**同币不同组合均保留**（`UNIQUE_COIN` 仅兼容保留）；价差模式严格按接口原始价差降序去重/排序（价差最大优先，保留接口排名第一的配对），年化比较交给策略统一处理。同币冲突由策略层单仓约束：同轮/空仓同币最多开 1 个仓位，已有其他未平仓位持有同币时跳过，但允许同币不同组合替换当前仓位（先比较、平旧后才开新）
 8. 可选负基差初筛：`MAX_ENTRY_COST_PCT > 0` 时仅丢弃负价差幅度超过该值的候选（默认 `0` 不启用）；它只是风险初筛，不会把价差扣进成本或净期望
 
 **费率归一化**：源里 `fr` 是小数（−0.01106 = −1.106%），周期 `fr_h` 可能是 1/2/4/8 小时。
@@ -124,6 +141,15 @@ python -m signals.listener --mode funding --interval 60 --iterations 0
 reduce-only 卖多腿 / 买空腿，任一条腿未清零在 `UNWIND_HARD_LIMIT_S` 内补单，
 仍有残余 → `CLOSE_NAKED`（引擎随即停机）。
 
+**订单超时/结果不明恢复**：开仓、平仓、分级减仓的每个发单点都带唯一幂等 `client_order_id`；
+超时/断连/5xx/非 JSON 等结果不明的订单会先按 `client_order_id` 查单确认（`resolve_uncertain_order_result`）：
+查到挂单先撤单再查，拿到明确终态（全部/部分成交、已撤/拒单）才恢复为确定结果（已成交继续流程或按实际成交量处理）；
+查无此单、仍挂单、接口异常或缺少单号则保留 `uncertain=True`：
+- 开仓 `execute` → `UNCERTAIN`（禁止自动重试/回撤，引擎停机）
+- 平仓 `close_position` → 仍有残余时 `CLOSE_NAKED` 且**禁止自动补单**（详情注明「平仓下单结果不明（long/short 腿）…需人工核对」）；若按最新持仓两腿已为 0 则 `CLOSED` 并备注
+- 分级减仓 `close_partial` → `PARTIAL_UNCERTAIN`（禁止自动补单/回撤，引擎停机，不进入市价补单）
+- 纸面客户端 `PaperClient.timeout(side, filled=True/False)` 可离线模拟回包超时（已成交可查单 / 未成交查无此单）
+
 ## 分批建仓（`executor/scale_in.py`，开仓默认走这里）
 
 不做一笔大单：把每腿目标名义仓位拆成 `ENTRY_BATCHES`（默认 5）个小批，每批两腿用
@@ -141,8 +167,10 @@ reduce-only 卖多腿 / 买空腿，任一条腿未清零在 `UNWIND_HARD_LIMIT_
   （reduce-only 市价，循环到 `UNWIND_HARD_LIMIT_S`），不碰之前批次已建好的对冲仓
 - **单腿成交**：一腿成交一腿失败/未成 → 立刻回撤已成交腿，回撤干净且无仓位 → `RECOVERED`，停止后续批次
 - **幂等单号与结果不明**：每批每腿生成唯一 `client_order_id` 传给交易所（防超时重发造成双倍成交）；
-  下单超时/断连/5xx/非 JSON 等无法确认是否成交的情况标记 `uncertain=True`，**停止后续批次、不重试、
-  不回撤**，报告 `UNCERTAIN` 并交给引擎停机、人工核对；只有明确拒单或未成交才按原逻辑重试/回撤
+  下单超时/断连/5xx/非 JSON 等无法确认是否成交的情况标记 `uncertain=True`，先按 `client_order_id` 查单确认
+  （挂单先撤再查；确认成交则按真实成交量继续本批/后续批次，确认未成交则按未成交处理）；
+  查单仍无法确认时**停止后续批次、不重试、不回撤**，报告 `UNCERTAIN` 并交给引擎停机、人工核对；
+  只有明确拒单/未成交或查单确认终态才按原逻辑重试/回撤
 - **状态**：全成或部分成 → `HEDGED`（按实际成交记录 `filled_batches`、均价、合并价差）；
   全部没成交 → `NO_FILL`；回撤失败仍有净敞口 → `NAKED`（引擎停机）；下单结果不明 → `UNCERTAIN`
   （`protected=True`，禁止自动重试/回撤，引擎停机）
@@ -168,8 +196,14 @@ reduce-only 卖多腿 / 买空腿，任一条腿未清零在 `UNWIND_HARD_LIMIT_
 - **结果不明 `uncertain=True`**：下单请求超时/断连、HTTP 5xx、返回非 JSON（如网关错误页），或订单已提交后
   回查详情失败（Bybit/Gate/Bitget/OKX 已知 `order_id` + `client_order_id`）→ 无法确认是否成交，**不自动重试、
   不盲目回撤**。明确 4xx 拒单 / 交易所明确错误码（如 OKX `sCode != 0`）→ `uncertain=False` 的确定失败。
-- **上层处理**：分批建仓一旦任一腿结果不明 → 立即停止后续批次（不重试、不回撤），报告 `UNCERTAIN`，
-  引擎 `halted=true` 并写明 `下单结果不明（禁止自动重试，需人工对账）`，同时发 CRITICAL 告警。
+- **查单/撤单状态机**：五所真实客户端均实现 `query_order(client_order_id, symbol)` 与
+  `cancel_order(client_order_id, symbol)`，返回统一 `OrderState`（`found/status/qty/filled_qty/avg_price/reduce_only`，
+  `kind` 归一化为 `filled/canceled/open/unknown`，`terminal` 表示明确终态）。`resolve_uncertain_order_result`
+  对结果不明的订单按 `client_order_id` 查单：查到挂单先撤单再查；拿到终态才转确定结果，查无此单/仍挂单/异常/缺少单号
+  则保留 `uncertain=True` 并在错误末尾注明「查单未确认（原因）」。该恢复逻辑已接入分批开仓、原子开仓/平仓/分级减仓。
+- **上层处理**：分批建仓一旦任一腿结果不明且查单仍无法确认 → 立即停止后续批次（不重试、不回撤），报告 `UNCERTAIN`，
+  引擎 `halted=true` 并写明 `下单结果不明（禁止自动重试，需人工对账）`，同时发 CRITICAL 告警；原子平仓/分级减仓
+  仍无法确认时分别返回 `CLOSE_NAKED`（禁止自动补单）/`PARTIAL_UNCERTAIN`（禁止补单/回撤），同样引擎停机。
   人工需到交易所核对实际委托/成交/持仓，修正账本后先跑 `--reconcile` 复核，再 `--clear-halt` 启动。
 - **全量持仓/盘口接口**：五所真实客户端均实现 `open_positions()`（汇总带符号净张数，失败返回 `None`）与
   `order_book(symbol, limit)`（返回 `(bids, asks)`，失败/空返回 `None`），供启动对账和开仓前深度检查使用。
@@ -203,6 +237,11 @@ reduce-only 卖多腿 / 买空腿，任一条腿未清零在 `UNWIND_HARD_LIMIT_
 3. **实时盘口复验（fail-closed）**：取两腿实时 `best_bid_ask`，按实时盘口算跨腿价差
    `live_spread = (空腿买一 − 多腿卖一) / 多腿卖一 × 100`：
    - 盘口缺失/非法：`ENTRY_REQUIRE_BOOK=true`（默认）直接拒绝；显式设 `false` 才跳过实时复验
+   - **数据质量（fail-closed）**：每次取盘口时客户端记录 `quote_meta`（`exchange_ts` 交易所时间戳归一化为秒 + `received_ts` 本地接收时间 + `source`；五所 `best_bid_ask`/`order_book` 与纸面客户端均记录）。预检检查：
+     - 本地接收年龄 `now − received_ts > MAX_BOOK_AGE_MS`（默认 2000ms）→ 拒绝（「盘口数据过期」）
+     - 交易所时间戳年龄 `now − exchange_ts > MAX_BOOK_AGE_MS + MAX_CROSS_EXCHANGE_SKEW_MS`（默认 3000ms）→ 拒绝（「交易所盘口时间戳过期」）
+     - 两腿 `exchange_ts` 时间偏差 `> MAX_CROSS_EXCHANGE_SKEW_MS`（默认 1000ms）→ 拒绝（「两腿盘口时间偏差…数据不同步」）
+     - 两项配置任一设 `0` 即关闭对应检查；缺少元数据时跳过（兼容测试桩/不支持时间戳的客户端）
    - 原有单腿盘口价差 `MAX_LEG_SPREAD_PCT` 检查照旧
    - **漂移**：信号带 `price_gap_pct` 且 `ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT > 0`（默认 1%）时，
      `|实时价差 − 信号价差|` 超上限 → 拒绝（信号过期/盘口变化）；设为 0 可关闭
@@ -243,9 +282,9 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 | 情况 | 动作 | 条件 |
 |---|---|---|
 | 资费仓优势消失 | **CLOSE / ROTATE** | 硬退出条件任一成立并连续 `EXIT_CONFIRM_CYCLES` 轮确认：基差资费 `gap_8h ≤ 0`（反转/消失）或 `live_APR < EXIT_MIN_APR`（默认 60%）或未来 `ROTATE_HORIZON_H` 扣平仓成本净收益 `≤ 0`；有合格资费候选直接换，否则平仓 |
-| 资费仓更优机会 | **ROTATE** | 两腿都完成结算 + 满 `MIN_HOLD_MIN` 后，市场最优候选（资费/收敛价差统一按年化净收益排序）相对当前仓在同一未来窗口 `ROTATE_HORIZON_H` 的增量净收益（USD）需 `≥ max(ROTATE_MIN_ADVANTAGE_USD, ROTATE_MIN_ADVANTAGE_PCT%×名义)` 才换；旧仓平仓成本在两分支抵消，沉没开仓成本不重复扣 |
+| 资费仓更优机会 | **ROTATE** | 两腿都完成结算 + 满 `MIN_HOLD_MIN` 后，候选池与当前仓在同一未来窗口 `ROTATE_HORIZON_H` 比较「共同窗口增量 USD」（`rotate_advantage_usd`）并降序选最优；增量需 `≥ max(ROTATE_MIN_ADVANTAGE_USD, ROTATE_MIN_ADVANTAGE_PCT%×名义)` 才换；旧仓平仓成本在两分支抵消，沉没开仓成本不重复扣。年化只用于展示，不用于已有持仓的换仓排序 |
 | 价差仓资费消失 | **HOLD / CLOSE / ROTATE** | 正资费入场仓：`funding_carry_gone`（`gap_8h ≤ 0`、或低于 `PRICE_EXIT_MIN_APR`、或未来窗口扣平仓成本净收益 `≤ 0`）连续 `PRICE_EXIT_CONFIRM_CYCLES` 轮确认后退出；入场即负资费仓：两腿资费比入场再恶化超过 `PRICE_NEG_CARRY_WORSEN_EXIT_PCT`（默认 1%/8h）并连续确认才退出；有合格资费候选则换 |
-| 价差仓价差收窄 | **HOLD / ROTATE** | `剩余价差收敛面值 × PRICE_SPREAD_HAIRCUT + 下一笔资费触发` **严格小于**市场最优资费套利净期望 USD（且增量需超过上述最小优势）时，平价差仓转做套利；否则继续持有 |
+| 价差仓价差收窄 | **HOLD / ROTATE** | `剩余价差收敛面值 × PRICE_SPREAD_HAIRCUT + 下一笔资费触发` **严格小于**市场最优资费套利的共同窗口净收益 USD（候选与备选同样按 `rotate_advantage_usd` 降序、且增量需超过上述最小优势）时，平价差仓转做套利；否则继续持有 |
 | 基差风险告警期间 | **HOLD / 仅允许平仓** | 浮亏 `≤ -HEDGE_BASIS_WARN_PCT` 或滑动窗口内不利扩大速度 `> HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN` → WARN 并禁新开/轮换；正常 CLOSE 与紧急强平不受限，窗口回落后自动恢复（`basis_warn_until` 归零） |
 | 空仓位 | **OPEN** | 仍有仓位名额（`MAX_POSITIONS`）且当日开仓 < `MAX_OPENS_PER_DAY` 且无基差风险告警，在资费/收敛价差候选中开年化净收益最优者（且净收益 > 0） |
 | 其余 | **HOLD** | 继续持有 |
@@ -253,9 +292,9 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 - **价差候选排名**：价差模式把当期接口价差降序排列的可交易候选（排除疑似同名不同标的、当前持仓/黑名单/冷却；若开启旧硬门槛则再排除负资费）中前 `PRICE_CONV_TOP_N`（默认 10）个送入 4h 收敛校验，按腿 K 线缓存复用；其余候选不做历史计算，收敛模式下未校验候选 fail-closed 不可开仓。
 - **4h 收敛模型**：默认取两腿公开 5m K 线最近 `PRICE_CONV_WINDOW_H=4.0` 小时，按 `PRICE_CONV_STEP_MIN=5` 分钟非重叠采样，只统计历史价差 ≥ `max(LEVEL_FLOOR_PCT=0.2%, LEVEL_RATIO=0.5×当前价差)` 的同档样本；预计收敛 `T = 当前价差 / 均速`，`净收益% = 当前价差×PRICE_SPREAD_HAIRCUT + gap_8h×T/8 − 完整往返成本`（两腿合计资费正负均计入：正为加项、负为减项；往返成本 = 开+平 4 笔 taker/滑点，不含基差），`年化% = 净收益% / T × 24 × 365`。
 - **fail-closed 门槛**：对齐 K 线 < `PRICE_CONV_MIN_BARS=36`、同档样本 < `PRICE_CONV_MIN_SAMPLES=6`、缩小频率 < `PRICE_CONV_MIN_FREQ_PCT=50%`、均速 ≤ `PRICE_CONV_MIN_SPEED_PCT_H=0`、历史最新价差与信号偏差 > `max(PRICE_CONV_SANITY_TOL_PCT, PRICE_CONV_SANITY_RATIO×信号价差)` 任一不满足即放弃该价差候选，不用未校验假设开仓。4h 比 48h 更贴近“刚扩大的价差是否开始收敛”，样本噪声由上述门槛兜底，窗口可配置。
-- **价差与资费统一年化比较**：收敛价差按预计收敛期 `T` 年化；资费套利按 `ROTATE_HORIZON_H` 净期望（资费收益 − 完整开+平 4 笔 taker/滑点；基差按不变记 0，不预扣负价差）年化；空仓开年化净收益最高者。资费仓轮换在共同未来窗口 `ROTATE_HORIZON_H` 内比较 `继续持有净收益` 与 `切换候选净收益` 的增量 USD，并要求超过最小优势。`PRICE_REQUIRE_POSITIVE_FUNDING=false`（默认）下负资费不直接拒绝，仅在净收益/年化不占优时自然落选；设为 `true` 才恢复旧正资费硬门槛。
+- **排序口径一致**：**空仓开新仓**按年化/净期望排序（收敛价差按预计收敛期 `T` 年化；资费套利按 `ROTATE_HORIZON_H` 净期望（资费收益 − 完整开+平 4 笔 taker/滑点；基差按不变记 0，不预扣负价差）年化，选年化净收益最高者）。**已有持仓的轮换**（资费仓正常轮换/硬退出、价差仓收敛后换套利）统一按同一未来窗口 `ROTATE_HORIZON_H` 的**共同窗口增量 USD** `rotate_advantage_usd = 切换候选窗口净收益 − 继续持有窗口净收益` 降序选首选与备选，年化仅展示；增量须超过最小优势才换。`PRICE_REQUIRE_POSITIVE_FUNDING=false`（默认）下负资费不直接拒绝，仅在净收益/年化不占优时自然落选；设为 `true` 才恢复旧正资费硬门槛。
 - **价差估值**：价差收敛按 `PRICE_SPREAD_HAIRCUT`（默认 0.5，0~1 可调，1=按面值）保守折算，入场排序、持有和切换比较使用同一口径；收敛后仍按「剩余价差×折算 + 下一笔资费」对比市场最优资费套利净期望 USD。
-- **轮换备选**：首选候选在执行前预检（接口/盘口/深度/余额/杠杆/入场结算窗口）不可执行时，按净时薪从高到低自动尝试后续候选；备选也必须超过同一最小优势（资费仓：共同窗口增量 USD 达标；价差仓：净期望 USD 超过继续持有价值且达最小优势）。全部不可行则保留原仓、绝不先平旧仓；预检失败的候选进入 5 分钟冷却。
+- **轮换备选**：首选候选在执行前预检（接口/盘口/深度/余额/杠杆/入场结算窗口）不可执行时，按与首选同一口径（共同窗口增量 USD 降序）自动尝试后续候选；备选也必须超过同一最小优势（资费仓：共同窗口增量 USD 达标；价差仓：净期望 USD 超过继续持有价值且达最小优势）。全部不可行则保留原仓、绝不先平旧仓；预检失败的候选进入 5 分钟冷却。
 - **成本与基差分开核算**：
   - **交易成本** `entry_cost_pct` = 两腿 taker + 滑点（`roundtrip_cost_pct` = 开+平 4 笔 taker/滑点）；基差（入场跨腿价差）**不计入交易成本**，不作为开仓即亏损或已实现成本扣减。
   - **资费仓净期望** `net_horizon_pct` = 资费收益 − 往返交易成本，基差按「不变」情景记 0。负价差资费机会（如 BTW/DIA）不再因负基差被扣成本或被保本价差下限拦住，只按资费净期望/年化参与比较；信号价差漂移、盘口深度、余额、执行器相对让价容忍等风控仍保留。
@@ -266,7 +305,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
     - `HEDGE_GAP_EXTREME_PCT`（默认 8%）：价差相对入场极端变动 → EMERGENCY 强平；
     - `HEDGE_BASIS_RISK_ENABLED`（默认开启）+ `HEDGE_BASIS_EXPANSION_WINDOW_S=300` + `HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN=0.5`：窗口内不利扩大速度超阈值 → WARN 并禁新开/轮换，窗口回落/浮亏恢复后自动解除，紧急强平保留。
   - **旧状态迁移**：`cost_model < 2` 或 `entry_cost_pct ≤ 0` 的旧仓位（如旧 GALA）首次刷新时自动把 `entry_cost_pct` 重算为仅两腿 taker+滑点并置 `cost_model=2`，基差改为单列浮盈亏，日志记录迁移前后数值。
-- **候选资格**：通过 listener 过滤链；非「疑似同名不同标的」；非当前持仓币种；不在冷却期；`expected_net_pct > 0`。
+- **候选资格与同币约束**：通过 listener 过滤链；非「疑似同名不同标的」；不在冷却期；`expected_net_pct > 0`。候选按**组合身份**（币种+多腿交易所/合约+空腿交易所/合约）排除当前持仓同组合，**同币不同组合可作替换候选**（先比较、预检可执行且达最小优势才先平旧后开新）；`coin_blocked` 禁止本轮已占用币种、禁止其他未平仓位持有同币，空仓循环同样用 `open_coins` 防同币并开；任何时刻同币最多 1 个仓位。
 
 ### 强平预防：分级减仓 + 直连白名单划转 + 恢复
 
@@ -331,6 +370,8 @@ OPEN_FAIL_COOLDOWN_MIN=5   # 开仓失败冷却分钟
 MAX_OPENS_PER_DAY=12       # 单日开仓上限
 SLIPPAGE_BPS=2             # 成本估算单腿滑点
 MAX_LEG_SPREAD_PCT=2.0     # 单腿盘口价差上限（%），超过拒开；0=不限
+MAX_BOOK_AGE_MS=2000       # 盘口数据最大年龄（ms，本地接收/交易所时间戳），过期拒开；0=关闭
+MAX_CROSS_EXCHANGE_SKEW_MS=1000  # 两腿盘口交易所时间戳最大偏差（ms），超限视为不同步拒开；0=关闭
 ORDER_TIMEOUT_S=5          # 下单 POST 短超时（秒）
 QUERY_TIMEOUT_S=10         # 查询/回查/盘口/持仓超时（秒）
 ENTRY_REQUIRE_BOOK=true    # 实时盘口不可用 fail-closed 拒绝开仓
@@ -364,6 +405,25 @@ PRICE_CONV_SANITY_TOL_PCT=2.0  # 历史最新价差与信号偏差绝对容差�
 PRICE_CONV_SANITY_RATIO=0.5    # 或按信号价差比例容差
 MONITOR_STALE_WARN_CYCLES=3
 MONITOR_STALE_PAUSE_CYCLES=12  # 连续取不到完整持仓/标记价 → 自动暂停决策，恢复自动继续
+MAX_FUNDING_AGE_S=180          # 资金费率信号最大年龄（秒），超过拒绝开仓；0=关闭
+MAX_CONTRACT_MULT_DIFF_PCT=1.0 # 信号乘数 vs 交易所实时规格允许偏差（%）
+FUNDING_SPIKE_ENABLED=true     # 72h 资金费尖峰检测（只记录/告警，不改排序与开仓）
+FUNDING_SPIKE_LOOKBACK_H=72
+FUNDING_SPIKE_MIN_SAMPLES=6
+FUNDING_SPIKE_Z=4.0            # 稳健 z 阈值（需同时满足绝对偏离下限）
+FUNDING_SPIKE_DEV_PCT=0.05
+FUNDING_SPIKE_MAD_FLOOR_PCT=0.005
+FUNDING_SPIKE_RECENT_N=3
+FUNDING_SPIKE_CACHE_S=1800
+FUNDING_SPIKE_TOP_N=10
+FUNDING_SPIKE_ALERT=true
+CASHFLOW_HORIZONS_H=6,12,24    # 资金费逐笔现金流模拟展望（小时，仅展示/审计）
+CASHFLOW_LOG=true
+LEDGER_ENABLED=true            # 独立审计账本 data/trade_ledger.jsonl + data/trade_events.jsonl
+LEDGER_BACKUP_INTERVAL_S=3600  # 定时备份间隔（秒）；备份到 data/ledger_backups/
+LEDGER_BACKUP_KEEP=24
+AUDIT_TOP_N=20                 # 候选/决策审计快照保留条数
+AUDIT_RAW_TOP_N=10
 DELEVER_ENABLED=true
 DELEVER_TRIGGER_CONSUMED_PCT=30   # 单腿强平缓冲消耗≥此值 → 双腿减仓
 DELEVER_CLOSE_PCT=30              # 每次减当前剩余仓位的百分比
@@ -387,6 +447,72 @@ TRANSFER_FEE_USDT=0.5
 # ALERT_TIMEOUT_S=5 / ALERT_DEDUP_S=60
 ```
 
+## 审查项新增功能（1 / 2 / 4 / 5 / 6 / 7 / 8；第 3 项动态仓位缩放未实现）
+
+| 项 | 状态 | 行为 | 是否改变交易决策 |
+|---|---|---|---|
+| 1 价差 4h 窗口增强统计 | 已实现 | 保留 4h 主模型，窗口内追加中位收敛速度/波动/收敛区间/缩小频率/最大不利扩张/可靠性评级 | 否（仅展示与说明） |
+| 2 资金费现金流模拟 | 已实现 | 6/12/24h 逐笔结算模拟（收入/支出分列）+ 实收/预测对比 | 否（仅展示与审计） |
+| 3 动态仓位缩放 | **未实现** | 维持固定 100U/2×5x（每腿约 250U）规则 | — |
+| 4 资金费异常尖峰检测 | 已实现 | 72h 历史中位数/MAD/稳健 z/近期方向与反转，给候选加风险标记 | 否（只记录/告警） |
+| 5 数据质量独立硬门槛 | 已实现 | 每项独立 fail-closed，任一关键项失败即拒绝开仓，无综合评分 | 是（直接拒开） |
+| 6 独立交易审计账本 | 已实现 | `data/trade_ledger.jsonl` + `data/trade_events.jsonl` 追加式哈希链 + 备份 | 否（写失败不阻塞交易/紧急平仓） |
+| 7 五态运行状态机 | 已实现（阶段一） | NORMAL/DEGRADED/RECOVERING/EMERGENCY/HALTED 定义、转换与持久化 | 是（决定交易/巡检资格） |
+| 8 离线回测与收益归因 | 已实现 | 独立 `research/backtest.py`，四策略对比 + 归因恒等式 + 防未来数据 | 否（不接入实盘引擎） |
+
+### 1) 价差 4h 窗口增强统计（`signals/spread_history.py`）
+- **不改变**原 4h 主模型：`ok / speed_pct_h / hours / narrow_freq_pct` 判定与开仓/排序逻辑完全不变，也不新增其他时间窗口作为入场条件。
+- 在 4h 窗口内追加统计并写入日志/候选 `conv` 字段：`median_speed_pct_h`（单步速度中位数）、`speed_std_pct_h`（样本波动）、`t_low_h / t_high_h`（按均值±标准差估算的收敛时间区间，波动大于均值时上界为 None）、`max_adverse_expansion_pct`（单步最大不利扩张幅度）、`reliability`（高/中/低，由样本量、缩小频率、变异系数、最大不利扩张/当前价差四项 8 分制打分）及 `reliability_note`。
+- 可靠性只用于展示和解释「预计收敛时间」的可信度，不改变候选年化/净收益排序与门槛；样本不足、均速 ≤ 0 等仍按原 fail-closed 门槛处理。
+
+### 2) 资金费逐笔现金流模拟（`core/cashflow.py`）
+- 对候选两腿与已持仓，按**两所各自真实结算时间**与结算周期生成未来 `CASHFLOW_HORIZONS_H`（默认 6/12/24h）内每一次结算事件：多腿 `sign=-rate`、空腿 `sign=+rate`，金额 `sign × (rate_8h_pct/100) × (interval_h/8) × 名义`；每次结算**收入与支出分列**，并处理结算周期变化与费率更新。
+- 持仓每轮盯市刷新 `cashflow_forecast`；实际发生结算时按当时观测费率记录到 `cashflow_settlements`（`record_settlement`，`source="settlement_observed_rate"`），并汇总「预测 vs 实际已收」。
+- **第一阶段仅展示/审计**（`CASHFLOW_LOG=true`，账本 `CASHFLOW_FORECAST` / `FUNDING_SETTLEMENT` 事件），不参与开仓/轮换决策；已观测结算按公开费率信号估算，不是交易所资金费账单，真实实收对账仍需接入交易所收入流水（见待办）。
+
+### 4) 资金费异常尖峰检测（`signals/funding_history.py`）
+- 基于过去 `FUNDING_SPIKE_LOOKBACK_H=72` 小时已结算费率（五所公开 funding history，缓存 `FUNDING_SPIKE_CACHE_S=1800`）：计算中位数、MAD、当前偏离、稳健 z `(当前-中位)/max(1.4826×MAD, 地板值)`；检查最近 `FUNDING_SPIKE_RECENT_N=3` 次变化方向、方向翻转与符号翻转。
+- 级别 `insufficient / normal / watch / spike`：极端费率须**同时**满足绝对偏离 `≥ FUNDING_SPIKE_DEV_PCT` 与稳健 z `≥ FUNDING_SPIKE_Z`（不把固定 5 倍阈值当唯一标准，避免低波动币误判）；最近一跳突变或反转且偏离明显记 `watch`。
+- 候选聚合两腿结果（取更严重级别、合并标记），日志/候选字段与账本 `FUNDING_SPIKE` 事件记录，`FUNDING_SPIKE_ALERT=true` 时发告警；**第一阶段不改变候选排序与开仓规则**。
+
+### 5) 数据质量独立硬门槛（`core/data_quality.py` + `_preflight`）
+- **不做综合评分**，每一项独立校验、fail-closed，任一关键项失败直接拒绝开仓：
+  1. 盘口更新时间：本地接收年龄 `> MAX_BOOK_AGE_MS`、交易所时间戳年龄 `> MAX_BOOK_AGE_MS + MAX_CROSS_EXCHANGE_SKEW_MS` → 拒绝；
+  2. 跨所行情时间偏差 `> MAX_CROSS_EXCHANGE_SKEW_MS` → 拒绝；
+  3. 盘口时间戳元数据缺失 → 拒绝（无法核验新鲜度）；
+  4. WebSocket/实时流连接状态：断开或无最新消息时间/流过期 → 拒绝（REST 模式由盘口时间戳门槛覆盖）；
+  5. 买一卖一完整性：缺失/非有限/非正/倒挂 → 拒绝；
+  6. 盘口深度/VWAP 冲击：深度不足或冲击超 `ENTRY_MAX_DEPTH_IMPACT_BPS` → 拒绝；
+  7. 资金费率更新时间：信号/两腿费率时间超过 `MAX_FUNDING_AGE_S` 或缺失 → 拒绝；
+  8. 合约规格/乘数一致性：乘数非正或实盘实时乘数与信号偏差 `> MAX_CONTRACT_MULT_DIFF_PCT%` 或规格查询失败 → 拒绝。
+- 未接入真实 WebSocket 客户端的 REST/纸面路径 `feed_status` 检查跳过，由盘口时间戳兜底。
+
+### 6) 独立交易审计账本（`core/ledger.py`）
+- 两个追加式 JSONL，与 `state.json` 完全分离：`data/trade_ledger.jsonl`（交易级：`OPEN` / `CLOSE` / `PARTIAL_CLOSE`）与 `data/trade_events.jsonl`（事件级：候选快照与排名、`DECISION`、`ROTATION`、预检拒绝、开/平仓异常、资金费尖峰、现金流预测/结算、分级减仓/划转/恢复、`STATE_TRANSITION`、`RECONCILE` 等）。
+- 每条记录含唯一 `event_id`、交易关联 `trade_id`、递增 `seq`、规范 JSON 的 `prev_hash` + `checksum`（SHA-256 哈希链）；重复 `event_id` 跳过；历史只追加不覆盖。
+- `LEDGER_BACKUP_INTERVAL_S` 定时备份至 `data/ledger_backups/` 并只保留最近 `LEDGER_BACKUP_KEEP` 份；`python engine.py --backup-ledger` 可立即备份，`--ledger-verify` 校验哈希链（0=一致，2=损坏/不一致），`--status` 输出账本摘要与校验结果。
+- **写失败只记录错误、不抛异常**，绝不阻塞交易、风控与紧急平仓；账本仅作审计副本，不替代 `state.json` 作为恢复事实来源。
+
+### 7) 五态运行状态机（`core/runtime_state.py` + `core/state.py`，阶段一）
+- 状态与含义：
+  - `NORMAL`：正常交易（唯一允许常规开仓/轮换的状态）；
+  - `DEGRADED`：行情/持仓数据异常或不完整 → 禁止新开仓/轮换，5 秒巡检与风险处置继续，**不必然意味着已有裸仓**；数据恢复完整后回 `NORMAL`；
+  - `RECOVERING`：启动对账/恢复订单状态后等待首轮巡检确认 → 禁止盲目重新下单与常规开仓；首轮巡检确认完整后回 `NORMAL`，若发现减仓/划转/未完成风险处置则转 `EMERGENCY`；
+  - `EMERGENCY`：裸仓/紧急风险处置（紧急全平、分级减仓、补保证金恢复）→ 允许必要风险处置，暂停常规交易决策；风险解除后回 `NORMAL`；
+  - `HALTED`：裸仓/对账失败/账本异常等终止自动交易，等待人工；**不阻止** `--status` 查询、`--reconcile` 对账、`--ledger-verify`/`--backup-ledger` 与 `--clear-halt` 恢复操作。
+- 转换条件与合法转移表在 `core/runtime_state.py`（`HALTED` 仅允许人工恢复路径离开）；状态、原因、变更时间与最近 100 条转换历史持久化到 `state.json`（version 2：`runtime_state / state_reason / state_changed_ts / state_history`），并写入账本 `STATE_TRANSITION` 事件。
+- `--clear-halt`：有持仓 → 进入 `RECOVERING`（先经首轮巡检确认），无持仓 → `NORMAL`；启动仍会先做强制对账，不一致会再次停机。
+- 阶段一只完成定义、转换条件与持久化，未对 `engine.py` 做整体架构重构。
+
+### 8) 离线回测与收益归因（`research/backtest.py`）
+- **独立研究模块**：只依赖标准库，不导入引擎/执行器/信号/配置模块，不接入实盘引擎；CLI：`python -m research.backtest --input snaps.json --out result.json [--strategies ...] [--pretty]`。
+- **输入**：标准化点对点快照 JSON（`{"snapshots":[...]}` 或数组）或 JSONL；每个快照含 `ts`、两腿盘口（`bid/ask`，可选 `bid_qty/ask_qty/depth_usd`）与各所各币资金费（`rate_pct/interval_h/next_ts`）、可选划转规则/余额；加载时校验排序、重复时间戳、非法 ts 并给出明确报错。
+- **四策略对比**：`funding_only`（只做资费套利）、`price_only`（只做价差收敛）、`funding_first_price_aux`（资费优先、价差辅助）、`unified_dynamic`（资费/价差统一竞争 + 动态轮换）；`compare_strategies` 输出排序、逐策略收益、交易数、归因与最优策略，`format_comparison` 打印对比表。
+- **防未来数据（point-in-time）**：`t` 时刻决策只使用 `≤ t` 的快照；实测验证篡改 `t` 之后的所有行情/费率不影响 `t` 的候选、决策与入场价；4h 收敛样本只使用过去数据；资金费结算只用结算时点前已知的费率/周期。
+- **真实可实现净收益**：下单延迟（`latency_s`，到延迟后首个快照才可执行）、IOC 部分成交（受盘口深度×参与率、最小成交比例约束，深度不足 `no_depth` 拒绝）、平仓分切片跨快照成交、未成交尾量期末强平、每笔 taker 手续费 + 滑点、按两腿真实结算时间与周期/费率变化逐笔结算资金费（含负费率方向）、跨所划转限制/手续费/延迟、轮换共同窗口增量 USD 成本比较；期末强制平仓并计入成本。
+- **收益归因**：实际价格盈亏 = 基差盈亏 + 滑点/执行差；`net = actual + funding − fees − transfer_fees`，`attribution_check.ok` 与 `accounting_diff_usd` 校验归因恒等式（测试要求误差 < 1e-4 USD）。
+- **已知边界**：回测只回放输入快照，不含盘口逐档队列、资金费真实账单、部分成交排队与提现链上确认时间；快照本身需由实盘/历史行情导出，默认参数与实盘一致（100U/5x、每腿约 248.75U、taker 费率与 2bps 滑点、haircut 0.5、4h 窗口）。
+
 ## 单向 Webhook 告警（只出不进）
 
 - 实现在 `core/alerts.py`（`AlertManager`），支持通用 JSON Webhook / Telegram Bot / Discord Webhook / 企业微信机器人，
@@ -404,6 +530,15 @@ TRANSFER_FEE_USDT=0.5
 
 五家客户端都支持模拟盘：`SANDBOX=true` 时引擎实时客户端改连各所模拟盘；
 `testnet_probe.py` 则强制走模拟盘（用 `*_SANDBOX_API_*` 密钥，与实盘密钥完全分开、不互相回退）。
+
+**沙盒混合行情（默认开启，`SANDBOX_MAINNET_MARKET_DATA=true`）**：`SANDBOX=true` 时，下单/账户/持仓/划转
+仍走各所模拟盘（`SANDBOX_*` 密钥 + 模拟盘地址/请求头），但公开行情 `best_bid_ask` / `order_book` 的只读调用
+改走主网公开接口（不签名、不带 API Key，也不带 `paptrading` / `x-simulated-trading` 模拟盘头），
+让开仓预检与轮换比较看到真实盘口，后续切实盘切换更快。
+- `quote_meta` 新增 `market_source` 字段：`mainnet_public`（主网公开行情）或 `direct`（与交易同端点）
+- 启动横幅与 `describe()` 标为 `DEMO+主网行情`；主网行情失败/过期时不回退模拟盘报价，仍按原 fail-closed 硬门槛拒开
+- 合约规格（`instrument`）、费率、余额、成交/强平/保证金等仍来自模拟盘，与实盘仍有差异
+- 需要完全走模拟盘行情时设 `SANDBOX_MAINNET_MARKET_DATA=false`（`testnet_probe.py` 不受此开关影响）
 
 | 交易所 | 默认模拟盘地址 | 模拟盘密钥怎么来 |
 |---|---|---|
@@ -425,7 +560,7 @@ TRANSFER_FEE_USDT=0.5
 - `DRY_RUN=true`：所有交易所都装配 `PaperClient`，不会发出任何真实委托
 - 真实下单客户端已实现 Binance / Bybit / Gate / Bitget / OKX 五家（均 `live_tested=False`，
   尚未用真实密钥联调）；先跑 `testnet_probe.py` 模拟盘联调，再考虑实盘小额；Bitunix 仍为占位
-- `SANDBOX=true` 时走模拟盘（`SANDBOX_*` 密钥 + 模拟盘地址/请求头），不碰真钱
+- `SANDBOX=true` 时走模拟盘（`SANDBOX_*` 密钥 + 模拟盘地址/请求头），不碰真钱；默认叠加主网公开只读行情（`SANDBOX_MAINNET_MARKET_DATA=true`），下单/账户/持仓仍在模拟盘
 - 划转/提现在纸面客户端完整模拟；真实客户端的划转/提现方法默认安全失败，正式接入前不会发出真实提现
 - 密钥只从 `.env` 读，`.env` 已在 `.gitignore`
 
@@ -437,7 +572,16 @@ TRANSFER_FEE_USDT=0.5
 - [ ] 第一次实盘前：填 `*_SANDBOX_API_*` → `python testnet_probe.py --order` 五家逐家通过 →（可选）`SANDBOX=true` 跑引擎模拟盘联动 → 再切实盘密钥 + 小额试单
 - [x] 强平预防：分级减仓 + 盈利腿直连白名单划转补保证金 + 风险稳定后恢复（纸面闭环，含防重复提现/状态不明保护）
 - [ ] 实盘直连划转 API：正式 Key 开通内部划转 + 提现权限并绑 IP 白名单后接入，配置 `TRANSFER_ADDRESS_*` 白名单地址并做小额实测
-- [ ] 仓位与保证金监控 `position_risk`、资金费**实收**对账（当前 `funding_est_usd` 是按费率差×时间的预估）
+- [ ] 仓位与保证金监控 `position_risk`、资金费**实收**对账（当前 `funding_est_usd` 与 `cashflow_settlements` 按费率信号/已观测费率估算，尚未接交易所真实资金费账单/收入流水；现金流模拟第一阶段只展示/审计）
+- [x] 审查项 1：价差 4h 窗口增强统计（中位收敛速度/波动/收敛区间/缩小频率/最大不利扩张/可靠性；保留 4h 主模型）
+- [x] 审查项 2：资金费 6/12/24h 逐笔现金流模拟与预测/已观测对比（仅展示/审计，不改决策）
+- [ ] 审查项 3：动态仓位缩放（按最终决策暂不实现，维持固定 100U/2×5x 资金分配与仓位规则）
+- [x] 审查项 4：72h 资金费异常尖峰检测（中位数/MAD/稳健 z/近期方向；第一阶段只记录/告警，不改排序/开仓）
+- [x] 审查项 5：数据质量独立硬门槛（盘口年龄/跨所偏差/元数据/WS 状态/买一卖一/深度/资金费新鲜度/合约乘数，任一关键失败拒开，无综合评分）
+- [x] 审查项 6：独立交易审计账本（append-only 哈希链、事件/交易关联 ID、校验与定时备份、写失败不阻塞紧急平仓；`--status`/`--ledger-verify`/`--backup-ledger`）
+- [x] 审查项 7：五态运行状态机（NORMAL/DEGRADED/RECOVERING/EMERGENCY/HALTED 定义、转换条件与持久化；阶段一，未整体重构 `engine.py`）
+- [x] 审查项 8：离线回测与收益归因（独立 `research/backtest.py`，四策略对比、真实成本/滑点/部分成交/划转/轮换/资金费结算、防未来数据、归因恒等式）
+- [ ] 实盘前仍需完成：`testnet_probe.py --order` 五家模拟盘联调通过；真实客户端 `contract_mult`（如 1000 倍币种）与持仓/盘口接口在模拟盘实测核对；`feed_status`/真实 WebSocket 客户端、资金费历史接口与划转/提现 API 实测
 - [ ] 充提状态 / Tier A/B 方案：`listener` 目前仍把 `transfer=="locked"` 直接丢弃，待按确认后的规则改为分级/标注
 - [x] 价格模式（`mode=price`）的轮换与执行（与资费模式统一轮询；负资费计入成本、与资费统一按年化净收益比较；按接口价差降序对前 `PRICE_CONV_TOP_N` 个候选做 4h 历史收敛校验，失败 fail-closed；收敛后按折算价差+下一笔资费比较）
 - [x] 退出规则增强：优势消失、价差仓资费消失、剩余价差折算+下一笔资费 vs 市场最优套利、资费仓结算后净时薪对比

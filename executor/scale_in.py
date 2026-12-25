@@ -24,7 +24,8 @@ from decimal import Decimal
 
 from config import settings
 from executor.clients.base import (BUY, SELL, OrderResult, TradingClient,
-                                   is_uncertain_error, make_client_order_id)
+                                   is_uncertain_error, make_client_order_id,
+                                   resolve_uncertain_order_result)
 
 HEDGED = "HEDGED"
 RECOVERED = "RECOVERED"
@@ -250,6 +251,8 @@ class ScaledHedgeExecutor:
                                 uncertain=is_uncertain_error(exc))
             if not r.client_order_id:
                 r.client_order_id = cid
+            if r.uncertain:
+                r = resolve_uncertain_order_result(client, r)
             orders.append(r)
             if r.uncertain:
                 break
@@ -528,6 +531,10 @@ class ScaledHedgeExecutor:
                 coid_s = make_client_order_id(f"s{idx}{attempt}")
                 lr, sr = self._fire_pair(c_long, c_short, sym[long_ex], sym[short_ex],
                                          q_long, q_short, p_long, p_short, coid_l, coid_s)
+                if lr.uncertain:
+                    lr = resolve_uncertain_order_result(c_long, lr)
+                if sr.uncertain:
+                    sr = resolve_uncertain_order_result(c_short, sr)
                 batch.long_limit, batch.short_limit = p_long, p_short
                 batch.long_result, batch.short_result = lr, sr
                 if lr.uncertain or sr.uncertain:

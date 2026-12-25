@@ -843,12 +843,28 @@ def scenario_listener_price_filter(results: list[bool]) -> None:
 
     listener.price_require_positive_funding = False
     kept, dropped = listener.filter([pos, neg])
-    expect(results, "默认不拒绝负资费：同币去重与排序严格按接口价差（保留 2.0% 的负资费配对）",
-           len(kept) == 1 and kept[0].short.exchange == "bybit"
+    expect(results, "组合身份去重：同币不同交易所组合均保留，按接口价差降序（负资费不再被排除）",
+           len(kept) == 2 and [o.short.exchange for o in kept] == ["bybit", "gate"]
            and kept[0].gap_8h_pct < 0 and abs((kept[0].price_gap_pct or 0) - 2.0) < 1e-9
-           and dropped["价差无正向资费"] == 0 and dropped["重复"] == 1,
-           f"kept={[(o.coin, o.short.exchange, round(o.price_gap_pct or 0, 2), round(o.gap_8h_pct, 2)) for o in kept]} "
+           and dropped["价差无正向资费"] == 0 and dropped["重复"] == 0,
+           f"kept={[(o.coin, o.long.exchange, o.short.exchange, round(o.price_gap_pct or 0, 2)) for o in kept]} "
            f"dropped={dict(dropped)}")
+
+    dup = make_price_opp("X", "binance", 1.0, "bybit", 0.0, price_gap=1.5)
+    kept, dropped = listener.filter([neg, dup])
+    expect(results, "完全相同组合仍去重（保留价差更大的一条，重复计数=1）",
+           len(kept) == 1 and kept[0].short.exchange == "bybit"
+           and abs((kept[0].price_gap_pct or 0) - 2.0) < 1e-9 and dropped["重复"] == 1,
+           f"kept={[(o.coin, o.short.exchange, round(o.price_gap_pct or 0, 2)) for o in kept]} "
+           f"dropped={dict(dropped)}")
+
+    f1 = make_opp("Q", "binance", -1.0, "bybit", 0.0)
+    f2 = make_opp("Q", "binance", -0.8, "gate", 0.0)
+    kept, dropped = listener.filter([f1, f2])
+    expect(results, "资费模式同币不同组合也保留（多腿相同、空腿不同交易所）",
+           len(kept) == 2 and [o.short.exchange for o in kept] == ["bybit", "gate"]
+           and [o.gap_8h_pct for o in kept] == [1.0, 0.8] and dropped["重复"] == 0,
+           f"kept={[(o.coin, o.short.exchange, round(o.gap_8h_pct, 3)) for o in kept]} dropped={dict(dropped)}")
 
     near = make_price_opp("Y", "binance", -1.0, "bybit", 0.0, price_gap=5.0)
     trap = make_price_opp("T", "binance", -1.0, "bybit", 0.0, price_gap=12.0)
@@ -995,6 +1011,50 @@ def scenario_rotate_fallback_candidate(results: list[bool]) -> None:
                f"fallback={[c.coin for c in act.fallback_candidates]} "
                f"pos={store.positions[0].coin if store.positions else None} "
                f"calls={total_calls(clients)-calls0}")
+
+
+def scenario_rotate_fallback_same_coin_other_pair(results: list[bool]) -> None:
+    print("\n场景 O2：首选组合预检失败时，同币的其他交易所组合仍可作为备选被执行")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        eng.run_once()
+        clock.advance(20 * 60)
+
+        clients["gate"].balance = 10.0
+        opp_b_gate = make_opp("B", "gate", -2.0, "bybit", 0.5, price=1.0, price_gap=-0.1)
+        opp_b_binance = make_opp("B", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=-0.1)
+        src.opps = [opp_b_gate, opp_b_binance]
+        src.quotes = {
+            "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
+            "B": [make_quote("B", [("gate", -2.0, 1.0), ("binance", -1.5, 1.0),
+                                   ("bybit", 0.5, 1.0)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0]
+        new_pos = store.positions[0] if store.positions else None
+        expect(results, "策略返回首选 B(gate/bybit) + 同币备选 B(binance/bybit)",
+               act.type == "ROTATE" and act.candidate is not None
+               and act.candidate.long.exchange == "gate"
+               and [(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates]
+               == [("B", "binance", "bybit")],
+               f"cand={act.candidate.long.exchange if act.candidate else None} "
+               f"fallback={[(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates]}")
+        expect(results, "首选 gate 余额不足后改选同币 binance/bybit：平 A 开 B(binance/bybit)",
+               new_pos is not None and new_pos.coin == "B"
+               and new_pos.long_exchange == "binance" and new_pos.short_exchange == "bybit"
+               and abs(clients["binance"].position_qty("AUSDT")) < 1e-9
+               and abs(clients["bybit"].position_qty("AUSDT")) < 1e-9
+               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
+               and clients["binance"].position_qty("BUSDT") > 0
+               and abs(clients["binance"].position_qty("BUSDT")
+                       + clients["bybit"].position_qty("BUSDT")) < 1e-9
+               and len(store.trades) == 1 and store.trades[0].get("coin") == "A"
+               and any("轮换备选" in l and "改选 B(binance/bybit)" in l for l in logs),
+               f"new={((new_pos.coin, new_pos.long_exchange, new_pos.short_exchange) if new_pos else None)} "
+               f"trades={len(store.trades)} logs={[l for l in logs if '轮换备选' in l][:1]}")
 
 
 # ====================================================================== 场景 P
@@ -1483,6 +1543,98 @@ def scenario_funding_hard_exit_and_rotate_window(results: list[bool]) -> None:
                f"adv={act.advantage_usd} min={act.min_advantage_usd} reason={act.reason}")
 
 
+
+
+# ====================================================================== 场景 V
+def scenario_combo_identity_and_window_rank(results: list[bool]) -> None:
+    print("\n场景 V：组合身份竞争（同币不同组合替换原仓）与轮换按共同窗口增量 USD 排序")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=0.0)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        out = eng.run_once()
+        pos_a = store.positions[0] if store.positions else None
+        expect(results, "先开 A[binance/bybit] 资费仓",
+               out["actions"][0].type == "OPEN" and pos_a is not None
+               and pos_a.long_exchange == "binance" and pos_a.short_exchange == "bybit",
+               f"action={out['actions'][0].type} pos={pos_a.long_exchange if pos_a else None}/{pos_a.short_exchange if pos_a else None}")
+
+        clock.advance(20 * 60)
+        # 同币同组合 A（更高费率）应被 eligible_candidates 排除；同币不同组合 A² 可作为替换候选
+        same_combo = make_opp("A", "binance", -9.0, "bybit", 0.0, price=1.0, price_gap=0.0)
+        alt_combo = make_opp("A", "binance", -1.0, "gate", 0.8, price=1.0, price_gap=0.0)
+        src.opps = [same_combo, alt_combo]
+        src.quotes = {"A": [make_quote("A", [
+            ("binance", -1.0, 1.0), ("bybit", 0.0, 1.0), ("gate", 0.8, 1.0)])]}
+        cands = eng.policy.eligible_candidates(
+            [same_combo, alt_combo], store.positions, store, clock.now())
+        out = eng.run_once()
+        act = out["actions"][0]
+        new_pos = store.positions[0] if store.positions else None
+        expect(results, "持仓同组合被排除、同币不同组合进入候选（不直接按币排掉）",
+               [c.short.exchange for c in cands] == ["gate"]
+               and all(c.short.exchange != "bybit" for c in cands),
+               f"cands={[(c.coin, c.long.exchange, c.short.exchange) for c in cands]}")
+        expect(results, "同币不同组合替换原仓：ROTATE 平旧开新，仍仅 1 个仓位",
+               act.type == "ROTATE" and act.candidate is not None
+               and act.candidate.short.exchange == "gate"
+               and new_pos is not None and new_pos.coin == "A"
+               and new_pos.long_exchange == "binance" and new_pos.short_exchange == "gate"
+               and len(store.positions) == 1 and len(store.trades) == 1
+               and store.trades[0].get("coin") == "A",
+               f"act={act.type} cand={act.candidate.short.exchange if act.candidate else None} "
+               f"new={new_pos.long_exchange if new_pos else None}/{new_pos.short_exchange if new_pos else None}")
+
+    # 空仓多仓名额下同币多组合也不能并开
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        store = StateStore(Path(tmp) / "state.json")
+        pol = RotationPolicy(fee_bps=settings.TAKER_FEE_BPS, slippage_bps=2.0, horizon_h=24.0,
+                             max_positions=2, max_opens_per_day=12)
+        o1 = make_opp("A", "binance", -1.0, "bybit", 0.0)
+        o2 = make_opp("A", "binance", -0.9, "gate", 0.0)
+        acts = pol.decide([], [o1, o2], store, clock.now())
+        expect(results, "同币冲突：即使有 2 个仓位名额，同轮也最多开 1 个同币组合",
+               len([a for a in acts if a.type == "OPEN"]) == 1,
+               f"actions={[(a.type, a.coin) for a in acts]}")
+
+    # 年化排序 vs 共同窗口 USD 排序不一致：价差 P 年化最高但共同窗口增量低于资费 F → 选 F
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        hist = FakeHistory({"P": conv_ok(1.0, 80.0, 12)})
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, price_history=hist, price_spread_haircut=0.5)
+        eng.listener.price_require_positive_funding = False
+        eng.policy.price_require_positive_funding = False
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=0.0)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        eng.run_once()
+        clock.advance(20 * 60)
+        p = make_price_opp("P", "binance", 0.0, "bybit", 0.0, price_gap=2.0)
+        f = make_opp("F", "binance", -1.4, "bybit", 0.0, price=1.0, price_gap=0.0)
+        src.opps = [p, f]
+        src.quotes = {
+            "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
+            "P": [make_quote("P", [("binance", 0.0, 1.0), ("bybit", 0.0, 1.02)])],
+            "F": [make_quote("F", [("binance", -1.4, 1.0), ("bybit", 0.0, 1.0)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0]
+        new_pos = store.positions[0] if store.positions else None
+        pos_a = None  # noqa: F841
+        expect(results, "候选年化 P 高于 F，但共同窗口增量 USD（F 更高）决定 ROTATE 首选为 F",
+               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "F"
+               and new_pos is not None and new_pos.coin == "F"
+               and [c.coin for c in act.fallback_candidates] == ["P"]
+               and act.advantage_usd is not None
+               and eng.policy.annualized_net_pct(p) > eng.policy.annualized_net_pct(f),
+               f"act={act.type} cand={act.candidate.coin if act.candidate else None} "
+               f"fallback={[c.coin for c in act.fallback_candidates]} "
+               f"annP={eng.policy.annualized_net_pct(p):.0f}% annF={eng.policy.annualized_net_pct(f):.0f}% "
+               f"adv={act.advantage_usd}")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -1491,10 +1643,12 @@ def main() -> int:
                scenario_preflight, scenario_fee_refresh, scenario_price_position_switch,
                scenario_price_gate_and_carry_exit, scenario_funding_hourly_and_settlement_gate,
                scenario_listener_price_filter, scenario_rotate_preflight_guard,
-               scenario_rotate_fallback_candidate, scenario_spread_history_4h,
+               scenario_rotate_fallback_candidate, scenario_rotate_fallback_same_coin_other_pair,
+               scenario_spread_history_4h,
                scenario_price_convergence_annualized, scenario_negative_carry_price_not_immediate_exit,
                scenario_funding_rotates_to_price_convergence, scenario_basis_neutral_funding,
-               scenario_funding_hard_exit_and_rotate_window):
+               scenario_funding_hard_exit_and_rotate_window,
+               scenario_combo_identity_and_window_rank):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from config import settings
+from core import runtime_state as rs
 
 
 @dataclass
@@ -87,6 +88,11 @@ class Position:
     last_restore_attempt_ts: float = 0.0
     status: str = "OPEN"          # OPEN / CLOSE_NAKED / PARTIAL_NAKED
     note: str = ""
+    # 资金费逐笔现金流预测 / 已观测结算（仅展示与审计，不参与决策）
+    cashflow_forecast: dict[str, Any] = field(default_factory=dict)
+    cashflow_settlements: list[dict[str, Any]] = field(default_factory=list)
+    entry_expected_net_pct: float | None = None
+    entry_conv_note: str = ""
 
     @property
     def pairs(self) -> frozenset[str]:
@@ -114,6 +120,11 @@ class StateStore:
         self.realized_usd: float = 0.0               # 已实现（预估）累计盈亏
         self.funding_usd: float = 0.0                # 已实现（预估）累计资费
         self.risk_pause_until: float = 0.0           # 紧急风控后全局暂停开新仓截止时间
+        # 运行状态机（NORMAL/DEGRADED/RECOVERING/EMERGENCY/HALTED）
+        self.runtime_state: str = rs.NORMAL
+        self.state_reason: str = ""
+        self.state_changed_ts: float = 0.0
+        self.state_history: list[dict[str, Any]] = []
         self.load()
 
     # ---------------- 持久化 ----------------
@@ -134,11 +145,25 @@ class StateStore:
         self.realized_usd = float(data.get("realized_usd", 0.0))
         self.funding_usd = float(data.get("funding_usd", 0.0))
         self.risk_pause_until = float(data.get("risk_pause_until", 0.0))
+        self.state_reason = str(data.get("state_reason", ""))
+        self.state_changed_ts = float(data.get("state_changed_ts", 0.0))
+        self.state_history = [dict(h) for h in (data.get("state_history") or []) if isinstance(h, dict)][-100:]
+        state = rs.normalize_state(data.get("runtime_state"))
+        if self.halted:
+            state = rs.HALTED
+            if not self.state_reason:
+                self.state_reason = self.halt_reason
+        elif state == rs.HALTED:
+            self.halted = True
+            self.halt_reason = self.halt_reason or self.state_reason or "persisted HALTED"
+            if not self.state_reason:
+                self.state_reason = self.halt_reason
+        self.runtime_state = state
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "version": 1,
+            "version": 2,
             "saved_at": time.time(),
             "positions": [p.to_dict() for p in self.positions],
             "trades": self.trades,
@@ -150,6 +175,10 @@ class StateStore:
             "realized_usd": round(self.realized_usd, 6),
             "funding_usd": round(self.funding_usd, 6),
             "risk_pause_until": round(self.risk_pause_until, 3),
+            "runtime_state": self.runtime_state,
+            "state_reason": self.state_reason,
+            "state_changed_ts": round(self.state_changed_ts, 3),
+            "state_history": self.state_history[-100:],
         }
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -203,11 +232,80 @@ class StateStore:
     def risk_paused(self, now: float) -> bool:
         return self.risk_pause_until > now
 
+    # ---------------- 运行状态机 ----------------
+    def set_runtime_state(self, state: str, reason: str = "", now: float | None = None, *,
+                          manual: bool = False, force: bool = False) -> bool:
+        """状态转换；非法转换返回 False（不改变现状）。HALTED → 其它状态必须 manual=True。"""
+        dst = rs.normalize_state(state)
+        src = rs.normalize_state(self.runtime_state, halted=self.halted)
+        ts = float(time.time() if now is None else now)
+        if dst == src:
+            if reason:
+                self.state_reason = str(reason)
+            return True
+        if not rs.can_transition(src, dst):
+            return False
+        if src == rs.HALTED and not manual and not force:
+            return False   # HALTED 只允许人工恢复路径离开
+        rec = rs.make_record(src, dst, reason, ts)
+        self.runtime_state = dst
+        self.state_reason = str(reason or "")
+        self.state_changed_ts = ts
+        self.state_history.append(rec)
+        if len(self.state_history) > 100:
+            del self.state_history[:-100]
+        if dst == rs.HALTED:
+            self.halted = True
+            self.halt_reason = str(reason or self.halt_reason or "runtime HALTED")
+        return True
+
+    def state_snapshot(self) -> dict[str, Any]:
+        return {
+            "state": rs.normalize_state(self.runtime_state, halted=self.halted),
+            "description": rs.describe(self.runtime_state if not self.halted else rs.HALTED),
+            "reason": self.state_reason,
+            "changed_ts": self.state_changed_ts,
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
+            "recent_transitions": self.state_history[-10:],
+        }
+
     # ---------------- 停机 ----------------
-    def halt(self, reason: str) -> None:
+    def halt(self, reason: str, now: float | None = None) -> None:
         self.halted = True
         self.halt_reason = reason
+        src = rs.normalize_state(self.runtime_state)
+        ts = float(time.time() if now is None else now)
+        if src != rs.HALTED:
+            self.runtime_state = rs.HALTED
+            self.state_reason = str(reason or "")
+            self.state_changed_ts = ts
+            self.state_history.append(rs.make_record(src, rs.HALTED, str(reason or ""), ts))
+            if len(self.state_history) > 100:
+                del self.state_history[:-100]
+        else:
+            self.state_reason = str(reason or self.state_reason)
 
-    def clear_halt(self) -> None:
+    def clear_halt(self, next_state: str = rs.NORMAL, reason: str = "人工清除停机",
+                   now: float | None = None) -> bool:
+        dst = rs.normalize_state(next_state)
+        if dst == rs.HALTED:
+            dst = rs.NORMAL
+        ts = float(time.time() if now is None else now)
+        src = rs.HALTED if self.halted else rs.normalize_state(self.runtime_state)
         self.halted = False
         self.halt_reason = ""
+        if src == rs.HALTED and not rs.can_transition(src, dst):
+            # HALTED 可人工进入任意非停机状态（如直接回 RECOVERING/NORMAL）
+            pass
+        if src != dst:
+            self.runtime_state = dst
+            self.state_reason = str(reason or "")
+            self.state_changed_ts = ts
+            self.state_history.append(rs.make_record(src, dst, reason, ts))
+            if len(self.state_history) > 100:
+                del self.state_history[:-100]
+        else:
+            self.runtime_state = dst
+            self.state_reason = str(reason or "")
+        return True

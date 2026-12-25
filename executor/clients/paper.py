@@ -11,8 +11,8 @@ from collections import defaultdict
 
 from config import settings
 from executor.clients.base import (BUY, SELL, TRANSFER_FAILED, TRANSFER_SUCCESS,
-                                   InstrumentRules, OrderResult, RiskInfo, TradingClient,
-                                   TransferResult, make_client_order_id)
+                                   InstrumentRules, OrderResult, OrderState, RiskInfo,
+                                   TradingClient, TransferResult, make_client_order_id)
 
 
 class PaperClient(TradingClient):
@@ -47,6 +47,10 @@ class PaperClient(TradingClient):
         self.positions: dict[str, float] = defaultdict(float)
         self.marks: dict[str, float] = {}   # 按 symbol 的标记价；未设则回退到全局 price
         self.calls: list[OrderResult] = []
+        self.orders: dict[str, OrderResult] = {}        # client_order_id -> 结果（查单用）
+        self.orders_by_id: dict[str, str] = {}          # order_id -> client_order_id
+        self.timeout_plan: dict[str, list[bool]] = defaultdict(list)  # side -> [filled?]
+        self._order_seq = 0
         self.reject_next: dict[str, int] = defaultdict(int)  # side -> 次数
         self.fail_limit: bool = False       # True=限价单永远不成交（模拟挂不进）
         # 纸面划转/提现模拟：futures↔spot、直连提现、到账；只影响模拟余额，不触网
@@ -90,7 +94,14 @@ class PaperClient(TradingClient):
 
     def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
         m = self._mark(symbol)
+        now = time.time()
+        self._record_quote_meta(symbol, now, now, "paper")
         return m, m
+
+    def feed_status(self, symbol: str) -> dict:
+        meta = self.quote_meta(symbol) or {}
+        return {"mode": "paper", "connected": None,
+                "last_ts": meta.get("received_ts") or 0.0}
 
     def order_book(self, symbol: str, limit: int = 20
                    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
@@ -121,6 +132,18 @@ class PaperClient(TradingClient):
                         maintenance_usd=margin * 0.05, equity_usd=self.balance)
 
     # ---------------- 下单 ----------------
+    def _next_order_id(self, prefix: str = "paper") -> str:
+        self._order_seq += 1
+        return f"{prefix}-{self.name}-{self._order_seq}"
+
+    def _register(self, res: OrderResult) -> OrderResult:
+        if not res.order_id:
+            res.order_id = self._next_order_id()
+        if res.client_order_id:
+            self.orders[res.client_order_id] = res
+        self.orders_by_id[res.order_id] = res.client_order_id
+        return res
+
     def _reject(self, side: str, symbol: str, qty: float, reduce_only: bool, t0: float, latency: float,
                 client_order_id: str = "") -> OrderResult | None:
         if self.reject_next.get(side, 0) > 0:
@@ -129,8 +152,57 @@ class PaperClient(TradingClient):
                               error="PAPER_REJECT", latency_ms=latency, reduce_only=reduce_only,
                               client_order_id=client_order_id, ts=time.time())
             self.calls.append(res)
+            self._register(res)
             return res
         return None
+
+    def timeout(self, side: str, times: int = 1, *, filled: bool = True) -> None:
+        """模拟下一次（或 N 次）该方向下单回包超时：filled=True 表示实际已成交但结果不明。"""
+        self.timeout_plan[str(side).upper()].extend([bool(filled)] * max(1, int(times)))
+
+    def _maybe_timeout(self, side: str, symbol: str, qty: float, fill_px: float,
+                       reduce_only: bool, cid: str) -> None:
+        """若配置了超时模拟则按计划抛 TimeoutError；filled=True 时真实落账并登记可查单。"""
+        plan = self.timeout_plan.get(side)
+        if not plan:
+            return
+        filled_flag = plan.pop(0)
+        if not filled_flag:
+            raise TimeoutError("PAPER_TIMEOUT（请求超时，订单状态不明）")
+        filled = self._apply_fill(symbol, side, qty, fill_px, reduce_only)
+        res = OrderResult(ok=True, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                          filled_qty=filled, avg_price=fill_px if filled else 0.0,
+                          latency_ms=float(self.latency_ms), reduce_only=reduce_only,
+                          client_order_id=cid, ts=time.time())
+        self._register(res)
+        raise TimeoutError("PAPER_TIMEOUT（回包超时，订单实际已成交，可查单确认）")
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        cid = str(client_order_id or "")
+        with self._lock:
+            res = self.orders.get(cid)
+            if res is None and cid in self.orders_by_id:
+                res = self.orders.get(self.orders_by_id[cid])
+            if res is None:
+                return OrderState(found=False, exchange=self.name, symbol=symbol,
+                                  client_order_id=cid, ts=time.time())
+            if res.ok and res.filled_qty > 0:
+                status = "FILLED"
+            elif res.error == "PAPER_REJECT":
+                status = "REJECTED"
+            elif not res.ok:
+                status = "CANCELED"
+            else:
+                status = "FILLED"
+            return OrderState(found=True, exchange=self.name, symbol=res.symbol,
+                              client_order_id=res.client_order_id, order_id=res.order_id,
+                              status=status, qty=res.qty, filled_qty=res.filled_qty,
+                              avg_price=res.avg_price, reduce_only=res.reduce_only,
+                              raw={"paper": True}, ts=time.time())
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        # 纸面 IOC 单到达即终态，无挂单可撤
+        return self.query_order(client_order_id, symbol)
 
     def _apply_fill(self, symbol: str, side: str, qty: float, fill_px: float,
                     reduce_only: bool) -> float:
@@ -163,12 +235,14 @@ class PaperClient(TradingClient):
             base_px = self._mark(symbol)
             slip = self.slippage_bps / 1e4 * (1 if side == BUY else -1)
             fill_px = base_px * (1 + slip)
+            self._maybe_timeout(side, symbol, qty, fill_px, reduce_only, cid)
             filled = self._apply_fill(symbol, side, qty, fill_px, reduce_only)
             res = OrderResult(ok=True, exchange=self.name, symbol=symbol, side=side, qty=qty,
                               filled_qty=filled, avg_price=fill_px if filled else 0.0,
                               order_id=f"paper-{len(self.calls) + 1}", latency_ms=latency,
                               reduce_only=reduce_only, client_order_id=cid, ts=time.time())
             self.calls.append(res)
+            self._register(res)
             return res
 
     def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
@@ -194,13 +268,16 @@ class PaperClient(TradingClient):
                                   error="PAPER_LIMIT_NO_FILL", latency_ms=latency,
                                   reduce_only=reduce_only, client_order_id=cid, ts=time.time())
                 self.calls.append(res)
+                self._register(res)
                 return res
+            self._maybe_timeout(side, symbol, qty, fill_px, reduce_only, cid)
             filled = self._apply_fill(symbol, side, qty, fill_px, reduce_only)
             res = OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
                               filled_qty=filled, avg_price=fill_px if filled else 0.0,
                               order_id=f"paper-{len(self.calls) + 1}", latency_ms=latency,
                               reduce_only=reduce_only, client_order_id=cid, ts=time.time())
             self.calls.append(res)
+            self._register(res)
             return res
 
     def position_qty(self, symbol: str) -> float:

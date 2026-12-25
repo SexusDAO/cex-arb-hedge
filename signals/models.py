@@ -24,6 +24,7 @@ class Leg:
     next_funding_ts: float | None = None       # epoch 秒
     volume_usd: float | None = None
     mult: float = 1.0                          # 合约乘数（bybit 1000TOSHIUSDT=1000 个 TOSHI）
+    rate_ts: float | None = None               # 资金费率更新时间（epoch 秒；缺失时由信号 ts 兜底检查）
 
     @property
     def rate_pct(self) -> float | None:
@@ -65,6 +66,21 @@ class Opportunity:
     conv_samples: int = 0                      # 用于估计的历史同档样本数
     conv_narrow_freq_pct: float | None = None  # 样本中价差缩小的占比（%）
     conv_note: str = ""                        # 估计说明 / 不达标原因
+    # 4h 窗口内部统计（仅展示/审计，不改变 4h 主模型与开仓条件）
+    conv_median_speed_pct_h: float | None = None
+    conv_speed_std_pct_h: float | None = None
+    conv_max_adverse_pct: float | None = None
+    conv_t_low_h: float | None = None
+    conv_t_high_h: float | None = None
+    conv_reliability: str = ""
+    conv_reliability_note: str = ""
+    # 72h 资金费率异常尖峰风险标记（第一阶段只记录/告警，不改变排序/开仓）
+    funding_spike_checked: bool = False
+    funding_spike_level: str = ""
+    funding_spike_flags: list[str] = field(default_factory=list)
+    funding_spike_z: float | None = None
+    funding_spike_note: str = ""
+    funding_spike_legs: dict = field(default_factory=dict)
 
     # ---- 派生指标 ----
     @property
@@ -148,3 +164,21 @@ def match_pair_quote(quotes: list[PairQuote], long_exchange: str, short_exchange
         if long_ex in q.legs and short_ex in q.legs:
             return q
     return None
+
+
+def combination_identity(coin: str, long_exchange: str, long_symbol: str,
+                         short_exchange: str, short_symbol: str) -> tuple[str, str, str, str, str]:
+    """套利组合身份：币种 + 多腿交易所/合约 + 空腿交易所/合约（大小写归一）。"""
+    return (str(coin or "").upper(), str(long_exchange or "").lower(),
+            str(long_symbol or "").lower(), str(short_exchange or "").lower(),
+            str(short_symbol or "").lower())
+
+
+def opportunity_identity(opp: Opportunity) -> tuple[str, str, str, str, str]:
+    return combination_identity(opp.coin, opp.long.exchange, opp.long.symbol,
+                                opp.short.exchange, opp.short.symbol)
+
+
+def position_identity(pos) -> tuple[str, str, str, str, str]:
+    return combination_identity(pos.coin, pos.long_exchange, pos.long_symbol,
+                                pos.short_exchange, pos.short_symbol)

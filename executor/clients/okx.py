@@ -15,8 +15,9 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo,
-                                   TradingClient, is_uncertain_error, make_client_order_id)
+from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
+                                   OrderState, RiskInfo, TradingClient, is_uncertain_error,
+                                   make_client_order_id)
 
 
 class OkxClient(TradingClient):
@@ -24,15 +25,19 @@ class OkxClient(TradingClient):
     live = True
     live_tested = False
     BASE = "https://www.okx.com"
+    PUBLIC_MARKET_PATHS = frozenset({"/api/v5/market/ticker", "/api/v5/market/books"})
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
                  proxies: dict | None = None, timeout: float = 5.0,
                  base_url: str | None = None, demo: bool = False,
-                 order_timeout: float | None = None) -> None:
+                 order_timeout: float | None = None,
+                 market_data_base: str | None = None) -> None:
         if not api_key or not api_secret or not passphrase:
             raise LiveClientUnavailable(
                 "okx: 缺少 API Key/Secret/Passphrase（OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE）")
         self.base = (base_url or self.BASE).rstrip("/")
+        self.market_data_base = (market_data_base or "").rstrip("/")
+        self.market_data_source = "mainnet_public" if self.market_data_base else "direct"
         self.demo = bool(demo)  # 模拟盘：同域名 + 请求头 x-simulated-trading: 1 + 模拟盘专用 API Key
         self.api_key = api_key
         self.api_secret = api_secret.encode()
@@ -58,7 +63,10 @@ class OkxClient(TradingClient):
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
         request_path = path + (f"?{qs}" if qs and method.upper() == "GET" else "")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self.demo:
+        # 沙盒混合行情：只读盘口/深度走主网公开接口，不带模拟盘 x-simulated-trading 头与 API Key
+        public = (not signed and method.upper() == "GET" and bool(self.market_data_base)
+                  and path in self.PUBLIC_MARKET_PATHS)
+        if self.demo and not public:
             headers["x-simulated-trading"] = "1"
         if signed:
             ts = self._timestamp()
@@ -66,7 +74,8 @@ class OkxClient(TradingClient):
             sign = base64.b64encode(hmac.new(self.api_secret, payload.encode(), hashlib.sha256).digest()).decode()
             headers.update({"OK-ACCESS-KEY": self.api_key, "OK-ACCESS-SIGN": sign,
                             "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self.passphrase})
-        url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+        base = self.market_data_base if public else self.base
+        url = f"{base}{path}" + (f"?{qs}" if qs else "")
         resp = self.session.request(method, url, data=body_str if body is not None else None,
                                     headers=headers, proxies=self.proxies,
                                     timeout=self.timeout if timeout is None else timeout)
@@ -193,6 +202,49 @@ class OkxClient(TradingClient):
         data = self._request("GET", "/api/v5/account/positions", query={"instId": symbol}, signed=True) or []
         return sum(self._signed_position(r) for r in data)
 
+    @staticmethod
+    def _order_state(row: dict, symbol: str, cid: str) -> OrderState:
+        ro = row.get("reduceOnly")
+        return OrderState(
+            found=True, exchange="okx", symbol=str(row.get("instId") or symbol),
+            client_order_id=str(row.get("clOrdId") or cid),
+            order_id=str(row.get("ordId") or ""), status=str(row.get("state") or ""),
+            qty=float(row.get("sz") or 0), filled_qty=float(row.get("accFillSz") or 0),
+            avg_price=float(row.get("avgPx") or row.get("fillPx") or 0),
+            reduce_only=bool(ro) if isinstance(ro, bool) else str(ro).lower() == "true",
+            raw=row, ts=time.time(),
+        )
+
+    @staticmethod
+    def _not_found(exc: BaseException) -> bool:
+        t = str(exc).lower()
+        return "51603" in t or "does not exist" in t or "not found" in t or "51400" in t
+
+    def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        try:
+            data = self._request("GET", "/api/v5/trade/order",
+                                 query={"instId": symbol, "clOrdId": client_order_id}, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if self._not_found(exc):
+                return OrderState(found=False, exchange=self.name, symbol=symbol,
+                                  client_order_id=client_order_id, ts=time.time())
+            raise
+        rows = data or []
+        if not rows:
+            return OrderState(found=False, exchange=self.name, symbol=symbol,
+                              client_order_id=client_order_id, ts=time.time())
+        return self._order_state(rows[0], symbol, client_order_id)
+
+    def cancel_order(self, client_order_id: str, symbol: str) -> OrderState | None:
+        try:
+            self._request("POST", "/api/v5/trade/cancel-order",
+                          body={"instId": symbol, "clOrdId": client_order_id}, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if self._not_found(exc):
+                return self.query_order(client_order_id, symbol)
+            raise
+        return self.query_order(client_order_id, symbol)
+
     def ping(self) -> tuple[bool, str]:
         try:
             self._request("GET", "/api/v5/public/time")
@@ -256,10 +308,15 @@ class OkxClient(TradingClient):
     def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
         try:
             data = self._request("GET", "/api/v5/market/ticker", query={"instId": symbol}) or []
+            received = time.time()
             if not data:
                 return None
-            bid, ask = float(data[0].get("bidPx") or 0), float(data[0].get("askPx") or 0)
-            return (bid, ask) if bid > 0 and ask > 0 else None
+            row = data[0]
+            bid, ask = float(row.get("bidPx") or 0), float(row.get("askPx") or 0)
+            if bid > 0 and ask > 0:
+                self._record_quote_meta(symbol, row.get("ts"), received, "ticker")
+                return (bid, ask)
+            return None
         except Exception:  # noqa: BLE001
             return None
 
@@ -268,6 +325,7 @@ class OkxClient(TradingClient):
         try:
             data = self._request("GET", "/api/v5/market/books",
                                  query={"instId": symbol, "sz": str(int(limit))}) or []
+            received = time.time()
         except Exception:  # noqa: BLE001
             return None
         if not data:
@@ -287,7 +345,10 @@ class OkxClient(TradingClient):
 
         bids = _levels(d.get("bids"))
         asks = _levels(d.get("asks"))
-        return (bids, asks) if bids and asks else None
+        if bids and asks:
+            self._record_quote_meta(symbol, d.get("ts"), received, "books")
+            return (bids, asks)
+        return None
 
     def open_positions(self) -> dict[str, float] | None:
         try:

@@ -13,13 +13,15 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from config import settings
-from executor.clients.base import BUY, SELL, OrderResult, TradingClient, opposite
+from executor.clients.base import (BUY, SELL, OrderResult, TradingClient, is_uncertain_error,
+                                   make_client_order_id, opposite, resolve_uncertain_order_result)
 
 HEDGED = "HEDGED"
 RECOVERED = "RECOVERED"
 RECOVERED_PARTIAL = "RECOVERED_PARTIAL"
 NAKED = "NAKED"
 NO_FILL = "NO_FILL"
+UNCERTAIN = "UNCERTAIN"
 REJECTED = "REJECTED"
 # 平仓状态
 CLOSED = "CLOSED"
@@ -29,6 +31,7 @@ ALREADY_FLAT = "ALREADY_FLAT"
 PARTIAL_CLOSED = "PARTIAL_CLOSED"
 PARTIAL_NAKED = "PARTIAL_NAKED"
 PARTIAL_FAILED = "PARTIAL_FAILED"
+PARTIAL_UNCERTAIN = "PARTIAL_UNCERTAIN"
 NO_QTY = "NO_QTY"
 
 
@@ -56,8 +59,8 @@ class HedgeReport:
 
     @property
     def protected(self) -> bool:
-        """是否成功避免了裸仓。"""
-        return self.state in (HEDGED, RECOVERED, RECOVERED_PARTIAL, NO_FILL)
+        """是否成功避免了裸仓（UNCERTAIN=结果不明，禁止自动回撤/重试，按需人工核对）。"""
+        return self.state in (HEDGED, RECOVERED, RECOVERED_PARTIAL, NO_FILL, UNCERTAIN)
 
     def summary(self) -> str:
         l = self.long_result.brief() if self.long_result else "未发出"
@@ -177,6 +180,28 @@ class AtomicHedgeExecutor:
         self.size_mode = size_mode
         self.log = logger
 
+    @staticmethod
+    def _place_market(client: TradingClient, symbol: str, side: str, qty: float,
+                      reduce_only: bool, client_order_id: str) -> OrderResult:
+        try:
+            return client.place_ioc_market(symbol, side, qty, reduce_only=reduce_only,
+                                           client_order_id=client_order_id)
+        except TypeError as exc:
+            if "client_order_id" not in str(exc):
+                raise
+            return client.place_ioc_market(symbol, side, qty, reduce_only=reduce_only)
+
+    @staticmethod
+    def _place_limit(client: TradingClient, symbol: str, side: str, qty: float, price: float,
+                     reduce_only: bool, client_order_id: str) -> OrderResult:
+        try:
+            return client.place_ioc_limit(symbol, side, qty, price, reduce_only=reduce_only,
+                                          client_order_id=client_order_id)
+        except TypeError as exc:
+            if "client_order_id" not in str(exc):
+                raise
+            return client.place_ioc_limit(symbol, side, qty, price, reduce_only=reduce_only)
+
     # ------------------------------------------------------------------ 主流程
     def execute(
         self,
@@ -255,32 +280,65 @@ class AtomicHedgeExecutor:
 
         # ---------- 并发发单 ----------
         barrier = threading.Barrier(2)
+        cid_long = make_client_order_id("alng")
+        cid_short = make_client_order_id("asht")
 
-        def fire(client: TradingClient, side: str, s: str, q: float) -> OrderResult:
+        def fire(client: TradingClient, side: str, s: str, q: float, cid: str) -> OrderResult:
             barrier.wait(timeout=self.leg_timeout)
-            return client.place_ioc_market(s, side, q)
+            try:
+                return self._place_market(client, s, side, q, False, cid)
+            except Exception as exc:  # noqa: BLE001
+                return OrderResult(ok=False, exchange=client.name, symbol=s, side=side, qty=q,
+                                   error=str(exc)[:160], client_order_id=cid,
+                                   uncertain=is_uncertain_error(exc), ts=time.time())
 
         t_fire = time.perf_counter()
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="leg")
         try:
-            f_long = pool.submit(fire, c_long, BUY, sym[long_ex], qty_long)
-            f_short = pool.submit(fire, c_short, SELL, sym[short_ex], qty_short)
+            f_long = pool.submit(fire, c_long, BUY, sym[long_ex], qty_long, cid_long)
+            f_short = pool.submit(fire, c_short, SELL, sym[short_ex], qty_short, cid_short)
             try:
                 report.long_result = f_long.result(timeout=self.leg_timeout + 1)
             except FutureTimeout:
                 report.long_result = OrderResult(ok=False, exchange=long_ex, symbol=sym[long_ex],
-                                                 side=BUY, qty=qty_long, error="腿超时")
+                                                 side=BUY, qty=qty_long,
+                                                 error="腿超时（结果不明）",
+                                                 client_order_id=cid_long, uncertain=True,
+                                                 ts=time.time())
             try:
                 report.short_result = f_short.result(timeout=self.leg_timeout + 1)
             except FutureTimeout:
                 report.short_result = OrderResult(ok=False, exchange=short_ex, symbol=sym[short_ex],
-                                                  side=SELL, qty=qty_short, error="腿超时")
+                                                  side=SELL, qty=qty_short,
+                                                  error="腿超时（结果不明）",
+                                                  client_order_id=cid_short, uncertain=True,
+                                                  ts=time.time())
         finally:
             pool.shutdown(wait=False)
+        if not report.long_result.client_order_id:
+            report.long_result.client_order_id = cid_long
+        if not report.short_result.client_order_id:
+            report.short_result.client_order_id = cid_short
         report.fire_ms = (time.perf_counter() - t_fire) * 1000.0
         mark(f"两腿返回 多头{report.long_result.filled_qty:g} 空头{report.short_result.filled_qty:g}")
 
+        if report.long_result.uncertain:
+            report.long_result = resolve_uncertain_order_result(c_long, report.long_result)
+        if report.short_result.uncertain:
+            report.short_result = resolve_uncertain_order_result(c_short, report.short_result)
         lr, sr = report.long_result, report.short_result
+        if lr.uncertain or sr.uncertain:
+            pos_l = c_long.position_qty(sym[long_ex])
+            pos_s = c_short.position_qty(sym[short_ex])
+            report.residual_qty = abs(pos_l * m_long + pos_s * m_short)
+            err_l = f"{lr.error}[id={lr.client_order_id}]" if lr.uncertain else ("成交" if lr.filled else lr.error)
+            err_s = f"{sr.error}[id={sr.client_order_id}]" if sr.uncertain else ("成交" if sr.filled else sr.error)
+            report.state = UNCERTAIN
+            report.detail = (f"❗下单结果不明（多:{err_l}；空:{err_s}），禁止自动重试/回撤，需人工核对"
+                             f"（当前持仓 多 {pos_l:+g}/空 {pos_s:+g} 张，净敞口 {report.residual_qty:g} 币）")
+            report.total_ms = (time.perf_counter() - t_start) * 1000.0
+            mark(f"结果 UNCERTAIN：{report.detail}")
+            return report
         eps_base = max(rules_long.qty_step * m_long, rules_short.qty_step * m_short, 1e-9) * 0.5
 
         # ---------- 分支 1：两腿都成交 ----------
@@ -294,12 +352,23 @@ class AtomicHedgeExecutor:
                 mark(f"两腿成交量不齐（币本位差 {abs(diff):g}），在 {bigger_ex} 上削减")
                 close = c_long if bigger_ex == long_ex else c_short
                 side = SELL if diff > 0 else BUY
-                r = close.place_ioc_market(bigger_sym, side, excess, reduce_only=True)
+                r = self._place_market(close, bigger_sym, side, excess, True,
+                                       make_client_order_id("atr"))
+                if r.uncertain:
+                    r = resolve_uncertain_order_result(close, r)
                 report.unwind.append(r)
                 report.residual_qty = abs(c_long.position_qty(sym[long_ex]) * m_long
                                           + c_short.position_qty(sym[short_ex]) * m_short)
-                report.state = RECOVERED_PARTIAL if report.residual_qty <= eps_base else NAKED
-                report.detail = f"成交量不一致，已削减 {excess:g}，净敞口（币本位） {report.residual_qty:g}"
+                if r.uncertain and report.residual_qty > eps_base:
+                    report.state = UNCERTAIN
+                    report.detail = (f"成交量不一致后的削减结果不明（{r.error}[id={r.client_order_id}]），"
+                                     f"禁止自动重试/回撤，需人工核对；净敞口 {report.residual_qty:g} 币")
+                elif report.residual_qty <= eps_base:
+                    report.state = RECOVERED_PARTIAL
+                    report.detail = f"成交量不一致，已削减 {excess:g}，净敞口（币本位） {report.residual_qty:g}"
+                else:
+                    report.state = NAKED
+                    report.detail = f"成交量不一致，已削减 {excess:g}，净敞口（币本位） {report.residual_qty:g}"
             else:
                 report.residual_qty = abs(c_long.position_qty(sym[long_ex]) * m_long
                                           + c_short.position_qty(sym[short_ex]) * m_short)
@@ -332,18 +401,32 @@ class AtomicHedgeExecutor:
         first_close_ms: float | None = None
         residual = abs(naked_client.position_qty(naked_sym))
         hard_deadline = t_unwind + self.hard_limit
+        blocked_uncertain = False
 
         while time.perf_counter() < hard_deadline:
             qty_now = abs(naked_client.position_qty(naked_sym))
             if qty_now <= eps_naked:
                 break
             side = SELL if naked_client.position_qty(naked_sym) > 0 else BUY
-            r = naked_client.place_ioc_market(naked_sym, side, qty_now, reduce_only=True)
+            cid = make_client_order_id("aun")
+            try:
+                r = self._place_market(naked_client, naked_sym, side, qty_now, True, cid)
+            except Exception as exc:  # noqa: BLE001
+                r = OrderResult(ok=False, exchange=naked_client.name, symbol=naked_sym, side=side,
+                                qty=qty_now, error=str(exc)[:160], client_order_id=cid,
+                                reduce_only=True, uncertain=is_uncertain_error(exc), ts=time.time())
+            if not r.client_order_id:
+                r.client_order_id = cid
+            if r.uncertain:
+                r = resolve_uncertain_order_result(naked_client, r)
             closes.append(r)
             if r.filled and first_close_ms is None:
                 first_close_ms = (time.perf_counter() - t_unwind) * 1000.0
             residual = abs(naked_client.position_qty(naked_sym))
             if residual <= eps_naked:
+                break
+            if r.uncertain:
+                blocked_uncertain = True
                 break
             time.sleep(0.05)
 
@@ -357,6 +440,11 @@ class AtomicHedgeExecutor:
             report.state = RECOVERED
             report.detail = (f"{naked_ex} 单腿已回撤干净，耗时 {report.unwind_ms:.0f}ms"
                              f"（{'达标' if report.unwind_ms <= self.unwind_deadline * 1000 else '超出 1s 目标'}）")
+        elif blocked_uncertain:
+            report.state = UNCERTAIN
+            last_err = closes[-1].error if closes else "未知"
+            report.detail = (f"❗回撤下单结果不明（{last_err}），禁止自动重试/回撤，需人工核对；"
+                             f"{naked_ex} 当前残余 {residual:g} 裸仓")
         else:
             report.state = NAKED
             report.detail = f"❗回撤未完成，{naked_ex} 仍有 {residual:g} 裸仓，需人工立即处理"
@@ -410,32 +498,60 @@ class AtomicHedgeExecutor:
             return report
 
         # ---------- 首轮：并发 reduce-only ----------
+        blocked_uncertain: list[str] = []
         if abs(q_long) > eps_long and abs(q_short) > eps_short:
             barrier = threading.Barrier(2)
+            cid_long = make_client_order_id("clng")
+            cid_short = make_client_order_id("csht")
 
-            def fire_close(client: TradingClient, s: str, side: str, q: float) -> OrderResult:
+            def fire_close(client: TradingClient, s: str, side: str, q: float,
+                           cid: str) -> OrderResult:
                 barrier.wait(timeout=self.leg_timeout)
-                return client.place_ioc_market(s, side, q, reduce_only=True)
+                try:
+                    return self._place_market(client, s, side, q, True, cid)
+                except Exception as exc:  # noqa: BLE001
+                    return OrderResult(ok=False, exchange=client.name, symbol=s, side=side, qty=q,
+                                       error=str(exc)[:160], reduce_only=True,
+                                       client_order_id=cid, uncertain=is_uncertain_error(exc),
+                                       ts=time.time())
 
             long_side = SELL if q_long > 0 else BUY
             short_side = SELL if q_short > 0 else BUY
             t_fire = time.perf_counter()
             pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="close")
             try:
-                f_long = pool.submit(fire_close, c_long, long_symbol, long_side, abs(q_long))
-                f_short = pool.submit(fire_close, c_short, short_symbol, short_side, abs(q_short))
+                f_long = pool.submit(fire_close, c_long, long_symbol, long_side, abs(q_long), cid_long)
+                f_short = pool.submit(fire_close, c_short, short_symbol, short_side, abs(q_short), cid_short)
                 try:
                     report.long_close = f_long.result(timeout=self.leg_timeout + 1)
                 except FutureTimeout:
                     report.long_close = OrderResult(ok=False, exchange=long_ex, symbol=long_symbol,
-                                                    side=long_side, qty=abs(q_long), error="腿超时")
+                                                    side=long_side, qty=abs(q_long),
+                                                    error="腿超时（结果不明）",
+                                                    client_order_id=cid_long, reduce_only=True,
+                                                    uncertain=True, ts=time.time())
                 try:
                     report.short_close = f_short.result(timeout=self.leg_timeout + 1)
                 except FutureTimeout:
                     report.short_close = OrderResult(ok=False, exchange=short_ex, symbol=short_symbol,
-                                                     side=short_side, qty=abs(q_short), error="腿超时")
+                                                     side=short_side, qty=abs(q_short),
+                                                     error="腿超时（结果不明）",
+                                                     client_order_id=cid_short, reduce_only=True,
+                                                     uncertain=True, ts=time.time())
             finally:
                 pool.shutdown(wait=False)
+            if not report.long_close.client_order_id:
+                report.long_close.client_order_id = cid_long
+            if not report.short_close.client_order_id:
+                report.short_close.client_order_id = cid_short
+            if report.long_close.uncertain:
+                report.long_close = resolve_uncertain_order_result(c_long, report.long_close)
+                if report.long_close.uncertain:
+                    blocked_uncertain.append("long")
+            if report.short_close.uncertain:
+                report.short_close = resolve_uncertain_order_result(c_short, report.short_close)
+                if report.short_close.uncertain:
+                    blocked_uncertain.append("short")
             report.fire_ms = (time.perf_counter() - t_fire) * 1000.0
             mark(f"平仓返回 多腿平 {report.long_close.filled_qty:g} 空腿平 {report.short_close.filled_qty:g}")
         else:
@@ -450,11 +566,41 @@ class AtomicHedgeExecutor:
             if abs(rem_l) <= eps_long and abs(rem_s) <= eps_short:
                 break
             if abs(rem_l) > eps_long:
+                if "long" in blocked_uncertain:
+                    break  # 结果不明禁止盲目补单
                 side = SELL if rem_l > 0 else BUY
-                report.retries.append(c_long.place_ioc_market(long_symbol, side, abs(rem_l), reduce_only=True))
+                cid = make_client_order_id("clngr")
+                try:
+                    r = self._place_market(c_long, long_symbol, side, abs(rem_l), True, cid)
+                except Exception as exc:  # noqa: BLE001
+                    r = OrderResult(ok=False, exchange=c_long.name, symbol=long_symbol, side=side,
+                                    qty=abs(rem_l), error=str(exc)[:160], reduce_only=True,
+                                    client_order_id=cid, uncertain=is_uncertain_error(exc),
+                                    ts=time.time())
+                if r.uncertain:
+                    r = resolve_uncertain_order_result(c_long, r)
+                    if r.uncertain:
+                        blocked_uncertain.append("long")
+                report.retries.append(r)
             if abs(rem_s) > eps_short:
+                if "short" in blocked_uncertain:
+                    break
                 side = SELL if rem_s > 0 else BUY
-                report.retries.append(c_short.place_ioc_market(short_symbol, side, abs(rem_s), reduce_only=True))
+                cid = make_client_order_id("cshtr")
+                try:
+                    r = self._place_market(c_short, short_symbol, side, abs(rem_s), True, cid)
+                except Exception as exc:  # noqa: BLE001
+                    r = OrderResult(ok=False, exchange=c_short.name, symbol=short_symbol, side=side,
+                                    qty=abs(rem_s), error=str(exc)[:160], reduce_only=True,
+                                    client_order_id=cid, uncertain=is_uncertain_error(exc),
+                                    ts=time.time())
+                if r.uncertain:
+                    r = resolve_uncertain_order_result(c_short, r)
+                    if r.uncertain:
+                        blocked_uncertain.append("short")
+                report.retries.append(r)
+            if "long" in blocked_uncertain or "short" in blocked_uncertain:
+                break
             if abs(c_long.position_qty(long_symbol)) <= eps_long and abs(c_short.position_qty(short_symbol)) <= eps_short:
                 break
             time.sleep(0.05)
@@ -469,6 +615,15 @@ class AtomicHedgeExecutor:
             report.state = CLOSED
             report.detail = (f"双腿已清零（并发 {report.fire_ms:.0f}ms"
                              + (f"，补单 {len(report.retries)} 次" if report.retries else "") + "）")
+            if blocked_uncertain:
+                report.detail += "；曾有下单结果不明，已按最新持仓确认为 0"
+        elif blocked_uncertain:
+            report.state = CLOSE_NAKED
+            report.detail = (f"❗平仓下单结果不明（{','.join(blocked_uncertain)} 腿），禁止自动补单，需人工核对；"
+                             f"当前残余 多@{long_ex} {report.residual_long:+g} / "
+                             f"空@{short_ex} {report.residual_short:+g}")
+            mark("结果 CLOSE_NAKED（结果不明，已停止补单）")
+            return report
         else:
             report.state = CLOSE_NAKED
             report.detail = (f"❗平仓未完成，残余 多@{long_ex} {report.residual_long:+g} / "
@@ -615,35 +770,63 @@ class AtomicHedgeExecutor:
         def fire_pair(kind: str, ql: float, qs: float, pl: float = 0.0, ps: float = 0.0
                       ) -> tuple[OrderResult, OrderResult]:
             barrier = threading.Barrier(2)
+            cid_l = make_client_order_id("plng")
+            cid_s = make_client_order_id("psht")
 
-            def fire(client: TradingClient, side: str, sym: str, qty: float, price: float) -> OrderResult:
+            def fire(client: TradingClient, side: str, sym: str, qty: float, price: float,
+                     cid: str) -> OrderResult:
                 barrier.wait(timeout=self.leg_timeout)
                 try:
                     if kind == "limit":
-                        return client.place_ioc_limit(sym, side, qty, price, reduce_only=True)
-                    return client.place_ioc_market(sym, side, qty, reduce_only=True)
+                        return self._place_limit(client, sym, side, qty, price, True, cid)
+                    return self._place_market(client, sym, side, qty, True, cid)
                 except Exception as exc:  # noqa: BLE001
                     return OrderResult(ok=False, exchange=client.name, symbol=sym, side=side,
                                        qty=qty, error=str(exc)[:160], reduce_only=True,
+                                       client_order_id=cid, uncertain=is_uncertain_error(exc),
                                        ts=time.time())
 
             pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="partial")
             try:
-                f_l = pool.submit(fire, c_long, SELL, long_symbol, ql, pl)
-                f_s = pool.submit(fire, c_short, BUY, short_symbol, qs, ps)
+                f_l = pool.submit(fire, c_long, SELL, long_symbol, ql, pl, cid_l)
+                f_s = pool.submit(fire, c_short, BUY, short_symbol, qs, ps, cid_s)
                 try:
                     lr = f_l.result(timeout=self.leg_timeout + 1)
                 except FutureTimeout:
                     lr = OrderResult(ok=False, exchange=long_ex, symbol=long_symbol, side=SELL,
-                                     qty=ql, error="腿超时", reduce_only=True)
+                                     qty=ql, error="腿超时（结果不明）", reduce_only=True,
+                                     client_order_id=cid_l, uncertain=True, ts=time.time())
                 try:
                     sr = f_s.result(timeout=self.leg_timeout + 1)
                 except FutureTimeout:
                     sr = OrderResult(ok=False, exchange=short_ex, symbol=short_symbol, side=BUY,
-                                     qty=qs, error="腿超时", reduce_only=True)
+                                     qty=qs, error="腿超时（结果不明）", reduce_only=True,
+                                     client_order_id=cid_s, uncertain=True, ts=time.time())
             finally:
                 pool.shutdown(wait=False)
+            if not lr.client_order_id:
+                lr.client_order_id = cid_l
+            if not sr.client_order_id:
+                sr.client_order_id = cid_s
+            if lr.uncertain:
+                lr = resolve_uncertain_order_result(c_long, lr)
+            if sr.uncertain:
+                sr = resolve_uncertain_order_result(c_short, sr)
             return lr, sr
+
+        def place_market_safe(client: TradingClient, sym: str, side: str, qty: float) -> OrderResult:
+            cid = make_client_order_id("pfb")
+            try:
+                r = self._place_market(client, sym, side, qty, True, cid)
+            except Exception as exc:  # noqa: BLE001
+                r = OrderResult(ok=False, exchange=client.name, symbol=sym, side=side, qty=qty,
+                                error=str(exc)[:160], reduce_only=True, client_order_id=cid,
+                                uncertain=is_uncertain_error(exc), ts=time.time())
+            if not r.client_order_id:
+                r.client_order_id = cid
+            if r.uncertain:
+                r = resolve_uncertain_order_result(client, r)
+            return r
 
         def closed_so_far() -> tuple[float, float]:
             now_l = abs(c_long.position_qty(long_symbol)) * m_l
@@ -651,39 +834,47 @@ class AtomicHedgeExecutor:
             return max(0.0, before_base_l - now_l), max(0.0, before_base_s - now_s)
 
         # 1) 并发贴盘口 IOC 限价
+        uncertain_orders: list[OrderResult] = []
         t_fire = time.perf_counter()
         if report.long_limit_price > 0 and report.short_limit_price > 0:
             lr, sr = fire_pair("limit", qty_l_plan, qty_s_plan,
                                report.long_limit_price, report.short_limit_price)
             report.limit_results = [lr, sr]
+            uncertain_orders.extend([r for r in (lr, sr) if r.uncertain])
         report.fire_ms = (time.perf_counter() - t_fire) * 1000.0
 
         # 2) 未成交/部分成交的剩余目标立刻转市价（两腿都缺时并发）
-        closed_l, closed_s = closed_so_far()
-        rem_l = max(0.0, target_base - closed_l)
-        rem_s = max(0.0, target_base - closed_s)
-        if rem_l > eps_base_l or rem_s > eps_base_s:
-            now_l_qty = abs(c_long.position_qty(long_symbol))
-            now_s_qty = abs(c_short.position_qty(short_symbol))
-            need_l_base = min(rem_l, now_l_qty * m_l)
-            need_s_base = min(rem_s, now_s_qty * m_s)
-            ql_mkt = (rules_long.round_qty(need_l_base / m_l) if rules_long.qty_step > 0
-                      else need_l_base / m_l)
-            qs_mkt = (rules_short.round_qty(need_s_base / m_s) if rules_short.qty_step > 0
-                      else need_s_base / m_s)
-            if ql_mkt > eps_native_l and qs_mkt > eps_native_s:
-                lr, sr = fire_pair("market", ql_mkt, qs_mkt)
-                report.fallback_results.extend([lr, sr])
-            elif ql_mkt > eps_native_l:
-                report.fallback_results.append(
-                    c_long.place_ioc_market(long_symbol, SELL, ql_mkt, reduce_only=True))
-            elif qs_mkt > eps_native_s:
-                report.fallback_results.append(
-                    c_short.place_ioc_market(short_symbol, BUY, qs_mkt, reduce_only=True))
+        if not uncertain_orders:
+            closed_l, closed_s = closed_so_far()
+            rem_l = max(0.0, target_base - closed_l)
+            rem_s = max(0.0, target_base - closed_s)
+            if rem_l > eps_base_l or rem_s > eps_base_s:
+                now_l_qty = abs(c_long.position_qty(long_symbol))
+                now_s_qty = abs(c_short.position_qty(short_symbol))
+                need_l_base = min(rem_l, now_l_qty * m_l)
+                need_s_base = min(rem_s, now_s_qty * m_s)
+                ql_mkt = (rules_long.round_qty(need_l_base / m_l) if rules_long.qty_step > 0
+                          else need_l_base / m_l)
+                qs_mkt = (rules_short.round_qty(need_s_base / m_s) if rules_short.qty_step > 0
+                          else need_s_base / m_s)
+                if ql_mkt > eps_native_l and qs_mkt > eps_native_s:
+                    lr, sr = fire_pair("market", ql_mkt, qs_mkt)
+                    report.fallback_results.extend([lr, sr])
+                    uncertain_orders.extend([r for r in (lr, sr) if r.uncertain])
+                elif ql_mkt > eps_native_l:
+                    r = place_market_safe(c_long, long_symbol, SELL, ql_mkt)
+                    report.fallback_results.append(r)
+                    if r.uncertain:
+                        uncertain_orders.append(r)
+                elif qs_mkt > eps_native_s:
+                    r = place_market_safe(c_short, short_symbol, BUY, qs_mkt)
+                    report.fallback_results.append(r)
+                    if r.uncertain:
+                        uncertain_orders.append(r)
 
         # 3) 超时/部分成交兜底补单（不再追价，市价补齐到目标）
         deadline = time.perf_counter() + self.hard_limit
-        while time.perf_counter() < deadline:
+        while not uncertain_orders and time.perf_counter() < deadline:
             closed_l, closed_s = closed_so_far()
             rem_l = max(0.0, target_base - closed_l)
             rem_s = max(0.0, target_base - closed_s)
@@ -696,8 +887,11 @@ class AtomicHedgeExecutor:
                 if rules_long.qty_step > 0:
                     q_need = rules_long.round_qty(q_need)
                 if q_need > eps_native_l:
-                    r = c_long.place_ioc_market(long_symbol, SELL, q_need, reduce_only=True)
+                    r = place_market_safe(c_long, long_symbol, SELL, q_need)
                     report.retries.append(r)
+                    if r.uncertain:
+                        uncertain_orders.append(r)
+                        break
                     progressed = progressed or bool(r.filled)
             if rem_s > eps_base_s:
                 q_now = abs(c_short.position_qty(short_symbol))
@@ -705,8 +899,11 @@ class AtomicHedgeExecutor:
                 if rules_short.qty_step > 0:
                     q_need = rules_short.round_qty(q_need)
                 if q_need > eps_native_s:
-                    r = c_short.place_ioc_market(short_symbol, BUY, q_need, reduce_only=True)
+                    r = place_market_safe(c_short, short_symbol, BUY, q_need)
                     report.retries.append(r)
+                    if r.uncertain:
+                        uncertain_orders.append(r)
+                        break
                     progressed = progressed or bool(r.filled)
             if progressed:
                 continue
@@ -737,6 +934,15 @@ class AtomicHedgeExecutor:
         report.avg_price_short = avg_fill_price(c_short, short_symbol,
                                                 report.short_limit_price or float(fallback_price_short or 0.0))
         report.total_ms = (time.perf_counter() - t_start) * 1000.0
+
+        if uncertain_orders:
+            errs = "；".join(
+                f"{r.exchange}:{r.side}[id={r.client_order_id}] {r.error}" for r in uncertain_orders)
+            report.state = PARTIAL_UNCERTAIN
+            report.detail = (f"❗分级减仓下单结果不明（{errs}），禁止自动补单/回撤，需人工核对；"
+                             f"当前已平 多 {closed_l:g}/空 {closed_s:g} 币，"
+                             f"剩余 多 {remain_l:g}/空 {remain_s:g} 币")
+            return report
 
         base_tol = max(step_base_l, step_base_s, 1e-12) + 1e-9
         if closed_l <= eps_base_l and closed_s <= eps_base_s:

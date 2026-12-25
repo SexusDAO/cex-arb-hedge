@@ -13,7 +13,7 @@
   1. 优势消失：资费仓 gap 反转/≤0、实时 APR < exit_min_apr、或未来 horizon_h
      扣未来平仓成本后的净收益 ≤ 0，连续 exit_confirm_cycles 轮 →
      有合格候选则 ROTATE，没有则 CLOSE。价差仓由价差仓资费失效规则处理。
-  2. 更优机会：
+  2. 更优机会（已有持仓按同一未来窗口的共同窗口增量 USD 排序，年化只用于展示）：
      - 资费仓：两腿都完成结算后，按同一未来窗口（默认 ROTATE_HORIZON_H=24h）
        比较「继续持有净收益」与「平旧换新净收益」的增量 USD；两分支都持有到共同
        窗口末，旧仓平仓成本相互抵消，沉没的开仓/平仓成本不重复扣；增量须同时超过
@@ -22,6 +22,9 @@
        在持仓与平仓时分项核算。
      - 价差仓：价差缩小后，比较「剩余价差收敛收益 × 折算系数 + 下一笔资费触发」
        与市场最优资费套利的净期望 USD；前者必须低于后者且增量达到最小优势才平仓换套利。
+     - 候选按组合身份（币种+多腿交易所/合约+空腿交易所/合约）竞争：当前持仓的同组合
+       已排除；同币不同组合可作替换候选（平旧后才开新），但同轮/空仓最多开一个该币
+       仓位，且若已有其他未平仓位持有同币则跳过，避免同币持仓冲突。
   2b. 基差风险告警期（HEDGE_BASIS_WARN_PCT 或扩大速度触发）：禁止新开/轮换新开仓，
        正常 CLOSE 不受限；空仓也不开新仓。
   3. 空仓位：仍有仓位名额、未在风险暂停期且单日开仓未超限 → OPEN 净期望最优候选。
@@ -35,7 +38,7 @@ from dataclasses import dataclass, field
 
 from config import settings
 from core.state import Position, StateStore
-from signals.models import Opportunity
+from signals.models import Opportunity, opportunity_identity, position_identity
 
 
 # 候选资格：持有 horizon_h 后的净期望（扣往返交易成本，基差按中性记 0）> 0 才值得开
@@ -553,14 +556,16 @@ class RotationPolicy:
         store: StateStore,
         now: float,
     ) -> list[Opportunity]:
-        held_coins = {p.coin.upper() for p in positions}
+        # 仅排除与现有持仓完全相同的组合（币种+多空腿交易所+合约）；
+        # 同币不同交易所/方向/合约组合保留，用于评估替换原组合（单仓约束在 decide 中保证）
+        held_ids = {position_identity(p) for p in positions}
         out: list[Opportunity] = []
         for o in opps:
             if o.mode not in ("funding", "price"):
                 continue
             if (o.note or "").startswith("疑似"):
                 continue                            # 同名不同标的（假机会），禁止开新仓
-            if o.coin.upper() in held_coins:
+            if opportunity_identity(o) in held_ids:
                 continue
             if o.coin.upper() in {c.upper() for c in settings.ENTRY_BLACKLIST_COINS}:
                 continue
@@ -621,23 +626,44 @@ class RotationPolicy:
         paused_until = float(getattr(store, "risk_pause_until", 0.0) or 0.0)
         risk_paused = paused_until > now
         closing: set[str] = set()
-        used_coins: set[str] = set()
+        used_coins: set[str] = set()   # 本轮已被候选/轮换占用的币种，防同轮同币并开
         pending_opens = 0   # ROTATE 会占掉一个仓位名额
         any_basis_warn = any(
             p.status == "OPEN" and self.basis_warn_active(p, now) for p in positions)
 
-        def take_candidate(pool: list[Opportunity]) -> Opportunity | None:
-            for c in pool:
-                if c.coin.upper() not in used_coins:
-                    return c
-            return None
+        def coin_blocked(pos: Position, coin: str) -> bool:
+            """同币冲突检查：除当前正在评估的仓位外，同币已被占用或仍由其他仓持有则不可选。"""
+            cu = coin.upper()
+            if cu in used_coins:
+                return True
+            if cu == pos.coin.upper():
+                return False          # 允许同币不同组合替换当前仓位（平旧后才开新）
+            return any(p.coin.upper() == cu and p.id != pos.id and p.id not in closing
+                       for p in positions)
 
-        def alternatives(pool: list[Opportunity], first: Opportunity | None) -> list[Opportunity]:
-            if first is None:
-                return []
-            return [c for c in pool
-                    if c.coin.upper() != first.coin.upper()
-                    and c.coin.upper() not in used_coins]
+        def ranked_by_advantage(pos: Position, pool: list[Opportunity]
+                                ) -> list[tuple[float, Opportunity]]:
+            """轮换候选按共同窗口增量净收益 USD 降序；无效候选(-inf)剔除。"""
+            scored: list[tuple[float, Opportunity]] = []
+            for c in pool:
+                if coin_blocked(pos, c.coin):
+                    continue
+                adv = self.rotate_advantage_usd(pos, c)
+                if math.isfinite(adv):
+                    scored.append((adv, c))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            return scored
+
+        def exit_choice(pos: Position, pool: list[Opportunity]
+                        ) -> tuple[Opportunity | None, list[Opportunity]]:
+            """硬退出/转负退出：按共同窗口净收益最优选首选，其余可执行候选按同口径作备选。"""
+            ranked = ranked_by_advantage(pos, pool)
+            if not ranked:
+                return None, []
+            best = ranked[0][1]
+            best_id = opportunity_identity(best)
+            fallbacks = [c for _, c in ranked[1:] if opportunity_identity(c) != best_id]
+            return best, fallbacks
 
         for pos in positions:
             mode = getattr(pos, "mode", "funding") or "funding"
@@ -668,15 +694,17 @@ class RotationPolicy:
                                     entry_gap_8h_pct=pos.entry_gap_8h_pct,
                                     neg_carry_worsen_pct=self.price_neg_carry_worsen_exit_pct):
                     if pos.price_low_funding_streak >= self.price_exit_confirm_cycles:
-                        cand = (take_candidate(funding_cands)
-                                if (self._daily_ok(store, now) and not risk_paused
-                                    and not basis_warn) else None)
+                        cand, cand_fallbacks = (
+                            exit_choice(pos, funding_cands)
+                            if (self._daily_ok(store, now) and not risk_paused
+                                and not basis_warn) else (None, []))
                         closing.add(pos.id)
                         if cand is not None:
                             used_coins.add(cand.coin.upper())
                             pending_opens += 1
                             actions.append(Action(
                                 "ROTATE", position_id=pos.id, coin=pos.coin, candidate=cand,
+                                fallback_candidates=cand_fallbacks,
                                 live_apr_pct=pos.last_apr_pct,
                                 gain_pct=round(self.gain_pct(pos, cand), 4),
                                 cost_pct=round(self.switch_cost_pct(pos, cand), 4),
@@ -715,9 +743,13 @@ class RotationPolicy:
                     adj_spread = raw_spread * self.price_spread_haircut
                     next_f = self.next_funding_usd(pos, now)
                     hold_val = adj_spread + next_f
-                    best = funding_cands[0] if funding_cands else None
-                    arb_val = (self.net_horizon_pct(best) / 100.0 * pos.notional_usd
+                    # 候选按共同窗口净收益（同口径 = horizon 净期望 USD）择优，年化仅展示
+                    conv_ranked = ranked_by_advantage(pos, funding_cands)
+                    best = conv_ranked[0][1] if conv_ranked else None
+                    arb_val = (self.switch_window_usd(pos, best)
                                if best is not None else None)
+                    if arb_val is not None and not math.isfinite(arb_val):
+                        arb_val = None
                     min_adv = self.min_rotate_advantage_usd(pos)
                     adv = (arb_val - hold_val) if arb_val is not None else None
                     cmp_fields = dict(
@@ -774,10 +806,11 @@ class RotationPolicy:
                             closing.add(pos.id)
                             pending_opens += 1
                             # 备选同样要严格优于继续持有且达到最小优势，才可替代首选执行
-                            fallbacks = [c for c in alternatives(funding_cands, best)
-                                         if self._meaningful_advantage(
-                                             self.net_horizon_pct(c) / 100.0 * pos.notional_usd - hold_val,
-                                             min_adv)]
+                            best_id = opportunity_identity(best)
+                            fallbacks = [c for _, c in conv_ranked[1:]
+                                         if opportunity_identity(c) != best_id
+                                         and self._meaningful_advantage(
+                                             self.switch_window_usd(pos, c) - hold_val, min_adv)]
                             actions.append(Action(
                                 "ROTATE", position_id=pos.id, coin=pos.coin, candidate=best,
                                 fallback_candidates=fallbacks,
@@ -810,16 +843,17 @@ class RotationPolicy:
             exit_why = self.funding_exit_reason(pos)
             if exit_why is not None:
                 if pos.low_apr_streak >= self.exit_confirm_cycles:
-                    cand = (take_candidate(cands)
-                            if (self._daily_ok(store, now) and not risk_paused and not basis_warn)
-                            else None)
+                    cand, cand_fallbacks = (
+                        exit_choice(pos, cands)
+                        if (self._daily_ok(store, now) and not risk_paused and not basis_warn)
+                        else (None, []))
                     closing.add(pos.id)
                     if cand is not None:
                         used_coins.add(cand.coin.upper())
                         pending_opens += 1
                         actions.append(Action(
                             "ROTATE", position_id=pos.id, coin=pos.coin, candidate=cand,
-                            fallback_candidates=alternatives(cands, cand),
+                            fallback_candidates=cand_fallbacks,
                             live_apr_pct=pos.last_apr_pct,
                             gain_pct=round(self.gain_pct(pos, cand), 4),
                             cost_pct=round(self.switch_cost_pct(pos, cand), 4),
@@ -866,8 +900,11 @@ class RotationPolicy:
                 ))
                 continue
 
-            best = take_candidate(cands)
             cur_hourly = self.current_funding_hourly_usd(pos)
+            hold_usd = self.hold_window_usd(pos)
+            # 资费仓轮换按共同窗口增量净收益 USD 统一择优（年化仅展示）
+            rotate_ranked = ranked_by_advantage(pos, cands)
+            best = rotate_ranked[0][1] if rotate_ranked else None
             if best is None:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
@@ -878,7 +915,6 @@ class RotationPolicy:
             gain = self.gain_pct(pos, best)
             cost = self.switch_cost_pct(pos, best)
             best_hourly = self.expected_hourly_net_usd(best, pos.notional_usd)
-            hold_usd = self.hold_window_usd(pos)
             switch_usd = self.switch_window_usd(pos, best)
             adv = switch_usd - hold_usd if math.isfinite(switch_usd) else float("-inf")
             min_adv = self.min_rotate_advantage_usd(pos)
@@ -914,10 +950,11 @@ class RotationPolicy:
                 closing.add(pos.id)
                 pending_opens += 1
                 # 首选可能因某交易所模拟盘/实盘不支持下单而不可执行：
-                # 其余候选（按年化净收益降序）仍须在同一共同窗口达到最小优势才可作为备选
-                fallbacks = [c for c in alternatives(cands, best)
-                             if self._meaningful_advantage(
-                                 self.rotate_advantage_usd(pos, c, hold_usd), min_adv)]
+                # 其余候选（按同一共同窗口增量 USD 降序）也须达到最小优势才可作为备选
+                best_id = opportunity_identity(best)
+                fallbacks = [c for a, c in rotate_ranked[1:]
+                             if opportunity_identity(c) != best_id
+                             and self._meaningful_advantage(a, min_adv)]
                 switch_txt = (f"{best_desc} > 当前 ${cur_hourly:.4f}/h"
                               f"（{self.horizon_h:g}h 增量 ${adv:+.2f} ≥ 最小优势 ${min_adv:.2f}）"
                               f" → 平掉换价差"
@@ -958,10 +995,11 @@ class RotationPolicy:
         elif slots > 0 and any_basis_warn:
             actions.append(Action("NONE", reason="基差风险告警期间禁止新开仓，等待风险恢复"))
         else:
+            open_coins = {p.coin.upper() for p in positions if p.id not in closing}
             for cand in cands:
                 if slots <= 0:
                     break
-                if cand.coin.upper() in used_coins:
+                if cand.coin.upper() in used_coins or cand.coin.upper() in open_coins:
                     continue
                 if not self._daily_ok(store, now):
                     actions.append(Action("NONE", reason=f"有候选 {cand.coin}，但单日开仓已达上限 {self.max_opens_per_day}"))
