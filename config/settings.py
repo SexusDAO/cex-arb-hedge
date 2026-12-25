@@ -302,6 +302,8 @@ FUNDING_SPIKE_RECENT_N = _i("FUNDING_SPIKE_RECENT_N", 3)
 FUNDING_SPIKE_CACHE_S = _f("FUNDING_SPIKE_CACHE_S", 1800.0)
 FUNDING_SPIKE_TOP_N = _i("FUNDING_SPIKE_TOP_N", 10)           # 每轮最多检查（按模式分别）前 N 个候选
 FUNDING_SPIKE_ALERT = _b("FUNDING_SPIKE_ALERT", True)
+# 同一候选持续异常时的最短重复提醒间隔（秒，默认 6h）；仅新出现/升级时提醒则设 0
+FUNDING_SPIKE_ALERT_REPEAT_S = _f("FUNDING_SPIKE_ALERT_REPEAT_S", 21600.0)
 
 # ---------------- 数据质量独立硬门槛（无综合评分；任一关键项失败即拒绝开仓） ----------------
 MAX_FUNDING_AGE_S = _f("MAX_FUNDING_AGE_S", 180.0)            # 资金费率信号最大年龄（秒）；0=关闭

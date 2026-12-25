@@ -613,6 +613,7 @@ FUNDING_SPIKE_RECENT_N=3
 FUNDING_SPIKE_CACHE_S=1800
 FUNDING_SPIKE_TOP_N=10
 FUNDING_SPIKE_ALERT=true
+FUNDING_SPIKE_ALERT_REPEAT_S=21600  # 同一候选持续异常的最短重复提醒间隔（秒，默认 6h；0=仅新出现/升级时提醒）
 CASHFLOW_HORIZONS_H=6,12,24    # 资金费逐笔现金流模拟展望（小时，仅展示/审计）
 CASHFLOW_LOG=true
 LEDGER_ENABLED=true            # 独立审计账本 data/trade_ledger.jsonl + data/trade_events.jsonl
@@ -679,6 +680,7 @@ TRANSFER_FEE_USDT_BINANCE_ARBITRUM=0.2
 - 基于过去 `FUNDING_SPIKE_LOOKBACK_H=72` 小时已结算费率（五所公开 funding history，缓存 `FUNDING_SPIKE_CACHE_S=1800`）：计算中位数、MAD、当前偏离、稳健 z `(当前-中位)/max(1.4826×MAD, 地板值)`；检查最近 `FUNDING_SPIKE_RECENT_N=3` 次变化方向、方向翻转与符号翻转。
 - 级别 `insufficient / normal / watch / spike`：极端费率须**同时**满足绝对偏离 `≥ FUNDING_SPIKE_DEV_PCT` 与稳健 z `≥ FUNDING_SPIKE_Z`（不把固定 5 倍阈值当唯一标准，避免低波动币误判）；最近一跳突变或反转且偏离明显记 `watch`。
 - 候选聚合两腿结果（取更严重级别、合并标记），日志/候选字段与账本 `FUNDING_SPIKE` 事件记录，`FUNDING_SPIKE_ALERT=true` 时发告警；**第一阶段不改变候选排序与开仓规则**。
+- **告警防刷屏**：按候选（模式/币种/多空交易所）记录异常状态，仅在**新出现、等级升级（watch→spike）或距上次提醒超过 `FUNDING_SPIKE_ALERT_REPEAT_S`（默认 6h，0=仅状态变化）**时提醒；恢复正常后再次异常会重新提醒；同一轮多条异常合并为一条 QQ 摘要（最多列 10 条，其余写日志/审计）；日志每轮仍完整记录检测结果。
 
 ### 5) 数据质量独立硬门槛（`core/data_quality.py` + `_preflight`）
 - **不做综合评分**，每一项独立校验、fail-closed，任一关键项失败直接拒绝开仓：

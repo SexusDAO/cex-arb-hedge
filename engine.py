@@ -201,6 +201,7 @@ class ArbEngine:
         self._run_id = ""
         self._run_seq = 0
         self._spike_log: dict[str, tuple[str, float]] = {}
+        self._spike_alert_state: dict[str, dict] = {}
         self._cashflow_sig: dict[str, str] = {}
         # 工作流维护：心跳文件 / 维护模式 / 有限轮次结束后自动转维护
         self.heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
@@ -2641,6 +2642,11 @@ class ArbEngine:
         if not picked:
             return
         alert_on = bool(getattr(settings, "FUNDING_SPIKE_ALERT", True))
+        repeat_s = max(0.0, float(getattr(settings, "FUNDING_SPIKE_ALERT_REPEAT_S", 21600.0)))
+        rank = {"watch": 1, "spike": 2}
+        state = self._spike_alert_state
+        seen: set[str] = set()
+        notify_items: list[tuple[str, str]] = []
         for o in picked:
             try:
                 res = provider.analyze_opportunity(o, now=now)
@@ -2659,24 +2665,57 @@ class ArbEngine:
             o.funding_spike_note = str(res.get("note") or "")
             o.funding_spike_legs = dict(res.get("legs") or {})
             level = o.funding_spike_level
+            state_key = f"{o.mode}|{o.coin}|{o.long.exchange}|{o.short.exchange}"
             if level in ("watch", "spike"):
+                seen.add(state_key)
                 flags_txt = "；".join(o.funding_spike_flags) or "风险标记"
                 tag = f"{'极端尖峰' if level == 'spike' else '需关注'}"
+                text = f"资金费异常[{tag}] {o.coin} 多{o.long.exchange}/空{o.short.exchange}：{flags_txt}"
                 self._log(
-                    f"⚠ 资金费异常[{tag}] {o.coin} 多{o.long.exchange}/空{o.short.exchange}："
-                    f"{flags_txt}（{o.funding_spike_note}；仅记录/告警，不改变排序与开仓规则）"
+                    f"⚠ {text}（{o.funding_spike_note}；仅记录/告警，不改变排序与开仓规则）"
                 )
                 if alert_on:
-                    self._notify(
-                        f"资金费异常[{tag}] {o.coin} 多{o.long.exchange}/空{o.short.exchange}：{flags_txt}",
-                        key=f"funding-spike-{o.coin}-{level}", level="WARN",
-                    )
+                    prev = state.get(state_key)
+                    escalated = prev is not None and rank[level] > rank.get(str(prev.get("level") or ""), 0)
+                    last_ts = float(prev.get("last_ts") or 0.0) if prev is not None else 0.0
+                    repeat_due = prev is not None and repeat_s > 0 and (now - last_ts) >= repeat_s
+                    if prev is None or escalated or repeat_due:
+                        notify_items.append((f"funding-spike-{o.coin}-{level}", text))
+                        state[state_key] = {"level": level, "last_ts": now}
+                    else:
+                        # 持续异常状态未变化：保持首次/上次提醒时间，不刷屏；跨过 repeat_s 才再提醒
+                        state[state_key] = {"level": level, "last_ts": last_ts}
+                        self._log(f"  ↳ 资金费异常持续（状态未变化），本轮不重复提醒：{o.coin} {tag}")
+            else:
+                state.pop(state_key, None)
             self._audit_event("FUNDING_SPIKE", {
                 "coin": o.coin, "mode": o.mode,
                 "long_exchange": o.long.exchange, "short_exchange": o.short.exchange,
                 "level": level, "flags": o.funding_spike_flags, "robust_z": o.funding_spike_z,
                 "note": o.funding_spike_note, "legs": o.funding_spike_legs,
             }, trade_id="")
+        # 清理长期未再进入候选 Top-N 的历史状态（避免字典无限增长，也不因短暂掉出而抖动重报）
+        for k in [k for k, v in state.items()
+                  if k not in seen and now - float(v.get("last_ts") or 0.0) > 86400.0]:
+            state.pop(k, None)
+        if notify_items:
+            for alert_key, text in notify_items:
+                try:
+                    self.alerts.notify(text, key=alert_key, level="WARN")
+                except Exception:  # noqa: BLE001
+                    pass
+            if self.qq is not None:
+                texts = [text for _k, text in notify_items]
+                if len(texts) == 1:
+                    digest = texts[0]
+                else:
+                    shown = texts[:10]
+                    lines = [f"资金费异常汇总（{len(texts)} 项，仅记录/告警，不改变排序与开仓规则）"]
+                    lines.extend(f"· {t}" for t in shown)
+                    if len(texts) > len(shown):
+                        lines.append(f"…另有 {len(texts) - len(shown)} 项已记录日志/审计")
+                    digest = "\n".join(lines)
+                self._qq_push(digest, kind="alert", level="WARN", dedup_key="")
 
     def _safe_expected(self, o: Opportunity) -> float | None:
         try:

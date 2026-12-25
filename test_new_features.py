@@ -38,6 +38,7 @@ from core.cashflow import (DEFAULT_HORIZONS_H, format_cashflow_line, leg_settlem
                            record_settlement, simulate_candidate_cashflow,
                            simulate_funding_cashflow, summarize_settlements)
 from core.ledger import AuditLedger, EVENTS_FILE, LEDGER_FILE
+from core.qq_notify import QQNotifier
 from core.state import Position, StateStore
 from executor.clients import build_clients, describe
 from executor.clients.base import (HttpGetRetryable, is_retryable_get_error,
@@ -71,6 +72,19 @@ def _read_jsonl(path: str | Path) -> list[dict]:
 def _gap_series(gaps: list[float], start_ms: int = 1_700_000_000_000,
                 step_ms: int = 300_000) -> list[tuple[int, float]]:
     return [(start_ms + i * step_ms, float(g)) for i, g in enumerate(gaps)]
+
+
+def _qq_outbox(qq_root: str | Path, kind: str = "alert") -> list[dict]:
+    out: list[dict] = []
+    for p in sorted((Path(qq_root) / "outbox").glob("*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if d.get("kind") == kind:
+            out.append(d)
+    out.sort(key=lambda d: (float(d.get("created_ts") or 0.0), str(d.get("id") or "")))
+    return out
 
 
 # ====================================================================== 1 价差多窗口统计
@@ -589,6 +603,86 @@ def scenario_4_funding_spike(results: list[bool]) -> None:
                    and by_coin.get("B", {}).get("funding_spike_flags")
                    and by_coin.get("A", {}).get("funding_spike_level") == "normal",
                    f"fs={list(fs)} ranked={[(r['coin'], r.get('rank'), r.get('funding_spike_level')) for r in ranked]}")
+
+        # 告警防刷屏：状态未变化不重发；升级/恢复后再现/超间隔才提醒；同轮多条合并为一条 QQ 摘要
+        with settings_override(FUNDING_SPIKE_ENABLED=True, FUNDING_SPIKE_ALERT=True,
+                               FUNDING_SPIKE_TOP_N=10, FUNDING_SPIKE_ALERT_REPEAT_S=21600.0):
+            with tempfile.TemporaryDirectory() as tmp:
+                clock = Clock()
+                eng, src, clients, store, logs = build_engine(tmp, clock)
+                eng.alerts = FakeAlerts()
+                eng.ledger = AuditLedger(Path(tmp) / "audit", backup_interval_s=0)
+                qq_root = Path(tmp) / "qq"
+                eng.qq = QQNotifier(qq_root, now_fn=clock.now, send_delay_s=60.0,
+                                    log_fn=lambda *_: None)
+                watch_a = _spike_result("watch", ["近期方向反转"], z=1.0, note="watch A")
+                watch_b = _spike_result("watch", ["近期方向反转"], z=1.0, note="watch B")
+                prov2 = StubSpikeProvider({"A": watch_a, "B": watch_b})
+                eng.funding_history = prov2
+                eng._detect_funding_spikes([opp_a(), opp_b()], clock.now())
+                qm = _qq_outbox(qq_root)
+                expect(results, "同轮多条异常合并为 1 条 QQ 摘要（列出 A/B，仅记录/告警）",
+                       len(eng.alerts.items) == 2 and len(qm) == 1
+                       and "资金费异常汇总（2 项" in qm[0]["text"]
+                       and "资金费异常[需关注] A" in qm[0]["text"]
+                       and "资金费异常[需关注] B" in qm[0]["text"]
+                       and "仅记录/告警，不改变排序与开仓规则" in qm[0]["text"]
+                       and qm[0]["level"] == "WARN" and qm[0].get("dedup_key") == ""
+                       and abs(float(qm[0]["due_ts"]) - float(qm[0]["created_ts"])) < 1e-6,
+                       f"alerts={len(eng.alerts.items)} qq={len(qm)}")
+
+                n_al, n_qq = len(eng.alerts.items), len(_qq_outbox(qq_root))
+                clock.advance(60)
+                eng._detect_funding_spikes([opp_a(), opp_b()], clock.now())
+                expect(results, "持续同一异常状态（watch 不变）下一轮不重发告警/QQ，仅日志记录持续",
+                       len(eng.alerts.items) == n_al and len(_qq_outbox(qq_root)) == n_qq
+                       and any("本轮不重复提醒" in l and "A" in l for l in logs),
+                       f"alerts={len(eng.alerts.items)} qq={len(_qq_outbox(qq_root))}")
+
+                prov2.results["A"] = spike_b
+                clock.advance(60)
+                eng._detect_funding_spikes([opp_a(), opp_b()], clock.now())
+                qm = _qq_outbox(qq_root)
+                expect(results, "等级升级 watch→spike 立即提醒（仅升级项 A，单条不套汇总）",
+                       len(eng.alerts.items) == n_al + 1
+                       and any(k == "funding-spike-A-spike" for k, _lv, _t in eng.alerts.items)
+                       and len(qm) == n_qq + 1
+                       and "资金费异常[极端尖峰] A" in qm[-1]["text"]
+                       and "汇总" not in qm[-1]["text"],
+                       f"alerts={[(k, lv) for k, lv, _ in eng.alerts.items]} qq={len(qm)}")
+
+                prov2.results["A"] = _spike_result("normal", note="normal")
+                clock.advance(60)
+                eng._detect_funding_spikes([opp_a(), opp_b()], clock.now())
+                n_al2, n_qq2 = len(eng.alerts.items), len(_qq_outbox(qq_root))
+                expect(results, "恢复正常不提醒且清除状态", n_al2 == n_al + 1 and n_qq2 == n_qq + 1)
+                prov2.results["A"] = watch_a
+                clock.advance(60)
+                eng._detect_funding_spikes([opp_a(), opp_b()], clock.now())
+                expect(results, "恢复正常后再次异常视为新事件，重新提醒 A",
+                       len(eng.alerts.items) == n_al2 + 1 and len(_qq_outbox(qq_root)) == n_qq2 + 1
+                       and "资金费异常[需关注] A" in _qq_outbox(qq_root)[-1]["text"],
+                       f"alerts={len(eng.alerts.items)} qq={len(_qq_outbox(qq_root))}")
+
+                with settings_override(FUNDING_SPIKE_ALERT_REPEAT_S=120.0):
+                    n_al3, n_qq3 = len(eng.alerts.items), len(_qq_outbox(qq_root))
+                    clock.advance(60)
+                    eng._detect_funding_spikes([opp_a()], clock.now())
+                    still = len(eng.alerts.items) == n_al3 and len(_qq_outbox(qq_root)) == n_qq3
+                    clock.advance(60)
+                    eng._detect_funding_spikes([opp_a()], clock.now())
+                    expect(results, "持续异常未到重复间隔(120s)不重发；到达后按周期再次提醒",
+                           still and len(eng.alerts.items) == n_al3 + 1
+                           and len(_qq_outbox(qq_root)) == n_qq3 + 1
+                           and "资金费异常[需关注] A" in _qq_outbox(qq_root)[-1]["text"],
+                           f"still={still} alerts={len(eng.alerts.items)} qq={len(_qq_outbox(qq_root))}")
+                with settings_override(FUNDING_SPIKE_ALERT_REPEAT_S=0.0):
+                    n_al4, n_qq4 = len(eng.alerts.items), len(_qq_outbox(qq_root))
+                    clock.advance(100000)
+                    eng._detect_funding_spikes([opp_a()], clock.now())
+                    expect(results, "REPEAT_S=0：状态未变化时长期（>24h）也不重复提醒（仅新出现/升级）",
+                           len(eng.alerts.items) == n_al4 and len(_qq_outbox(qq_root)) == n_qq4,
+                           f"alerts={len(eng.alerts.items)} qq={len(_qq_outbox(qq_root))}")
 
         with tempfile.TemporaryDirectory() as tmp:
             clock = Clock()
