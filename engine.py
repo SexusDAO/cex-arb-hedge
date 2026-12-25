@@ -69,12 +69,15 @@ _UNSUPPORTED_SYMBOL_HINTS = (
     "找不到合约", "contract_not_found", "invalid symbol", "-1121",
     "instrument id does not exist", "symbol not found", "symbol does not exist",
     "symbol not exist", "contract does not exist", "unknown symbol", "51001",
+    "code=25100",
 )
 
 
 def _is_symbol_unsupported_error(msg: object) -> bool:
     """确定性「该交易所模拟盘/合约不存在该标的」错误；瞬时网络/限流错误不匹配。"""
     text = str(msg or "").lower()
+    if "trading pair" in text and "does not exist" in text:
+        return True
     return any(hint in text for hint in _UNSUPPORTED_SYMBOL_HINTS)
 
 def depth_vwap_impact_bps(

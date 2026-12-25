@@ -1916,6 +1916,45 @@ def scenario_sandbox_tradability_filter(results: list[bool]) -> None:
                f"pos={[p.coin for p in store.positions]} cd={store.cooldowns} "
                f"filt={filt_events[0][1].get('removed_coins') if filt_events else None}")
 
+
+    # Bitget demo 25100（Trading pair does not exist）按确定性不支持负缓存，不每轮重查
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        bc = PaperClient("bitget", latency_ms=1.0)
+        bc.live = True
+        clients["bitget"] = bc
+        eng.clients["bitget"] = bc
+        for c in clients.values():
+            c.live = True
+        calls: dict[str, int] = {}
+        for ex, client in clients.items():
+            orig = client.instrument
+
+            def make_wrap(name: str, orig_fn):
+                def wrapped(symbol: str):
+                    key = f"{name}:{symbol}"
+                    calls[key] = calls.get(key, 0) + 1
+                    if key == "bitget:DUSDT":
+                        raise RuntimeError(
+                            "bitget /api/v3/market/instruments HTTP 400 code=25100: "
+                            "Trading pair DUSDT does not exist")
+                    return orig_fn(symbol)
+                return wrapped
+            client.instrument = make_wrap(ex, orig)
+        opp_d = make_opp("D", "bitget", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
+        with settings_override(SANDBOX=True, SANDBOX_TRADABLE_CACHE_S=1800.0,
+                               SANDBOX_UNTRADABLE_CACHE_S=1800.0):
+            kept1 = eng._filter_sandbox_tradable([opp_d], clock.now())
+            kept2 = eng._filter_sandbox_tradable([opp_d], clock.now() + 10.0)
+        cache_d = eng._sandbox_tradability_cache.get(("bitget", "DUSDT"))
+        expect(results, "Bitget code=25100 判定为确定性不支持：负缓存生效，下一轮不再请求",
+               kept1 == [] and kept2 == []
+               and cache_d is not None and cache_d[0] is False and cache_d[2] is True
+               and calls.get("bitget:DUSDT") == 1
+               and any("模拟盘不支持" in l and "DUSDT" in l for l in logs),
+               f"kept={[len(kept1), len(kept2)]} cache={cache_d} calls={calls.get('bitget:DUSDT')}")
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
