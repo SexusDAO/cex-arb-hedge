@@ -12,7 +12,8 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import BUY, InstrumentRules, LiveClientUnavailable, OrderResult, TradingClient
+from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
+                                   TradingClient, is_uncertain_error, make_client_order_id)
 
 
 class BinanceClient(TradingClient):
@@ -22,7 +23,8 @@ class BinanceClient(TradingClient):
     BASE = "https://fapi.binance.com"
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
-                 timeout: float = 5.0, recv_window: int = 5000, base_url: str | None = None) -> None:
+                 timeout: float = 5.0, recv_window: int = 5000, base_url: str | None = None,
+                 order_timeout: float | None = None) -> None:
         if not api_key or not api_secret:
             raise LiveClientUnavailable("binance: 缺少 API Key/Secret（BINANCE_API_KEY / BINANCE_API_SECRET）")
         self.base = (base_url or self.BASE).rstrip("/")
@@ -30,6 +32,7 @@ class BinanceClient(TradingClient):
         self.api_secret = api_secret.encode()
         self.proxies = proxies
         self.timeout = timeout
+        self.order_timeout = float(order_timeout) if order_timeout else float(timeout)
         self.recv_window = recv_window
         self.session = requests.Session()
         self.session.headers.update({"X-MBX-APIKEY": api_key})
@@ -45,7 +48,8 @@ class BinanceClient(TradingClient):
         except Exception:  # noqa: BLE001
             self._offset = 0.0
 
-    def _request(self, method: str, path: str, params: dict, signed: bool) -> dict:
+    def _request(self, method: str, path: str, params: dict, signed: bool,
+                 timeout: float | None = None) -> dict:
         params = dict(params)
         if signed:
             params["timestamp"] = int((time.time() + self._offset) * 1000)
@@ -60,7 +64,7 @@ class BinanceClient(TradingClient):
             data = params
         resp = self.session.request(method, url, data=data if signed else None,
                                     params=None if signed else params,
-                                    proxies=self.proxies, timeout=self.timeout)
+                                    proxies=self.proxies, timeout=self.timeout if timeout is None else timeout)
         try:
             payload = resp.json()
         except ValueError:
@@ -106,8 +110,10 @@ class BinanceClient(TradingClient):
             float(d.get("cumQuote") or 0) / filled if filled else 0.0
         )
 
-    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
+    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
+                         client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         try:
             data = self._request("POST", "/fapi/v1/order", {
                 "symbol": symbol,
@@ -116,11 +122,13 @@ class BinanceClient(TradingClient):
                 "quantity": f"{qty:.8f}".rstrip("0").rstrip("."),
                 "newOrderRespType": "RESULT",
                 "reduceOnly": "true" if reduce_only else "false",
-            }, signed=True)
+                "newClientOrderId": cid,
+            }, signed=True, timeout=self.order_timeout)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                                error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
-                               reduce_only=reduce_only, ts=time.time())
+                               reduce_only=reduce_only, client_order_id=cid,
+                               uncertain=is_uncertain_error(exc), ts=time.time())
         filled = float(data.get("executedQty") or 0)
         avg = self._fill_price(data, filled)
         ok = filled > 0
@@ -128,7 +136,7 @@ class BinanceClient(TradingClient):
                            filled_qty=filled, avg_price=avg, order_id=str(data.get("orderId", "")),
                            error="" if ok else f"未成交 status={data.get('status')}",
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                           reduce_only=reduce_only, raw=data, ts=time.time())
+                           reduce_only=reduce_only, client_order_id=cid, raw=data, ts=time.time())
 
     def position_qty(self, symbol: str) -> float:
         data = self._request("GET", "/fapi/v2/positionRisk", {"symbol": symbol}, signed=True)
@@ -137,8 +145,9 @@ class BinanceClient(TradingClient):
 
     # ---------------- 分批建仓 / 风控 ----------------
     def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
-                        reduce_only: bool = False) -> OrderResult:
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         try:
             data = self._request("POST", "/fapi/v1/order", {
                 "symbol": symbol,
@@ -149,11 +158,13 @@ class BinanceClient(TradingClient):
                 "price": f"{price:.10f}".rstrip("0").rstrip("."),
                 "newOrderRespType": "RESULT",
                 "reduceOnly": "true" if reduce_only else "false",
-            }, signed=True)
+                "newClientOrderId": cid,
+            }, signed=True, timeout=self.order_timeout)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                                error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
-                               reduce_only=reduce_only, ts=time.time())
+                               reduce_only=reduce_only, client_order_id=cid,
+                               uncertain=is_uncertain_error(exc), ts=time.time())
         filled = float(data.get("executedQty") or 0)
         avg = self._fill_price(data, filled)
         ok = filled > 0
@@ -161,7 +172,7 @@ class BinanceClient(TradingClient):
                            filled_qty=filled, avg_price=avg, order_id=str(data.get("orderId", "")),
                            error="" if ok else f"限价未成交 status={data.get('status')}",
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                           reduce_only=reduce_only, raw=data, ts=time.time())
+                           reduce_only=reduce_only, client_order_id=cid, raw=data, ts=time.time())
 
     def ping(self) -> tuple[bool, str]:
         try:
@@ -222,3 +233,26 @@ class BinanceClient(TradingClient):
             return (bid, ask) if bid > 0 and ask > 0 else None
         except Exception:  # noqa: BLE001
             return None
+
+    def order_book(self, symbol: str, limit: int = 20
+                   ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
+        try:
+            d = self._request("GET", "/fapi/v1/depth", {"symbol": symbol, "limit": int(limit)}, signed=False)
+            bids = [(float(p), float(q)) for p, q in (d.get("bids") or []) if float(p) > 0 and float(q) > 0]
+            asks = [(float(p), float(q)) for p, q in (d.get("asks") or []) if float(p) > 0 and float(q) > 0]
+            return (bids, asks) if bids and asks else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def open_positions(self) -> dict[str, float] | None:
+        try:
+            rows = self._request("GET", "/fapi/v2/positionRisk", {}, signed=True)
+        except Exception:  # noqa: BLE001
+            return None
+        out: dict[str, float] = {}
+        for r in rows if isinstance(rows, list) else [rows]:
+            sym = str(r.get("symbol") or "")
+            qty = float(r.get("positionAmt") or 0)
+            if sym and abs(qty) > 1e-12:
+                out[sym] = out.get(sym, 0.0) + qty
+        return out

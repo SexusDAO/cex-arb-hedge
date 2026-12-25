@@ -11,17 +11,23 @@
   L. 资费仓：两腿都结算后才比较；1h/4h 混合周期按平均时薪轮换
   M. Listener 价差过滤：正资费先行 / 疑似阈值分离 / 综合排序 / poll_all
   N. 轮换执行前预检新候选；预检失败保留原仓，不先平旧仓
+  O. 轮换备选：首选不可开时自动按净时薪尝试次优候选；均不优于当前则保留原仓
+  Q. 价差收敛按价差排名校验前 N 个；负资费计入成本按年化择优；失败 fail-closed
+  U. 资费仓硬退出（未来窗口扣平仓成本净收益≤0）与轮换共同窗口最小优势
 """
 from __future__ import annotations
 
+import math
 import sys
 import tempfile
 from pathlib import Path
 
 from config import settings
 from config.console import ensure_utf8_stdout
-from core.policy import RotationPolicy, next_funding_income_usd
-from core.state import StateStore
+from core.alerts import AlertManager
+from core.policy import (RotationPolicy, basis_pnl_pct, basis_pnl_usd, basis_scenarios_usd,
+                         next_funding_income_usd, trade_cost_pct)
+from core.state import Position, StateStore
 from engine import ArbEngine
 from executor.atomic_order import CLOSE_NAKED, CLOSED, AtomicHedgeExecutor
 from executor.clients.base import BUY, SELL
@@ -29,6 +35,8 @@ from executor.clients.paper import PaperClient
 from signals.listener import SignalListener
 from signals.models import Leg, Opportunity, PairQuote
 from signals.sources.base import SignalSource, SourceUnavailable
+from signals.spread_history import (ConvergenceEstimate, SpreadHistoryProvider,
+                                    analyze_spread_series)
 
 BASE_T = 1_800_000_000.0   # 假时钟起点（未来时间，保证 age_s 恒为 0）
 
@@ -65,6 +73,36 @@ class FakeSource(SignalSource):
 
     def fetch_pair_quotes(self, coins: list[str]) -> dict[str, list[PairQuote]]:
         return {c: self.quotes.get(c, []) for c in coins}
+
+
+class FakeHistory:
+    """可控的历史收敛估计提供者：记录被调用的币种，按配置返回结果。"""
+
+    def __init__(self, estimates: dict | None = None) -> None:
+        self.calls: list[str] = []
+        self.estimates = estimates or {}
+
+    def estimate(self, opp: Opportunity, current_gap_pct: float | None = None,
+                 now: float | None = None) -> ConvergenceEstimate:
+        self.calls.append(opp.coin)
+        val = self.estimates.get(opp.coin, self.estimates.get("*"))
+        if callable(val):
+            val = val(opp)
+        if val is None:
+            return ConvergenceEstimate(ok=False, note="未配置收敛估计")
+        return val
+
+
+def conv_ok(speed_pct_h: float = 0.5, freq: float = 80.0, samples: int = 12) -> ConvergenceEstimate:
+    def _make(opp: Opportunity) -> ConvergenceEstimate:
+        gap = float(opp.price_gap_pct or 0.0)
+        hours = gap / speed_pct_h if speed_pct_h > 0 else 0.0
+        return ConvergenceEstimate(
+            ok=True, speed_pct_h=speed_pct_h, hours=hours, samples=samples,
+            narrow_freq_pct=freq, coverage_bars=48,
+            note=f"4h 同档样本 {samples}，缩小频率 {freq:.0f}%，均速 {speed_pct_h:.3f}%/h → 预计 {hours:.1f}h 收敛",
+        )
+    return _make
 
 
 def _sym(ex: str, coin: str) -> str:
@@ -121,7 +159,8 @@ def make_quote(coin: str, legs: list[tuple]) -> PairQuote:
     })
 
 
-def build_engine(tmp: str, clock: Clock, *, hard_limit: float = 1.0, **policy_overrides):
+def build_engine(tmp: str, clock: Clock, *, hard_limit: float = 1.0,
+                 price_history=None, price_conv_top_n=None, **policy_overrides):
     src = FakeSource(clock)
     listener = SignalListener(sources=[src], min_apr=200, min_vol_usd=5e6, min_gap_8h=0.02,
                               max_age_s=180, fee_bps=settings.TAKER_FEE_BPS)
@@ -134,8 +173,12 @@ def build_engine(tmp: str, clock: Clock, *, hard_limit: float = 1.0, **policy_ov
     policy_kwargs.update(policy_overrides)
     policy = RotationPolicy(**policy_kwargs)
     logs: list[str] = []
+    # 测试默认禁用告警，避免本机 .env 配置的 webhook 在自检中真实外发
+    alerts = AlertManager(webhook_url="", telegram_bot_token="", telegram_chat_id="",
+                          discord_webhook_url="", wecom_webhook_url="", log_fn=logs.append)
     eng = ArbEngine(listener, executor, clients, store, policy, source=src, now_fn=clock.now,
-                    log_fn=logs.append, log_file=None, pages=1)
+                    log_fn=logs.append, log_file=None, pages=1, alerts=alerts,
+                    price_history=price_history, price_conv_top_n=price_conv_top_n)
     return eng, src, clients, store, logs
 
 
@@ -166,7 +209,7 @@ def scenario_lifecycle(results: list[bool]) -> None:
         def opp_b():
             return make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.05)
 
-        # ---- 第 1 轮：A 可开；C 是疑似假机会；D 持有期内赚不回开仓成本 ----
+        # ---- 第 1 轮：A 可开；C 是疑似假机会；D 基差不变时年化仍低于 A ----
         src.opps = [
             opp_a(),
             make_opp("C", "binance", -5.0, "bybit", 0.0, price=1.0, price_gap=-6.0),
@@ -174,7 +217,7 @@ def scenario_lifecycle(results: list[bool]) -> None:
         ]
         src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
         out = eng.run_once()
-        expect(results, "第一轮只开 A（C 疑似假机会 / D 净期望为负被排除）",
+        expect(results, "第一轮只开 A（C 疑似假机会 / D 负价差不扣成本但年化低于 A）",
                [a.type for a in out["actions"]] == ["OPEN"] and out["actions"][0].coin == "A",
                str([(a.type, a.coin) for a in out["actions"]]))
         expect(results, "仓位建立：A 多 binance / 空 bybit，两腿数量对齐",
@@ -214,9 +257,9 @@ def scenario_lifecycle(results: list[bool]) -> None:
                len(out["actions"]) == 1 and act.type == "ROTATE" and act.candidate is not None
                and act.candidate.coin == "B",
                f"{act.type} {act.coin}->{act.candidate.coin if act.candidate else None}")
-        expect(results, "轮换经济性：多赚 6.0% > 切换成本 0.39%×1.5",
+        expect(results, "轮换经济性：多赚 6.0% > 切换成本 0.34%×1.5",
                act.gain_pct is not None and abs(act.gain_pct - 6.0) < 1e-6
-               and act.cost_pct is not None and abs(act.cost_pct - 0.39) < 1e-6,
+               and act.cost_pct is not None and abs(act.cost_pct - 0.34) < 1e-6,
                f"gain={act.gain_pct} cost={act.cost_pct}")
         expect(results, "旧仓 A 已平、新仓 B 已开",
                len(store.positions) == 1 and store.positions[0].coin == "B"
@@ -421,22 +464,28 @@ def scenario_filters(results: list[bool]) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, _ = build_engine(tmp, clock)
-        # C：盘口价差 -6% → listener 标记疑似；D：APR 够高但 24h 赚不回入场价差
+        # 放开 listener 阈值，验证 policy 自己会因「持有期收益 < 往返交易成本」过滤弱候选
+        eng.listener.min_apr = 0.0
+        eng.listener.min_gap_8h = 0.0
+        # C：盘口价差 -6% → listener 标记疑似；D：基差 -1.5% 不扣成本，但 24h 资费 0.12% < 往返 0.29%
         src.opps = [
             make_opp("C", "binance", -5.0, "bybit", 0.0, price=1.0, price_gap=-6.0),
-            make_opp("D", "binance", -0.5, "bybit", 0.0, price=1.0, price_gap=-1.5),
+            make_opp("D", "binance", -0.04, "bybit", 0.0, price=1.0, price_gap=-1.5),
         ]
         out = eng.run_once()
-        expect(results, "C（疑似）与 D（净期望为负）均被排除 → 不开仓",
+        expect(results, "C（疑似）与 D（24h 资费赚不回往返成本）均被排除 → 不开仓",
                out["actions"][0].type == "NONE" and len(store.positions) == 0 and is_flat(clients),
                f"{out['actions'][0].type} {out['actions'][0].reason}")
         pol = eng.policy
-        d = make_opp("D", "binance", -0.5, "bybit", 0.0, price=1.0, price_gap=-1.5)
-        expect(results, "成本模型：D 的 24h 净期望 < 0、A 的 > 0",
+        d = make_opp("D", "binance", -0.04, "bybit", 0.0, price=1.0, price_gap=-1.5)
+        expect(results, "基差不扣成本：D 的净期望只由资费−往返成本决定；日收益 0.12% < 0.29% 仍为负",
                pol.net_horizon_pct(d) < 0
+               and abs(pol.entry_cost_pct(d) - 0.145) < 1e-9
+               and abs(pol.roundtrip_cost_pct(d) - 0.29) < 1e-9
+               and pol.eligible_candidates([d], [], store, clock.now()) == []
                and pol.net_horizon_pct(make_opp("A", "binance", -1.0, "bybit", 0.0,
                                                price=1.0, price_gap=-0.1)) > 0,
-               f"D={pol.net_horizon_pct(d):+.3f}%")
+               f"D={pol.net_horizon_pct(d):+.4f}% cost={pol.entry_cost_pct(d):.4f}%")
 
 
 # ====================================================================== 场景 G
@@ -631,6 +680,9 @@ def scenario_price_gate_and_carry_exit(results: list[bool]) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
+        # 该场景验证旧的正资费硬门槛：显式开启（新默认是把负资费计入成本按年化比较）
+        eng.listener.price_require_positive_funding = True
+        eng.policy.price_require_positive_funding = True
         # 1) 无正资费 → listener 直接丢弃
         src.opps = [make_price_opp("Z", "binance", 0.0, "bybit", 0.0, price_gap=1.2)]
         out = eng.run_once()
@@ -773,7 +825,7 @@ def scenario_funding_hourly_and_settlement_gate(results: list[bool]) -> None:
 
 # ====================================================================== 场景 M
 def scenario_listener_price_filter(results: list[bool]) -> None:
-    print("\n场景 M：Listener 价差过滤 —— 正资费先于去重 / 10% 疑似阈值 / 价差+资费综合排序 / poll_all")
+    print("\n场景 M：Listener 价差过滤 —— 负资费不拒绝 / 原始价差排名优先 / 正资费硬门槛兼容 / 10% 疑似阈值 / poll_all")
     listener = SignalListener(
         sources=[], exchanges=["binance", "gate", "bybit"], min_apr=200, min_vol_usd=1e6,
         min_gap_8h=0.02, max_age_s=180, fee_bps=settings.TAKER_FEE_BPS, unique_coin=True,
@@ -783,10 +835,19 @@ def scenario_listener_price_filter(results: list[bool]) -> None:
     neg = make_price_opp("X", "binance", 1.0, "bybit", 0.0, price_gap=2.0)    # 负资费但价差更大
     pos = make_price_opp("X", "binance", -1.0, "gate", 0.0, price_gap=1.0)
     kept, dropped = listener.filter([neg, pos])
-    expect(results, "负资费大价差在同币去重前被丢弃，保留正资费配对",
+    expect(results, "兼容硬门槛：开启正资费要求时负资费大价差在同币去重前丢弃",
            len(kept) == 1 and kept[0].short.exchange == "gate" and kept[0].gap_8h_pct > 0
            and dropped["价差无正向资费"] == 1 and dropped["重复"] == 0,
            f"kept={[(o.coin, o.short.exchange, round(o.price_gap_pct or 0, 2)) for o in kept]} "
+           f"dropped={dict(dropped)}")
+
+    listener.price_require_positive_funding = False
+    kept, dropped = listener.filter([pos, neg])
+    expect(results, "默认不拒绝负资费：同币去重与排序严格按接口价差（保留 2.0% 的负资费配对）",
+           len(kept) == 1 and kept[0].short.exchange == "bybit"
+           and kept[0].gap_8h_pct < 0 and abs((kept[0].price_gap_pct or 0) - 2.0) < 1e-9
+           and dropped["价差无正向资费"] == 0 and dropped["重复"] == 1,
+           f"kept={[(o.coin, o.short.exchange, round(o.price_gap_pct or 0, 2), round(o.gap_8h_pct, 2)) for o in kept]} "
            f"dropped={dict(dropped)}")
 
     near = make_price_opp("Y", "binance", -1.0, "bybit", 0.0, price_gap=5.0)
@@ -797,12 +858,12 @@ def scenario_listener_price_filter(results: list[bool]) -> None:
            [o.coin for o in kept] == ["Y"] and dropped["疑似同名不同标的"] == 2,
            f"kept={[o.coin for o in kept]} dropped={dict(dropped)}")
 
-    a = make_price_opp("A", "binance", -0.1, "bybit", 0.0, price_gap=1.0)   # 0.5 + 0.3
-    b = make_price_opp("B", "binance", -1.0, "bybit", 1.0, price_gap=0.6)   # 0.3 + 6.0
+    a = make_price_opp("A", "binance", -0.1, "bybit", 0.0, price_gap=1.0)
+    b = make_price_opp("B", "binance", -1.0, "bybit", 1.0, price_gap=0.6)
     kept, _ = listener.filter([a, b])
-    expect(results, "价差模式按 价差×折算 + 资费收益 综合排序（B 优先于 A）",
-           [o.coin for o in kept] == ["B", "A"],
-           f"order={[o.coin for o in kept]} scores={[round(listener._price_score(o), 3) for o in kept]}")
+    expect(results, "价差模式按接口价差降序（A 1.0% 优先于 B 0.6%，不在 listener 预扣资费）",
+           [o.coin for o in kept] == ["A", "B"],
+           f"order={[o.coin for o in kept]} gaps={[round(o.price_gap_pct or 0, 3) for o in kept]}")
 
     clock = Clock()
     fsrc = FakeSource(clock)
@@ -862,6 +923,566 @@ def scenario_rotate_preflight_guard(results: list[bool]) -> None:
                f"new={new_pos.coin if new_pos else None} trades={len(store.trades)}")
 
 
+def scenario_rotate_fallback_candidate(results: list[bool]) -> None:
+    print("\n场景 O：轮换首选不可开时自动改选次优；无更优备选则保留原仓")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=0.0)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        eng.run_once()
+        clock.advance(20 * 60)
+
+        # B 净时薪最高但走 gate（余额不足）；C 次优且高于当前 A，走 binance/bybit 可开
+        clients["gate"].balance = 10.0
+        opp_b = make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=0.0)
+        opp_c = make_opp("C", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=0.0)
+        src.opps = [opp_b, opp_c]
+        src.quotes = {
+            "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
+            "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
+            "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0]
+        new_pos = store.positions[0] if store.positions else None
+        trade_a = store.trades[0] if store.trades else {}
+        expect(results, "策略返回首选 B + 备选 C（均高于当前时薪）",
+               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "B"
+               and [c.coin for c in act.fallback_candidates] == ["C"]
+               and act.current_hourly_usd is not None and abs(act.current_hourly_usd - 0.3125) < 1e-6,
+               f"cand={act.candidate.coin if act.candidate else None} "
+               f"fallback={[c.coin for c in act.fallback_candidates]} cur={act.current_hourly_usd}")
+        expect(results, "首选 B 预检失败 → 冷却 B，同轮自动改选 C：平 A 开 C",
+               new_pos is not None and new_pos.coin == "C"
+               and new_pos.long_exchange == "binance" and new_pos.short_exchange == "bybit"
+               and abs(clients["binance"].position_qty("AUSDT")) < 1e-9
+               and abs(clients["bybit"].position_qty("AUSDT")) < 1e-9
+               and abs(clients["binance"].position_qty("CUSDT")
+                       + clients["bybit"].position_qty("CUSDT")) < 1e-9
+               and clients["binance"].position_qty("CUSDT") > 0
+               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
+               and store.in_cooldown("B", clock.now())
+               and len(store.trades) == 1 and trade_a.get("coin") == "A"
+               and any("轮换备选" in l and "改选 C" in l for l in logs),
+               f"new={new_pos.coin if new_pos else None} trades={len(store.trades)} "
+               f"cooldownB={store.in_cooldown('B', clock.now())}")
+
+        # C 当前净时薪=2.0%/8h→$0.625/h；D 最高但 gate 不可开；E 扣成本后时薪低于 C → 不作为备选
+        clock.advance(20 * 60)
+        clients["gate"].balance = 10.0
+        opp_d = make_opp("D", "gate", -4.0, "bybit", 2.0, price=2.0, price_gap=0.0)
+        opp_e = make_opp("E", "binance", -1.0, "bybit", 1.0, price=1.0, price_gap=0.0)
+        src.opps = [opp_d, opp_e]
+        src.quotes = {
+            "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
+            "D": [make_quote("D", [("gate", -4.0, 2.0), ("bybit", 2.0, 2.0)])],
+            "E": [make_quote("E", [("binance", -1.0, 1.0), ("bybit", 1.0, 1.0)])],
+        }
+        calls0 = total_calls(clients)
+        out = eng.run_once()
+        act = out["actions"][0]
+        expect(results, "首选 D 不可开且无严格更优备选 → 取消轮换，保留 C 不发单",
+               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "D"
+               and act.fallback_candidates == []
+               and store.positions and store.positions[0].coin == "C"
+               and abs(clients["binance"].position_qty("CUSDT")) > 0
+               and abs(clients["binance"].position_qty("EUSDT")) < 1e-9
+               and total_calls(clients) == calls0 and len(store.trades) == 1
+               and store.in_cooldown("D", clock.now())
+               and any("轮换取消" in l and "保留原仓 C" in l for l in logs),
+               f"cand={act.candidate.coin if act.candidate else None} "
+               f"fallback={[c.coin for c in act.fallback_candidates]} "
+               f"pos={store.positions[0].coin if store.positions else None} "
+               f"calls={total_calls(clients)-calls0}")
+
+
+# ====================================================================== 场景 P
+def scenario_spread_history_4h(results: list[bool]) -> None:
+    print("\n场景 P：4h/5m 历史价差序列收敛估计（收敛/扩大/样本不足）与解析")
+    bar = 300_000
+    t0 = 1_800_000_000_000 - 48 * bar
+    narrowing = [(t0 + i * bar, 3.0 - i / 48.0) for i in range(49)]   # 3.0 → 2.0
+    est = analyze_spread_series(narrowing, 2.0)
+    expect(results, "4h 线性收敛：均速 0.25%/h、缩小频率 100%、预计 8h 收敛",
+           est.ok and est.speed_pct_h is not None and abs(est.speed_pct_h - 0.25) < 1e-9
+           and est.narrow_freq_pct is not None and abs(est.narrow_freq_pct - 100.0) < 1e-9
+           and est.hours is not None and abs(est.hours - 8.0) < 1e-9 and est.samples == 48,
+           f"ok={est.ok} speed={est.speed_pct_h} freq={est.narrow_freq_pct} "
+           f"hours={est.hours} n={est.samples} note={est.note}")
+
+    widening = [(t0 + i * bar, 2.0 + i / 48.0) for i in range(49)]    # 2.0 → 3.0
+    est_w = analyze_spread_series(widening, 3.0)
+    expect(results, "4h 价差持续扩大（均速为负）→ 判定无收敛趋势 fail-closed",
+           not est_w.ok and est_w.speed_pct_h is not None and est_w.speed_pct_h < 0
+           and "无收敛趋势" in est_w.note,
+           f"ok={est_w.ok} speed={est_w.speed_pct_h} note={est_w.note}")
+
+    est_short = analyze_spread_series(narrowing[-20:], 2.0)
+    expect(results, "窗口内对齐 K 线不足 36 根 → 不达标",
+           not est_short.ok and "K线不足" in est_short.note,
+           f"ok={est_short.ok} note={est_short.note}")
+
+    few = [(t0 + i * bar, 0.5) for i in range(44)] + [(t0 + i * bar, 2.0) for i in range(44, 49)]
+    est_few = analyze_spread_series(few, 2.0)
+    expect(results, "同档（≥当前价差 50%）样本不足 6 个 → 不达标",
+           not est_few.ok and "样本不足" in est_few.note and est_few.samples < 6,
+           f"ok={est_few.ok} samples={est_few.samples} note={est_few.note}")
+
+    out: dict[int, float] = {}
+    SpreadHistoryProvider._put(out, 1_700_000_000, 2000.0, 1000.0)
+    expect(results, "K 线解析：秒级时间戳自动转毫秒并按合约乘数归一成每币价格",
+           1700000000000 in out and abs(out[1700000000000] - 2.0) < 1e-12,
+           str(out))
+
+
+# ====================================================================== 场景 Q
+def scenario_price_convergence_annualized(results: list[bool]) -> None:
+    print("\n场景 Q：价差收敛按价差排名校验前 N 名；负资费计入成本按年化择优；失败 fail-closed")
+    # 1) 排名第一 TOP（价差 4%）负资费 -1%/8h，按 0.5%/h 收敛 → 年化远高于低资费候选 F → 开 TOP
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        hist = FakeHistory({"TOP": conv_ok(0.5, 80.0, 12)})
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, price_history=hist, price_spread_haircut=0.5,
+            price_neg_carry_worsen_exit_pct=1.0, price_exit_confirm_cycles=2)
+        eng.listener.price_require_positive_funding = False
+        eng.policy.price_require_positive_funding = False
+        top = make_price_opp("TOP", "binance", 0.0, "bybit", -1.0, price_gap=4.0)
+        second = make_price_opp("SECOND", "binance", 0.0, "bybit", 0.0, price_gap=2.0)
+        fund = make_opp("F", "binance", -0.125, "bybit", 0.125, price=1.0, price_gap=0.0)
+        src.opps = [second, fund, top]      # 故意乱序：接口排名按价差从大到小取 TOP
+        out = eng.run_once()
+        pos = store.positions[0] if store.positions else None
+        expect(results, "按价差降序对 TOP、SECOND 各校验一次；TOP 通过、SECOND 未配置历史则未校验",
+               hist.calls == ["TOP", "SECOND"] and top.conv_checked and top.conv_samples == 12
+               and abs((top.conv_speed_pct_h or 0.0) - 0.5) < 1e-9
+               and abs((top.conv_hours or 0.0) - 8.0) < 1e-9
+               and second.conv_checked and second.conv_speed_pct_h is None,
+               f"calls={hist.calls} TOP={top.conv_checked}/{top.conv_hours} "
+               f"SECOND={second.conv_checked} note={top.conv_note}")
+        expect(results, "负资费不直接拒绝：计入成本后年化(≈892%) > 资费候选F(≈206%) → 开 TOP[价差]",
+               out["actions"][0].type == "OPEN" and pos is not None and pos.mode == "price"
+               and pos.coin == "TOP" and pos.entry_gap_8h_pct < 0
+               and eng.policy.annualized_net_pct(fund) < eng.policy.annualized_net_pct(top)
+               and any("开仓[价差]" in l and "4h历史收敛" in l and "年化" in l for l in logs)
+               and any("价差收敛[TOP" in l and "接口价差第 1/2" in l and "年化" in l for l in logs),
+               f"action={out['actions'][0].type} coin={pos.coin if pos else None} "
+               f"mode={pos.mode if pos else None} gap8h={pos.entry_gap_8h_pct if pos else None}")
+        expect(results, "未通过/未校验的 SECOND 在收敛模式下被策略排除；TOP 校验通过可入池",
+               eng.policy.eligible_candidates([second], [], store, clock.now()) == []
+               and [c.coin for c in eng.policy.eligible_candidates([top], [], store, clock.now())] == ["TOP"],
+               f"eligible_second={len(eng.policy.eligible_candidates([second], [], store, clock.now()))}")
+
+    # 1b) Top N 截断：PRICE_CONV_TOP_N=2 时第三名不做历史计算，保持未校验不可开
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        hist = FakeHistory({"*": conv_ok(0.5, 80.0, 12)})
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, price_history=hist, price_spread_haircut=0.5, price_conv_top_n=2)
+        eng.policy.price_require_positive_funding = False
+        top3 = make_price_opp("TOP3", "binance", 0.0, "bybit", 0.0, price_gap=5.0)
+        second3 = make_price_opp("SECOND3", "binance", 0.0, "bybit", 0.0, price_gap=3.0)
+        third3 = make_price_opp("THIRD3", "binance", 0.0, "bybit", 0.0, price_gap=1.0)
+        eng._estimate_price_convergence([third3, top3, second3], clock.now())
+        expect(results, "Top N 截断：只校验价差前 2 名，第三名保持未校验且不可入池",
+               hist.calls == ["TOP3", "SECOND3"] and top3.conv_checked and second3.conv_checked
+               and not third3.conv_checked and third3.conv_speed_pct_h is None
+               and eng.policy.eligible_candidates([third3], [], store, clock.now()) == []
+               and any("接口价差第 1/3" in l for l in logs)
+               and any("接口价差第 2/3" in l for l in logs)
+               and not any("THIRD3" in l for l in logs),
+               f"calls={hist.calls} THIRD3={third3.conv_checked}")
+
+    # 2) 同样的收敛价差 TOP，但资费候选 F2 年化更高 → 按年化选 F2[资费]
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        hist = FakeHistory({"TOP": conv_ok(0.5, 80.0, 12)})
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, price_history=hist, price_spread_haircut=0.5,
+            price_neg_carry_worsen_exit_pct=1.0)
+        eng.listener.price_require_positive_funding = False
+        eng.policy.price_require_positive_funding = False
+        top = make_price_opp("TOP", "binance", 0.0, "bybit", -1.0, price_gap=4.0)
+        high_fund = make_opp("F2", "binance", -1.5, "bybit", 1.5, price=1.0, price_gap=0.0)
+        src.opps = [top, high_fund]
+        out = eng.run_once()
+        pos = store.positions[0] if store.positions else None
+        expect(results, "年化比较：高资费 F2(≈3217%) > 收敛价差 TOP(≈892%) → 选 F2[资费]",
+               hist.calls == ["TOP"] and out["actions"][0].type == "OPEN"
+               and pos is not None and pos.mode == "funding" and pos.coin == "F2"
+               and eng.policy.annualized_net_pct(high_fund) > eng.policy.annualized_net_pct(top),
+               f"calls={hist.calls} coin={pos.coin if pos else None} mode={pos.mode if pos else None}")
+
+    # 3) 历史校验失败 → fail-closed 放弃该价差候选，不开任何仓
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        hist = FakeHistory({"*": ConvergenceEstimate(
+            ok=False, samples=4, narrow_freq_pct=40.0, speed_pct_h=-0.1,
+            note="4h 同档样本 4，缩小频率 40%，均速 -0.100%/h ≤ 0（无收敛趋势）")})
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, price_history=hist, price_spread_haircut=0.5)
+        eng.listener.price_require_positive_funding = False
+        eng.policy.price_require_positive_funding = False
+        top = make_price_opp("TOP", "binance", 0.0, "bybit", 0.0, price_gap=4.0)
+        second = make_price_opp("SECOND", "binance", 0.0, "bybit", 0.0, price_gap=2.0)
+        src.opps = [second, top]
+        out = eng.run_once()
+        expect(results, "历史不达标 → Top N 候选逐个 fail-closed，全部不可开",
+               out["actions"][0].type == "NONE" and len(store.positions) == 0 and is_flat(clients)
+               and hist.calls == ["TOP", "SECOND"] and top.conv_checked and second.conv_checked
+               and (top.conv_speed_pct_h is None or top.conv_speed_pct_h <= 0)
+               and any("不达标" in l and "fail-closed" in l for l in logs)
+               and eng.policy.eligible_candidates([top, second], [], store, clock.now()) == [],
+               f"action={out['actions'][0].type} calls={hist.calls} checked={top.conv_checked}/{second.conv_checked}")
+
+    # 4) 收敛估值公式：负资费作为减项；保本门槛按净系数求解
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        store = StateStore(Path(tmp) / "state.json")
+        policy = RotationPolicy(fee_bps=settings.TAKER_FEE_BPS, slippage_bps=2.0, horizon_h=24.0,
+                                price_spread_haircut=0.5, price_require_positive_funding=False,
+                                price_convergence_enabled=True)
+        neg = make_price_opp("N", "binance", 0.0, "bybit", -1.0, price_gap=4.0)
+        posf = make_price_opp("P", "binance", 0.0, "bybit", 1.0, price_gap=4.0)
+        for o in (neg, posf):
+            o.conv_checked = True
+            o.conv_speed_pct_h = 0.5
+            o.conv_hours = 8.0
+            o.conv_samples = 12
+        net_neg = policy.expected_net_pct(neg)
+        net_pos = policy.expected_net_pct(posf)
+        expect(results, "净收益公式：价差×0.5 + 两腿资费×T/8 − 往返成本；负资费按减项（差 2×T/8=2%）",
+               abs((net_pos - net_neg) - 2.0) < 1e-9
+               and abs(net_neg - (4.0 * 0.5 - 1.0 * 8.0 / 8.0 - policy.roundtrip_cost_pct(neg))) < 1e-9
+               and policy.annualized_net_pct(neg) < policy.annualized_net_pct(posf),
+               f"net_neg={net_neg:+.6f} net_pos={net_pos:+.6f} ann_neg={policy.annualized_net_pct(neg):.1f}%")
+        probe = make_price_opp("N", "binance", 0.0, "bybit", -1.0, price_gap=0.0)
+        expected_min = policy.roundtrip_cost_pct(probe) / (0.5 + (-1.0) / (8.0 * 0.5))
+        min_neg = policy.min_entry_spread_pct(neg)
+        strong = make_price_opp("W", "binance", 0.0, "bybit", -5.0, price_gap=4.0)
+        strong.conv_checked = True
+        strong.conv_speed_pct_h = 0.5
+        strong.conv_hours = 8.0
+        strong_min = policy.min_entry_spread_pct(strong)
+        expect(results, "收敛模式保本价差（精确）与负资费系数≤0 时返回 inf",
+               abs(min_neg - expected_min) < 1e-9 and min_neg > 0 and math.isinf(strong_min),
+               f"min_neg={min_neg:.6f} expected={expected_min:.6f} strong_min={strong_min}")
+        f = make_opp("F", "binance", -0.125, "bybit", 0.125, price=1.0, price_gap=0.0)
+        ordered = policy.eligible_candidates([f, neg], [], store, clock.now())
+        expect(results, "负资费收敛价差仍可入池，且与资费候选统一按年化净收益降序",
+               [c.coin for c in ordered] == ["N", "F"],
+               f"order={[c.coin for c in ordered]} ann={[round(policy.annualized_net_pct(c), 1) for c in ordered]}")
+
+
+# ====================================================================== 场景 R
+def scenario_negative_carry_price_not_immediate_exit(results: list[bool]) -> None:
+    print("\n场景 R：负资费价差仓不因 gap≤0 立刻退出；比入场再恶化 >1%/8h 连续 2 轮才退")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        hist = FakeHistory({"TOP": conv_ok(0.5, 80.0, 12)})
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, price_history=hist, price_spread_haircut=0.5,
+            price_neg_carry_worsen_exit_pct=1.0, price_exit_confirm_cycles=2,
+            price_exit_min_apr=0.0)
+        eng.listener.price_require_positive_funding = False
+        eng.policy.price_require_positive_funding = False
+        src.opps = [make_price_opp("TOP", "binance", 0.0, "bybit", -1.0, price_gap=4.0)]
+        out = eng.run_once()
+        pos0 = store.positions[0] if store.positions else None
+        expect(results, "负资费（-1%/8h）价差仓按年化择优开仓",
+               out["actions"][0].type == "OPEN" and pos0 is not None and pos0.mode == "price"
+               and pos0.entry_gap_8h_pct < 0,
+               f"action={out['actions'][0].type} entry_gap={pos0.entry_gap_8h_pct if pos0 else None}")
+
+        clock.advance(60)
+        src.opps = []
+        # 资费从 -1 恶化到 -1.8（未超过 1%/8h 阈值）→ 视为已在入场定价内，不退出
+        src.quotes = {"TOP": [make_quote("TOP", [("binance", 0.0, 1.0), ("bybit", -1.8, 1.04)])]}
+        out = eng.run_once()
+        pos = store.positions[0] if store.positions else None
+        expect(results, "资费 -1 → -1.8%/8h（恶化 0.8 ≤ 阈值 1.0）→ 不标记退出，继续持有",
+               out["actions"][0].type == "HOLD" and pos is not None
+               and pos.price_low_funding_streak == 0 and len(store.trades) == 0,
+               f"action={out['actions'][0].type} streak={pos.price_low_funding_streak if pos else None} "
+               f"{out['actions'][0].reason}")
+
+        clock.advance(60)
+        # 恶化到 -2.5（比入场 -1 差 1.5 > 1.0）→ 第 1 轮确认，仍持有
+        src.quotes = {"TOP": [make_quote("TOP", [("binance", 0.0, 1.0), ("bybit", -2.5, 1.04)])]}
+        out = eng.run_once()
+        pos = store.positions[0] if store.positions else None
+        expect(results, "资费恶化到 -2.5%/8h 第 1 轮 → HOLD 待确认",
+               out["actions"][0].type == "HOLD" and "待确认 1/2" in out["actions"][0].reason
+               and pos is not None and pos.price_low_funding_streak == 1 and len(store.trades) == 0,
+               f"action={out['actions'][0].type} streak={pos.price_low_funding_streak if pos else None}")
+
+        clock.advance(60)
+        out = eng.run_once()
+        trade = store.trades[0] if store.trades else {}
+        expect(results, "连续第 2 轮确认 → CLOSE，成交记录保留 mode=price",
+               out["actions"][0].type == "CLOSE" and len(store.positions) == 0 and is_flat(clients)
+               and trade.get("mode") == "price" and "价差仓资费转负" in out["actions"][0].reason,
+               f"action={out['actions'][0].type} reason={out['actions'][0].reason}")
+
+
+# ====================================================================== 场景 S
+def scenario_funding_rotates_to_price_convergence(results: list[bool]) -> None:
+    print("\n场景 S：资费仓轮换到收敛价差仓（年化/净时薪更优）")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        hist = FakeHistory({"TOP": conv_ok(1.0, 80.0, 12)})
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, price_history=hist, price_spread_haircut=0.5,
+            price_neg_carry_worsen_exit_pct=1.0)
+        eng.listener.price_require_positive_funding = False
+        eng.policy.price_require_positive_funding = False
+        notional = settings.per_leg_notional_usd()
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=0.0)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        out = eng.run_once()
+        pos_a = store.positions[0] if store.positions else None
+        expect(results, "先开资费仓 A（净时薪约 $0.3125/h）",
+               out["actions"][0].type == "OPEN" and pos_a is not None and pos_a.mode == "funding"
+               and abs(pos_a.funding_hourly_usd - 0.01 * notional / 8.0) < 1e-6,
+               f"hourly={pos_a.funding_hourly_usd if pos_a else None}")
+
+        clock.advance(20 * 60)
+        top = make_price_opp("TOP", "binance", 0.0, "bybit", -1.0, price_gap=6.0)
+        src.opps = [top]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        # 模拟盘候选盘口（真实客户端直接取交易所盘口）
+        eng._sync_mark("binance", "TOPUSDT", top.long.price)
+        eng._sync_mark("bybit", "TOPUSDT", top.short.price)
+        out = eng.run_once()
+        act = out["actions"][0]
+        new_pos = store.positions[0] if store.positions else None
+        trade_a = store.trades[0] if store.trades else {}
+        expect(results, "TOP 收敛价差年化净时薪 > 当前 A → ROTATE 到价差仓",
+               out and act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "TOP"
+               and act.candidate.mode == "price" and hist.calls == ["TOP"]
+               and act.current_hourly_usd is not None and abs(act.current_hourly_usd - 0.3125) < 1e-6
+               and act.best_hourly_usd is not None and act.best_hourly_usd > act.current_hourly_usd
+               and new_pos is not None and new_pos.coin == "TOP" and new_pos.mode == "price"
+               and trade_a.get("coin") == "A" and "价差" in trade_a.get("reason", ""),
+               f"action={act.type} cand={act.candidate.coin if act.candidate else None} "
+               f"cur={act.current_hourly_usd} best={act.best_hourly_usd} "
+               f"new={new_pos.coin if new_pos else None}/{new_pos.mode if new_pos else None}")
+
+
+# ====================================================================== 场景 T
+def scenario_basis_neutral_funding(results: list[bool]) -> None:
+    print("\n场景 T：资费仓基差不计入交易成本（负价差可开、浮盈亏单列、旧状态迁移）")
+    fee_bps = {"binance": 5.0, "bybit": 5.5}
+    pol = RotationPolicy(fee_bps=fee_bps, slippage_bps=2.0, horizon_h=24.0)
+    d = make_opp("D", "binance", -0.5, "bybit", 0.0, price=1.0, price_gap=-1.5)
+    cost = trade_cost_pct("binance", "bybit", fee_bps, 2.0)
+    scen = basis_scenarios_usd(-1.5, 250.0)
+    expect(results, "成本口径：负价差不扣开仓/往返成本；资费仓不设保本价差下限",
+           abs(cost - 0.145) < 1e-9
+           and abs(pol.entry_cost_pct(d) - 0.145) < 1e-9
+           and abs(pol.roundtrip_cost_pct(d) - 0.29) < 1e-9
+           and abs(pol.net_horizon_pct(d) - 1.21) < 1e-9
+           and math.isinf(pol.min_entry_spread_pct(d)) and pol.min_entry_spread_pct(d) < 0,
+           f"cost={pol.entry_cost_pct(d):.4f}% rt={pol.roundtrip_cost_pct(d):.4f}% "
+           f"net={pol.net_horizon_pct(d):+.4f}% min_spread={pol.min_entry_spread_pct(d)}")
+    expect(results, "基差情景：不变=0 / 收敛至0=亏 / 顺向=额外收益；浮盈亏方向正确",
+           abs(scen["unchanged"]) < 1e-12
+           and abs(scen["converge"] + 3.75) < 1e-9 and abs(scen["favorable"] - 3.75) < 1e-9
+           and abs(basis_pnl_pct(-1.5, -1.0) + 0.5) < 1e-9
+           and abs(basis_pnl_pct(-1.5, -2.0) - 0.5) < 1e-9
+           and abs(basis_pnl_usd(-1.5, -2.0, 250.0) - 1.25) < 1e-9,
+           f"scen={scen}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        clients["binance"].set_price(1.0, symbol="DUSDT")
+        clients["bybit"].set_price(0.985, symbol="DUSDT")
+        src.opps = [make_opp("D", "binance", -0.5, "bybit", 0.0, price=1.0, price_gap=-1.5,
+                             long_price=1.0, short_price=0.985)]
+        src.quotes = {"D": [make_quote("D", [("binance", -0.5, 1.0), ("bybit", 0.0, 0.985)])]}
+        out = eng.run_once()
+        pos = store.positions[0] if store.positions else None
+        expect(results, "负价差资费仓 D 不再因价差被拒：按年化开仓，成本仅两腿 taker+滑点",
+               out["actions"][0].type == "OPEN" and pos is not None and pos.mode == "funding"
+               and pos.cost_model == 2 and abs(pos.entry_cost_pct - 0.145) < 1e-9
+               and pos.entry_price_gap_pct is not None and pos.entry_price_gap_pct < -1.0,
+               f"action={out['actions'][0].type} reason={out['actions'][0].reason} "
+               f"cost={pos.entry_cost_pct if pos else None} gap={pos.entry_price_gap_pct if pos else None}")
+        expect(results, "预检与建仓日志列明基差不计入成本 + 三情景，不再出现「含不利价差」",
+               any("实时复验 D" in l and "基差不计入交易成本" in l
+                   and "收敛至0 $-3.75" in l and "顺向 $+3.75" in l for l in logs)
+               and any("开仓交易成本" in l and "基差不计入成本" in l and "基差情景" in l
+                       and "不变 $0" in l for l in logs)
+               and not any("含不利价差" in l for l in logs),
+               next((l for l in logs if "实时复验 D" in l), "无预检日志"))
+        if pos is None:
+            return
+
+        # 基差朝有利方向变化 -1.5% → -2.5%：资费之外产生未实现基差收益
+        clock.advance(60)
+        src.opps = []
+        clients["bybit"].set_price(0.975, symbol="DUSDT")
+        src.quotes = {"D": [make_quote("D", [("binance", -0.5, 1.0), ("bybit", 0.0, 0.975)])]}
+        logs.clear()
+        eng.run_once()
+        expect(results, "基差顺向变化（-1.5%→-2.5%）：浮盈计入未实现基差，成本不变",
+               pos.last_basis_pnl_usd > 2.0 and abs(pos.entry_cost_pct - 0.145) < 1e-9
+               and any("基差浮盈亏(相对入场)" in l and "未实现，不计入成本" in l for l in logs),
+               f"basis_pnl={pos.last_basis_pnl_usd:+.4f}")
+        expect(results, "基差顺向变化不触发止损/极端风控（正常持有）",
+               len(store.positions) == 1 and len(store.trades) == 0 and not store.halted)
+
+        # 基差向 0 收敛 -1.5% → -0.5%：未实现浮亏增加，但开仓成本不追溯增加
+        clock.advance(60)
+        clients["bybit"].set_price(0.995, symbol="DUSDT")
+        src.quotes = {"D": [make_quote("D", [("binance", -0.5, 1.0), ("bybit", 0.0, 0.995)])]}
+        logs.clear()
+        eng.run_once()
+        expect(results, "基差收敛（-1.5%→-0.5%）：浮亏单列在基差项，不并回开仓成本",
+               pos.last_basis_pnl_usd < -2.0 and abs(pos.entry_cost_pct - 0.145) < 1e-9
+               and any("基差浮盈亏(相对入场)" in l and l.count("$-") >= 1 for l in logs),
+               f"basis_pnl={pos.last_basis_pnl_usd:+.4f} cost={pos.entry_cost_pct:.4f}")
+
+    # 旧状态（如 GALA）：cost_model=1 + 旧口径 entry_cost_pct → 自动迁移为仅 taker+滑点
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        legacy = Position(
+            id="legacy-gala", coin="D", long_exchange="binance", long_symbol="DUSDT",
+            short_exchange="bybit", short_symbol="DUSDT", qty=250.0, notional_usd=250.0,
+            entry_ts=BASE_T, entry_price_long=1.0, entry_price_short=0.985,
+            entry_gap_8h_pct=0.5, entry_apr_pct=547.5,
+            qty_long_base=250.0, qty_short_base=250.0,
+            entry_price_gap_pct=-1.5, entry_cost_pct=1.685, cost_model=1,
+        )
+        store.positions = [legacy]
+        src.quotes = {"D": [make_quote("D", [("binance", -0.5, 1.0), ("bybit", 0.0, 0.985)])]}
+        eng._refresh_positions(clock.now())
+        expect(results, "旧状态自动迁移：开仓成本 1.685% → 0.145%，cost_model=2，基差单列浮盈亏",
+               legacy.cost_model == 2 and abs(legacy.entry_cost_pct - 0.145) < 1e-9
+               and abs(legacy.last_basis_pnl_usd) < 1e-9
+               and any("成本口径迁移" in l and "1.685%" in l and "仅taker+滑点" in l
+                       for l in logs),
+               f"cost={legacy.entry_cost_pct:.4f}% model={legacy.cost_model} "
+               f"basis={legacy.last_basis_pnl_usd:+.4f}")
+
+
+# ====================================================================== 场景 U
+def scenario_funding_hard_exit_and_rotate_window(results: list[bool]) -> None:
+    print("\n场景 U：资费仓硬退出（未来净收益≤0）与轮换共同窗口最小优势")
+    fee_bps = settings.TAKER_FEE_BPS
+    pol = RotationPolicy(fee_bps=fee_bps, slippage_bps=2.0, horizon_h=24.0,
+                         exit_min_apr=0.0, exit_confirm_cycles=1)
+    p_low = Position(
+        id="u-low", coin="U", long_exchange="binance", long_symbol="UUSDT",
+        short_exchange="bybit", short_symbol="UUSDT", qty=250.0, notional_usd=250.0,
+        entry_ts=BASE_T, entry_price_long=1.0, entry_price_short=1.0,
+        entry_gap_8h_pct=0.01, entry_apr_pct=10.95,
+        last_gap_8h_pct=0.01, last_apr_pct=10.95,
+        last_long_rate_8h_pct=-0.01, last_short_rate_8h_pct=0.0,
+    )
+    fwd = pol.funding_forward_net_pct(p_low)
+    why_low = pol.funding_exit_reason(p_low) or ""
+    expect(results, "未来净收益硬退出：APR 10.95% > exit_min_apr 0，但未来24h净收益 0.03%-0.145%=-0.115% ≤ 0",
+           abs(fwd - (-0.115)) < 1e-9 and pol.funding_carry_gone(p_low)
+           and "优势消失" in why_low and "未来24h扣平仓成本净收益" in why_low and "≤ 0" in why_low,
+           f"fwd={fwd:+.6f}% reason={why_low}")
+    p_rev = Position(
+        id="u-rev", coin="U", long_exchange="binance", long_symbol="UUSDT",
+        short_exchange="bybit", short_symbol="UUSDT", qty=250.0, notional_usd=250.0,
+        entry_ts=BASE_T, entry_price_long=1.0, entry_price_short=1.0,
+        entry_gap_8h_pct=-0.2, entry_apr_pct=-219.0,
+        last_gap_8h_pct=-0.2, last_apr_pct=-219.0,
+        last_long_rate_8h_pct=0.2, last_short_rate_8h_pct=0.0,
+    )
+    why_rev = pol.funding_exit_reason(p_rev) or ""
+    expect(results, "资费反转硬退出：gap -0.2%/8h ≤ 0 即触发（不依赖 exit_min_apr）",
+           pol.funding_carry_gone(p_rev) and "资费反转" in why_rev and "≤ 0" in why_rev,
+           f"reason={why_rev}")
+
+    # 引擎：exit_min_apr=0 时仅因未来窗口扣平仓成本净收益 ≤ 0 也会确认退出
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, exit_min_apr=0.0, exit_confirm_cycles=1, min_hold_min=0.0)
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=0.0)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        out = eng.run_once()
+        expect(results, "先开仓 A（gap 1.0%/8h）",
+               out["actions"][0].type == "OPEN" and len(store.positions) == 1,
+               f"action={out['actions'][0].type}")
+        clock.advance(60)
+        src.opps = []
+        src.quotes = {"A": [make_quote("A", [("binance", -0.01, 1.0), ("bybit", 0.0, 1.0)])]}
+        out = eng.run_once()
+        act = out["actions"][0]
+        expect(results, "引擎盯市 gap=1/1：未来净收益 -0.115% ≤ 0 → 连续 1 轮确认 CLOSE",
+               act.type == "CLOSE" and "优势消失" in act.reason
+               and "未来24h扣平仓成本净收益" in act.reason and "≤ 0" in act.reason
+               and len(store.positions) == 0 and is_flat(clients),
+               f"action={act.type} reason={act.reason}")
+
+    # 引擎：共同 24h 窗口增量净收益 + 最小优势门槛（默认 max($0.10, 0.10%×250=$0.25)）
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock, min_hold_min=0.0)
+        notional = settings.per_leg_notional_usd()
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=0.0)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        out = eng.run_once()
+        expect(results, "先开仓 A（当前时薪 $0.3125/h，24h 持有价值 $7.5）",
+               out["actions"][0].type == "OPEN" and len(store.positions) == 1,
+               f"action={out['actions'][0].type}")
+        clock.advance(60)
+        b1 = make_opp("B", "gate", -1.0, "bybit", 0.12, price=2.0, price_gap=0.0)
+        src.opps = [b1]
+        src.quotes = {
+            "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
+            "B": [make_quote("B", [("gate", -1.0, 2.0), ("bybit", 0.12, 2.0)])],
+        }
+        calls0 = total_calls(clients)
+        out = eng.run_once()
+        act = out["actions"][0]
+        hold_usd = 0.01 * notional / 8.0 * 24.0
+        switch_usd = (1.12 * 3.0 - 0.34) / 100.0 * notional
+        adv_usd = switch_usd - hold_usd
+        min_adv = max(0.10, 0.001 * notional)
+        expect(results, "B 仅优 $0.05 < 最小优势 $0.25：HOLD，不因时薪略高就换仓",
+               act.type == "HOLD" and "低于最小优势" in act.reason
+               and act.hold_window_h == 24.0
+               and act.hold_window_usd is not None and abs(act.hold_window_usd - hold_usd) < 1e-6
+               and act.switch_window_usd is not None and abs(act.switch_window_usd - switch_usd) < 1e-6
+               and act.advantage_usd is not None and abs(act.advantage_usd - adv_usd) < 1e-6
+               and act.min_advantage_usd is not None and abs(act.min_advantage_usd - min_adv) < 1e-9
+               and total_calls(clients) == calls0 and len(store.positions) == 1,
+               f"action={act.type} hold={act.hold_window_usd} switch={act.switch_window_usd} "
+               f"adv={act.advantage_usd} min={act.min_advantage_usd} reason={act.reason}")
+        clock.advance(60)
+        b2 = make_opp("B", "gate", -1.0, "bybit", 0.2, price=2.0, price_gap=0.0)
+        src.opps = [b2]
+        src.quotes = {
+            "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
+            "B": [make_quote("B", [("gate", -1.0, 2.0), ("bybit", 0.2, 2.0)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0]
+        switch2 = (1.2 * 3.0 - 0.34) / 100.0 * notional
+        adv2 = switch2 - hold_usd
+        expect(results, "B gap 升到 1.2%：共同窗口增量 $0.65 ≥ $0.25 → ROTATE A→B",
+               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "B"
+               and act.hold_window_usd is not None and abs(act.hold_window_usd - hold_usd) < 1e-6
+               and act.switch_window_usd is not None and abs(act.switch_window_usd - switch2) < 1e-6
+               and act.advantage_usd is not None and abs(act.advantage_usd - adv2) < 1e-6
+               and act.advantage_pct is not None and abs(act.advantage_pct - adv2 / notional * 100.0) < 1e-3
+               and "共同窗口增量" in act.reason and "最小优势" in act.reason
+               and len(store.positions) == 1 and store.positions[0].coin == "B",
+               f"action={act.type} cand={act.candidate.coin if act.candidate else None} "
+               f"hold={act.hold_window_usd} switch={act.switch_window_usd} "
+               f"adv={act.advantage_usd} min={act.min_advantage_usd} reason={act.reason}")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -869,7 +1490,11 @@ def main() -> int:
                scenario_close_naked_halt, scenario_daily_cap, scenario_filters, scenario_multiplier,
                scenario_preflight, scenario_fee_refresh, scenario_price_position_switch,
                scenario_price_gate_and_carry_exit, scenario_funding_hourly_and_settlement_gate,
-               scenario_listener_price_filter, scenario_rotate_preflight_guard):
+               scenario_listener_price_filter, scenario_rotate_preflight_guard,
+               scenario_rotate_fallback_candidate, scenario_spread_history_4h,
+               scenario_price_convergence_annualized, scenario_negative_carry_price_not_immediate_exit,
+               scenario_funding_rotates_to_price_convergence, scenario_basis_neutral_funding,
+               scenario_funding_hard_exit_and_rotate_window):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

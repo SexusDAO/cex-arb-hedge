@@ -52,6 +52,8 @@ class Position:
     interval_change_note: str = ""
     entry_price_gap_pct: float | None = None
     entry_fee_usd: float = 0.0
+    entry_cost_pct: float = 0.0     # 开仓交易成本%（两腿taker+滑点，不含基差），不含平仓成本
+    cost_model: int = 1             # 成本口径版本：1=旧（含不利价差），2=基差单列不计入成本
     leverage: float = 1.0
     entry_batches: int = 0
     mode: str = "funding"         # funding=资费套利 / price=价差+资费
@@ -69,6 +71,7 @@ class Position:
     last_quote_ts: float = 0.0
     last_monitor_ts: float = 0.0
     last_basis_pnl_usd: float = 0.0
+    basis_warn_until: float = 0.0  # 基差风险告警截止时间；期间禁止新开/轮换
     funding_est_usd: float = 0.0
     funding_accrued_until: float = 0.0
     low_apr_streak: int = 0

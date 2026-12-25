@@ -12,7 +12,7 @@ from collections import defaultdict
 from config import settings
 from executor.clients.base import (BUY, SELL, TRANSFER_FAILED, TRANSFER_SUCCESS,
                                    InstrumentRules, OrderResult, RiskInfo, TradingClient,
-                                   TransferResult)
+                                   TransferResult, make_client_order_id)
 
 
 class PaperClient(TradingClient):
@@ -92,6 +92,25 @@ class PaperClient(TradingClient):
         m = self._mark(symbol)
         return m, m
 
+    def order_book(self, symbol: str, limit: int = 20
+                   ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
+        """纸面盘口：围绕当前买卖价生成足够深的档位（测试可覆盖本方法模拟薄盘口）。"""
+        try:
+            ba = self.best_bid_ask(symbol)
+        except Exception:  # noqa: BLE001
+            ba = None
+        if not ba or float(ba[0]) <= 0 or float(ba[1]) <= 0:
+            return None
+        bid, ask = float(ba[0]), float(ba[1])
+        n = max(1, int(limit))
+        bids = [(bid * (1.0 - i * 0.0005), 1e12) for i in range(n)]
+        asks = [(ask * (1.0 + i * 0.0005), 1e12) for i in range(n)]
+        return bids, asks
+
+    def open_positions(self) -> dict[str, float] | None:
+        with self._lock:
+            return {sym: float(qty) for sym, qty in self.positions.items() if abs(float(qty)) > 1e-12}
+
     def position_risk(self, symbol: str) -> RiskInfo | None:
         qty = self.position_qty(symbol)
         lev = self.leverage.get(symbol, 1.0) or 1.0
@@ -102,12 +121,13 @@ class PaperClient(TradingClient):
                         maintenance_usd=margin * 0.05, equity_usd=self.balance)
 
     # ---------------- 下单 ----------------
-    def _reject(self, side: str, symbol: str, qty: float, reduce_only: bool, t0: float, latency: float) -> OrderResult | None:
+    def _reject(self, side: str, symbol: str, qty: float, reduce_only: bool, t0: float, latency: float,
+                client_order_id: str = "") -> OrderResult | None:
         if self.reject_next.get(side, 0) > 0:
             self.reject_next[side] -= 1
             res = OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                               error="PAPER_REJECT", latency_ms=latency, reduce_only=reduce_only,
-                              ts=time.time())
+                              client_order_id=client_order_id, ts=time.time())
             self.calls.append(res)
             return res
         return None
@@ -131,11 +151,13 @@ class PaperClient(TradingClient):
         time.sleep(max(0.0, self.latency_ms) / 1000.0)
         return (time.perf_counter() - t0) * 1000.0
 
-    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
+    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
+                         client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         latency = self._sleep(t0)
         with self._lock:
-            rej = self._reject(side, symbol, qty, reduce_only, t0, latency)
+            rej = self._reject(side, symbol, qty, reduce_only, t0, latency, cid)
             if rej is not None:
                 return rej
             base_px = self._mark(symbol)
@@ -145,17 +167,18 @@ class PaperClient(TradingClient):
             res = OrderResult(ok=True, exchange=self.name, symbol=symbol, side=side, qty=qty,
                               filled_qty=filled, avg_price=fill_px if filled else 0.0,
                               order_id=f"paper-{len(self.calls) + 1}", latency_ms=latency,
-                              reduce_only=reduce_only, ts=time.time())
+                              reduce_only=reduce_only, client_order_id=cid, ts=time.time())
             self.calls.append(res)
             return res
 
     def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
-                        reduce_only: bool = False) -> OrderResult:
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
         """限价 IOC：限价跨过标记价才成交，成交价取「标记价+滑点」与限价的较优者。"""
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         latency = self._sleep(t0)
         with self._lock:
-            rej = self._reject(side, symbol, qty, reduce_only, t0, latency)
+            rej = self._reject(side, symbol, qty, reduce_only, t0, latency, cid)
             if rej is not None:
                 return rej
             mark = self._mark(symbol)
@@ -169,14 +192,14 @@ class PaperClient(TradingClient):
             if not crosses:
                 res = OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                                   error="PAPER_LIMIT_NO_FILL", latency_ms=latency,
-                                  reduce_only=reduce_only, ts=time.time())
+                                  reduce_only=reduce_only, client_order_id=cid, ts=time.time())
                 self.calls.append(res)
                 return res
             filled = self._apply_fill(symbol, side, qty, fill_px, reduce_only)
             res = OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
                               filled_qty=filled, avg_price=fill_px if filled else 0.0,
                               order_id=f"paper-{len(self.calls) + 1}", latency_ms=latency,
-                              reduce_only=reduce_only, ts=time.time())
+                              reduce_only=reduce_only, client_order_id=cid, ts=time.time())
             self.calls.append(res)
             return res
 

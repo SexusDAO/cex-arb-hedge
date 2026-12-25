@@ -43,6 +43,9 @@ def _list(key: str, default: str) -> list[str]:
 PROXY_URL = _s("PROXY_URL", "")
 PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 HTTP_TIMEOUT = _f("HTTP_TIMEOUT", 20.0)
+# 下单与查询分离超时：下单超时短（不确定结果时禁止盲目重试），查询/对账超时稍长
+ORDER_TIMEOUT_S = _f("ORDER_TIMEOUT_S", 5.0)
+QUERY_TIMEOUT_S = _f("QUERY_TIMEOUT_S", 10.0)
 
 # ---------------- 信号源 ----------------
 ARTEMON_BASE = _s("ARTEMON_BASE", "https://artemontools.com")
@@ -56,7 +59,7 @@ MIN_VOL_USD = _f("MIN_VOL_USD", 5_000_000.0)   # 单腿 24h 成交额下限（�
 MIN_GAP_8H = _f("MIN_GAP_8H", 0.02)            # 归一化后 8h 费率差下限（%）
 MIN_REALIZED_7D_APR_PCT = _f("MIN_REALIZED_7D_APR_PCT", 0.0)  # [默认关闭] 7日已实现资费折年化下限；我们主动监控，先保留新机会
 AVOID_FAST_PAY_LEG = _b("AVOID_FAST_PAY_LEG", False)  # [默认关闭] 付费腿结算快于收款腿时丢弃；靠实时监控/离场规则兜底
-MAX_ENTRY_COST_PCT = _f("MAX_ENTRY_COST_PCT", 0.0)   # 入场价差最多可承受多少（0=不限制）
+MAX_ENTRY_COST_PCT = _f("MAX_ENTRY_COST_PCT", 0.0)   # 负基差风险上限（仅过滤，不扣成本；0=不限制）
 UNIQUE_COIN = _b("UNIQUE_COIN", True)          # 同一币种只留最优的一对交易所
 SUSPECT_GAP_PCT = _f("SUSPECT_GAP_PCT", 2.0)   # 盘口价差超过此值 -> 疑似同名不同标的
 DROP_SUSPECT = _b("DROP_SUSPECT", False)       # True=直接丢弃可疑配对，False=只打标记
@@ -83,12 +86,37 @@ UNWIND_DEADLINE_S = _f("UNWIND_DEADLINE_S", 1.0)     # 单腿保护网目标时�
 UNWIND_HARD_LIMIT_S = _f("UNWIND_HARD_LIMIT_S", 3.0)  # 兜底上限，超时告警
 MAX_SLIPPAGE_BPS = _f("MAX_SLIPPAGE_BPS", 30.0)
 MAX_LEG_SPREAD_PCT = _f("MAX_LEG_SPREAD_PCT", 2.0)   # 单腿盘口买一卖一价差上限（%），超过视为薄盘口拒绝开仓；0=不限制
-# 价差模式：只有资费为正才开仓；把价差按概率折算后再与套利比较
-PRICE_REQUIRE_POSITIVE_FUNDING = _b("PRICE_REQUIRE_POSITIVE_FUNDING", True)
+# 开仓前实时复验（fail-closed）：盘口取不到/信号价差漂移/实时净期望<=0 一律拒绝开仓
+ENTRY_REQUIRE_BOOK = _b("ENTRY_REQUIRE_BOOK", True)
+ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT = _f("ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT", 1.0)  # 实时跨腿价差与信号价差最大漂移（%）
+# 盘口深度/VWAP 冲击检查：按本腿目标名义额吃单，深度不足或冲击超限则拒绝开仓
+ENTRY_DEPTH_CHECK = _b("ENTRY_DEPTH_CHECK", True)
+ENTRY_DEPTH_LIMIT = _i("ENTRY_DEPTH_LIMIT", 20)
+ENTRY_MAX_DEPTH_IMPACT_BPS = _f("ENTRY_MAX_DEPTH_IMPACT_BPS", 50.0)
+# 手动黑名单：逗号分隔；币种如 BTC,ETH；合约如 BTCUSDT,BTC_USDT,BTC-USDT-SWAP
+ENTRY_BLACKLIST_COINS = _list("ENTRY_BLACKLIST_COINS", "")
+ENTRY_BLACKLIST_SYMBOLS = _list("ENTRY_BLACKLIST_SYMBOLS", "")
+# 价差模式：负资费可作为成本参与净额/年化计算，不再直接拒绝；True=恢复旧的正资费硬门槛
+PRICE_REQUIRE_POSITIVE_FUNDING = _b("PRICE_REQUIRE_POSITIVE_FUNDING", False)
 PRICE_SUSPECT_GAP_PCT = _f("PRICE_SUSPECT_GAP_PCT", 10.0)   # 价差模式疑似同名不同标的阈值（%，与资费模式 2% 分开）
 PRICE_SPREAD_HAIRCUT = _f("PRICE_SPREAD_HAIRCUT", 0.5)     # 价差收敛收益折算系数（0~1，1=按面值）
 PRICE_EXIT_MIN_APR = _f("PRICE_EXIT_MIN_APR", 0.0)          # 价差仓资费低于此 APR 视为资费消失（0=仅要求费率为正）
 PRICE_EXIT_CONFIRM_CYCLES = _i("PRICE_EXIT_CONFIRM_CYCLES", 2)
+PRICE_NEG_CARRY_WORSEN_EXIT_PCT = _f("PRICE_NEG_CARRY_WORSEN_EXIT_PCT", 1.0)  # 负资费价差仓：资费比入场再恶化多少 %/8h 才确认退出
+# 价差收敛历史估计：对当期价差排名前 PRICE_CONV_TOP_N 的候选拉取 5m K 线；默认 4h（捕捉刚扩大的价差是否开始收敛）
+PRICE_CONV_ENABLED = _b("PRICE_CONV_ENABLED", True)
+PRICE_CONV_TOP_N = _i("PRICE_CONV_TOP_N", 10)               # 每轮按跨腿价差降序最多校验前 N 个（按腿缓存复用）
+PRICE_CONV_WINDOW_H = _f("PRICE_CONV_WINDOW_H", 4.0)
+PRICE_CONV_STEP_MIN = _f("PRICE_CONV_STEP_MIN", 5.0)        # 收敛速度采样步长（分钟）
+PRICE_CONV_MIN_BARS = _i("PRICE_CONV_MIN_BARS", 36)         # 窗口内至少对齐 K 线数（5m ×36 = 3h）
+PRICE_CONV_MIN_SAMPLES = _i("PRICE_CONV_MIN_SAMPLES", 6)    # 同档价差样本不足则 fail-closed
+PRICE_CONV_LEVEL_RATIO = _f("PRICE_CONV_LEVEL_RATIO", 0.5)  # 可比档位下限 = 当前价差 × ratio
+PRICE_CONV_LEVEL_FLOOR_PCT = _f("PRICE_CONV_LEVEL_FLOOR_PCT", 0.2)
+PRICE_CONV_MIN_FREQ_PCT = _f("PRICE_CONV_MIN_FREQ_PCT", 50.0)  # 缩小样本占比下限（%）
+PRICE_CONV_MIN_SPEED_PCT_H = _f("PRICE_CONV_MIN_SPEED_PCT_H", 0.0)  # 平均收敛速度必须严格大于此值
+PRICE_CONV_CACHE_S = _f("PRICE_CONV_CACHE_S", 300.0)        # 单腿 K 线缓存秒数
+PRICE_CONV_SANITY_TOL_PCT = _f("PRICE_CONV_SANITY_TOL_PCT", 2.0)  # 历史最新价差与信号价差绝对容差
+PRICE_CONV_SANITY_RATIO = _f("PRICE_CONV_SANITY_RATIO", 0.5)       # 或按信号价差比例容差
 
 # ---------------- 引擎 / 轮换 ----------------
 PAGES = _i("PAGES", 1)                              # 每轮信号拉取页数（50 条/页）
@@ -98,6 +126,8 @@ EXIT_CONFIRM_CYCLES = _i("EXIT_CONFIRM_CYCLES", 2)  # 连续 N 轮低于阈值�
 EXIT_ON_INTERVAL_CHANGE = _b("EXIT_ON_INTERVAL_CHANGE", False)  # [默认关闭] 结算周期中途变化立即 CLOSE；关闭时仅记录告警
 ROTATE_HORIZON_H = _f("ROTATE_HORIZON_H", 24.0)     # 轮换按多少小时摊销「平旧+开新」成本
 ROTATE_COST_MULT = _f("ROTATE_COST_MULT", 1.5)      # 旧轮换安全倍数（现改为净时薪/价差对比，保留兼容）
+ROTATE_MIN_ADVANTAGE_USD = _f("ROTATE_MIN_ADVANTAGE_USD", 0.10)   # 轮换相对继续持有的最小未来窗口增量净收益（USD）
+ROTATE_MIN_ADVANTAGE_PCT = _f("ROTATE_MIN_ADVANTAGE_PCT", 0.10)   # 同上，按名义仓位百分比（取两者较大值）
 MIN_HOLD_MIN = _f("MIN_HOLD_MIN", 15.0)             # 最短持有分钟数（期内只响应优势消失）
 COOLDOWN_MIN = _f("COOLDOWN_MIN", 30.0)             # 平仓后同币冷却分钟数
 OPEN_FAIL_COOLDOWN_MIN = _f("OPEN_FAIL_COOLDOWN_MIN", 5.0)  # 开仓失败后同币冷却分钟数
@@ -114,9 +144,13 @@ MONITOR_STALE_HALT_CYCLES = MONITOR_STALE_PAUSE_CYCLES             # 旧配置�
 HEDGE_DELTA_WARN_PCT = _f("HEDGE_DELTA_WARN_PCT", 0.3)      # 净敞口 / 平均腿币数，% → 告警
 HEDGE_DELTA_CLOSE_PCT = _f("HEDGE_DELTA_CLOSE_PCT", 1.0)    # 净敞口失衡超过此值 → 紧急平仓
 HEDGE_RECON_TOL_PCT = _f("HEDGE_RECON_TOL_PCT", 2.0)        # 实际持仓与账本偏差，% → 告警
-HEDGE_BASIS_WARN_PCT = _f("HEDGE_BASIS_WARN_PCT", 2.5)      # 价差逆向浮亏占入场名义，% → 告警
+HEDGE_BASIS_WARN_PCT = _f("HEDGE_BASIS_WARN_PCT", 2.5)      # 价差逆向浮亏占入场名义，% → 告警（期间禁止新开/轮换）
 HEDGE_BASIS_STOP_LOSS_PCT = _f("HEDGE_BASIS_STOP_LOSS_PCT", 5.0)  # 极端价差反向扩张浮亏 → 紧急平仓
 HEDGE_GAP_EXTREME_PCT = _f("HEDGE_GAP_EXTREME_PCT", 8.0)    # 当前价差相对入场价差变动绝对值 → 紧急平仓
+# 基差风险分级（默认开启）：滑动窗口内不利扩大速度超过阈值 → WARN，并禁止新开/轮换（正常 CLOSE 不受限）
+HEDGE_BASIS_RISK_ENABLED = _b("HEDGE_BASIS_RISK_ENABLED", True)
+HEDGE_BASIS_EXPANSION_WINDOW_S = _f("HEDGE_BASIS_EXPANSION_WINDOW_S", 300.0)
+HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN = _f("HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN", 0.5)
 HEDGE_LIQ_DIST_WARN_PCT = _f("HEDGE_LIQ_DIST_WARN_PCT", 15.0)     # 强平价距标记价，% → 告警
 HEDGE_LIQ_DIST_CLOSE_PCT = _f("HEDGE_LIQ_DIST_CLOSE_PCT", 8.0)    # 强平价距标记价，% → 紧急平仓
 EMERGENCY_COOLDOWN_MIN = _f("EMERGENCY_COOLDOWN_MIN", 60.0) # 紧急平仓后同币冷却分钟数
@@ -124,6 +158,11 @@ EMERGENCY_PAUSE_MIN = _f("EMERGENCY_PAUSE_MIN", 30.0)       # 紧急平仓后全
 EXIT_SETTLE_PRE_S = _f("EXIT_SETTLE_PRE_S", 60.0)           # 结算前最后 N 秒不做普通离场
 EXIT_SETTLE_POST_S = _f("EXIT_SETTLE_POST_S", 180.0)        # 结算后稳定窗口（秒）
 ENTRY_SETTLE_GUARD = _b("ENTRY_SETTLE_GUARD", True)          # [默认开启] 结算窗口保护也拦截新开仓/轮换开新仓
+# [可选，默认关闭=0] 收益腿距下次资费结算不足 N 秒时，普通平仓/轮换延后，避免错过正向结算；
+# 紧急风控/分级减仓/强制平仓不受此窗口限制。建议实盘按需设为 300
+PROFIT_LEG_TTF_GUARD_S = _f("PROFIT_LEG_TTF_GUARD_S", 0.0)
+# 启动对账：账本持仓与真实交易所持仓核对，偏差超过此相对比例(%)或存在孤立持仓 → 停机禁止交易
+RECONCILE_TOL_PCT = _f("RECONCILE_TOL_PCT", 0.01)
 
 # ---------------- 强平预防：分级减仓 + 直连白名单划转补保证金 + 恢复 ----------------
 # 按每腿「初始强平缓冲消耗比例 = 1 - 当前强平距离 / 初始强平距离」触发
@@ -181,6 +220,17 @@ API_PASSPHRASES = {
     "okx": _s("OKX_API_PASSPHRASE"),
     "bitget": _s("BITGET_API_PASSPHRASE"),
 }
+
+# ---------------- 单向 Webhook 告警（全部留空=关闭，不建线程、不发请求） ----------------
+# 支持通用 JSON Webhook / Telegram Bot / Discord Webhook / 企业微信机器人
+ALERT_WEBHOOK_URL = _s("ALERT_WEBHOOK_URL", "")
+ALERT_TELEGRAM_BOT_TOKEN = _s("ALERT_TELEGRAM_BOT_TOKEN", "")
+ALERT_TELEGRAM_CHAT_ID = _s("ALERT_TELEGRAM_CHAT_ID", "")
+ALERT_DISCORD_WEBHOOK_URL = _s("ALERT_DISCORD_WEBHOOK_URL", "")
+ALERT_WECOM_WEBHOOK_URL = _s("ALERT_WECOM_WEBHOOK_URL", "")
+ALERT_TIMEOUT_S = _f("ALERT_TIMEOUT_S", 5.0)
+ALERT_DEDUP_S = _f("ALERT_DEDUP_S", 60.0)
+
 
 # ---------------- 模拟盘 / 沙盒（SANDBOX=true 时实时客户端改连模拟盘） ----------------
 SANDBOX = _b("SANDBOX", False)

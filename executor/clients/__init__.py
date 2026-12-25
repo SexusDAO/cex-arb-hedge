@@ -44,7 +44,9 @@ def build_clients(
         cls = LIVE_CLASSES.get(ex)
         if cls is None:
             raise KeyError(f"没有 {ex} 的客户端实现")
-        kwargs: dict = {"proxies": settings.PROXIES}
+        kwargs: dict = {"proxies": settings.PROXIES,
+                        "timeout": settings.QUERY_TIMEOUT_S,
+                        "order_timeout": settings.ORDER_TIMEOUT_S}
         if sandbox:
             kwargs["base_url"] = settings.sandbox_base(ex)
             if ex in settings.SANDBOX_HEADER_EXCHANGES:

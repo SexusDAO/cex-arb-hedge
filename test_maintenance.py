@@ -51,6 +51,15 @@ def scenario_guard_normal(results: list[bool]) -> None:
                pos.qty_mult_long == 1.0 and pos.qty_mult_short == 1.0
                and pos.funding_interval_long_h == 8.0 and pos.funding_interval_short_h == 8.0
                and pos.last_monitor_ts == clock.now())
+        gap = float(pos.entry_price_gap_pct or 0.0)
+        expect_cost = ((settings.TAKER_FEE_BPS["binance"] + settings.TAKER_FEE_BPS["bybit"]) / 100.0
+                       + 0.04)
+        expect(results, "开仓成本只含两腿 taker+滑点，负基差不计入成本、单列情景",
+               gap < 0 and abs(pos.entry_cost_pct - expect_cost) < 1e-6 and pos.cost_model == 2
+               and any("开仓交易成本" in l and "基差不计入成本" in l and "基差情景" in l
+                       for l in logs)
+               and not any("含不利价差" in l for l in logs),
+               f"gap={gap:.4f}% entry_cost_pct={pos.entry_cost_pct:.6f} expect={expect_cost:.6f}")
 
 
 def scenario_single_leg_missing(results: list[bool]) -> None:
@@ -395,16 +404,16 @@ def scenario_risk_pause_and_cost(results: list[bool]) -> None:
     pol = RotationPolicy(fee_bps={"binance": 5.0, "bybit": 5.5}, slippage_bps=2.0,
                          horizon_h=24.0, cost_mult=1.5)
     opp = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
-    # 24h 收益 3.0% - [开仓(0.105+0.04+0.1) + 平仓(0.105+0.04)] = 2.61%
-    expect(results, "净期望扣完整开+平 4 笔 taker 与往返滑点/价差",
-           abs(pol.entry_cost_pct(opp) - 0.245) < 1e-9
-           and abs(pol.roundtrip_cost_pct(opp) - 0.39) < 1e-9
-           and abs(pol.net_horizon_pct(opp) - 2.61) < 1e-9
+    # 24h 收益 3.0% - [开仓(0.105+0.04) + 平仓(0.105+0.04)] = 2.71%；基差不计入成本
+    expect(results, "净期望扣完整开+平 4 笔 taker 与往返滑点（不含基差）",
+           abs(pol.entry_cost_pct(opp) - 0.145) < 1e-9
+           and abs(pol.roundtrip_cost_pct(opp) - 0.29) < 1e-9
+           and abs(pol.net_horizon_pct(opp) - 2.71) < 1e-9
            and abs(pol.switch_cost_pct(Position(
                id="x", coin="X", long_exchange="binance", long_symbol="XUSDT",
                short_exchange="bybit", short_symbol="XUSDT", qty=1, notional_usd=1,
                entry_ts=0, entry_price_long=1, entry_price_short=1,
-               entry_gap_8h_pct=1, entry_apr_pct=100), opp) - 0.39) < 1e-9,
+               entry_gap_8h_pct=1, entry_apr_pct=100), opp) - 0.29) < 1e-9,
            f"net={pol.net_horizon_pct(opp):.4f}%")
 
 
@@ -526,17 +535,93 @@ def scenario_entry_spread_guard(results: list[bool]) -> None:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
         cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
+        orig_book = clients["binance"].best_bid_ask
         clients["binance"].best_bid_ask = lambda symbol: (0.98, 1.02)
         why_on = eng._preflight(cand, settings.per_leg_notional_usd())
+        clients["binance"].best_bid_ask = orig_book
         old = settings.MAX_LEG_SPREAD_PCT
         settings.MAX_LEG_SPREAD_PCT = 0.0
         try:
             why_off = eng._preflight(cand, settings.per_leg_notional_usd())
         finally:
             settings.MAX_LEG_SPREAD_PCT = old
-        expect(results, "MAX_LEG_SPREAD_PCT>0 拒绝，设为 0 时跳过价差检查",
+        expect(results, "MAX_LEG_SPREAD_PCT>0 拒绝，设为 0 时跳过单腿盘口价差检查（正常盘口仍通过复验）",
                "盘口价差" in why_on and why_off == "",
                f"on={why_on!r} off={why_off!r}")
+
+
+def scenario_basis_expansion_warn_blocks_new(results: list[bool]) -> None:
+    print("\n维护 10：基差不利扩大速度超限 → WARN 禁新开/轮换；窗口回落后自动恢复")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        _open_a(eng, src, clock)
+        pos = store.positions[0]
+        out0 = eng.run_guard_once()
+        chk0 = out0["results"][0]
+        expect(results, "首次巡检建立基差窗口基线：不因样本不足误触发速度告警",
+               chk0.level == LEVEL_OK and not chk0.basis_risk_warn
+               and chk0.basis_expansion_pct_min is None and pos.basis_warn_until == 0.0,
+               f"level={chk0.level} speed={chk0.basis_expansion_pct_min} issues={chk0.issues}")
+        clock.advance(60)
+        # 浮亏约 -1.5%（未到 -2.5% 告警线），但 60s 内不利扩大约 1.5%/min > 0.5%/min
+        clients["binance"].set_price(0.995, symbol=pos.long_symbol)
+        clients["bybit"].set_price(1.01, symbol=pos.short_symbol)
+        out = eng.run_guard_once()
+        chk = out["results"][0]
+        expect(results, "60s 内基差不利扩大 ~1.5%/min > 0.5%/min → WARN 且标记禁止新开/轮换",
+               chk.level == LEVEL_WARN and chk.basis_risk_warn
+               and chk.basis_expansion_pct_min is not None
+               and chk.basis_expansion_pct_min > settings.HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN
+               and any("基差不利扩大速度" in s for s in chk.issues)
+               and "基差不利扩大速度" in chk.summary()
+               and pos.basis_warn_until > clock.now(),
+               f"level={chk.level} speed={chk.basis_expansion_pct_min} "
+               f"pnl={chk.basis_pnl_pct} until={pos.basis_warn_until - clock.now():.0f}s issues={chk.issues}")
+
+        # 告警期间：仓位不轮换，空余名额也不开新仓
+        eng.policy.max_positions = 2
+        src.opps = [make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.05)]
+        src.quotes = {
+            "A": [make_quote("A", [("binance", -1.0, 0.995), ("bybit", 0.0, 1.01)])],
+            "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
+        }
+        calls0 = total_calls(clients)
+        out = eng.run_once()
+        types = [a.type for a in out["actions"]]
+        expect(results, "基差告警期间：现有仓 HOLD（禁止轮换）+ 空余名额 NONE（禁止新开），不下单",
+               "HOLD" in types and "NONE" in types
+               and any(a.type == "HOLD" and "基差风险告警" in a.reason for a in out["actions"])
+               and any(a.type == "NONE" and "基差风险告警" in a.reason for a in out["actions"])
+               and total_calls(clients) == calls0 and len(store.positions) == 1
+               and store.positions[0].coin == "A" and not store.halted,
+               f"actions={[(a.type, a.reason[:28]) for a in out['actions']]} "
+               f"calls={total_calls(clients) - calls0} positions={[p.coin for p in store.positions]}")
+
+        # 8 分钟后（超过 300s 窗口）价格保持当前水平不再扩大：速度样本过期，告警自动解除
+        clock.advance(480)
+        out = eng.run_guard_once()
+        chk2 = out["results"][0]
+        expect(results, "窗口过期且浮亏未达 -2.5%：速度告警清除，basis_warn_until 归零，巡检恢复 OK",
+               chk2.level == LEVEL_OK and not chk2.basis_risk_warn
+               and chk2.basis_expansion_pct_min is None
+               and store.positions[0].basis_warn_until == 0.0,
+               f"level={chk2.level} speed={chk2.basis_expansion_pct_min} "
+               f"until={store.positions[0].basis_warn_until} issues={chk2.issues}")
+
+        # 基线重新建立后若再次快速扩大，应能再次触发（验证历史未被错误清空为单点）
+        clock.advance(60)
+        clients["binance"].set_price(0.985, symbol=pos.long_symbol)
+        clients["bybit"].set_price(1.02, symbol=pos.short_symbol)
+        out = eng.run_guard_once()
+        chk3 = out["results"][0]
+        expect(results, "恢复后再次快速不利扩大 → 重新 WARN 并续期禁新开标记",
+               chk3.level == LEVEL_WARN and chk3.basis_risk_warn
+               and chk3.basis_expansion_pct_min is not None
+               and chk3.basis_expansion_pct_min > settings.HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN
+               and store.positions[0].basis_warn_until > clock.now(),
+               f"level={chk3.level} speed={chk3.basis_expansion_pct_min} pnl={chk3.basis_pnl_pct} "
+               f"issues={chk3.issues}")
 
 
 def main() -> int:
@@ -546,7 +631,7 @@ def main() -> int:
                scenario_basis_stop_and_gap_extreme, scenario_liquidation_distance,
                scenario_ledger_and_data_fail, scenario_settlement_guard,
                scenario_risk_pause_and_cost, scenario_guide_realized_and_interval,
-               scenario_entry_spread_guard):
+               scenario_entry_spread_guard, scenario_basis_expansion_warn_blocks_new):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

@@ -2,7 +2,7 @@
 
 巡检只读取真实持仓/标记价/强平价，输出：
   - OK：两腿币数对齐、价差与强平距离安全
-  - WARN：轻微净敞口、价差浮亏、强平距离偏近、账本偏差、或偶发数据拉取失败
+  - WARN：轻微净敞口、价差浮亏、基差不利扩大速度超限、强平距离偏近、账本偏差、或偶发数据拉取失败
   - EMERGENCY：单腿缺失/方向异常、净敞口失衡、极端价差扩张止损、强平距离过近
                → 引擎立即双腿 reduce-only 市价平仓认亏，不走普通结算窗口保护
   - HALT：两腿实际都为 0 但账本仍是 OPEN（需人工对账），或数据连续拉取失败
@@ -104,6 +104,73 @@ def entry_settlement_guard(
     ], now, pre_s=pre_s, post_s=post_s)
 
 
+def _upcoming_ts(ts: float, interval_h: float, now: float) -> float | None:
+    if not ts or ts <= 0:
+        return None
+    iv = float(interval_h or 8.0) * 3600.0
+    if iv <= 0:
+        return float(ts)
+    t = float(ts)
+    if t > now:
+        return t
+    k = math.floor((now - t) / iv) + 1
+    return t + k * iv
+
+
+def profit_leg_ttf_guard(
+    pos: Position,
+    now: float,
+    *,
+    ttf_s: float | None = None,
+    post_s: float | None = None,
+) -> tuple[bool, str, float]:
+    """[可选] 收益腿临近资费结算保护：返回 (是否延后, 原因, 可再评估时间)。
+
+    仅用于普通平仓/轮换；紧急风控、分级减仓与强制平仓直接调用底层方法，不经过本函数。
+    条件：下一笔资费预估净收入 > 0，且收款腿距其结算时间 <= PROFIT_LEG_TTF_GUARD_S。
+    """
+    window = settings.PROFIT_LEG_TTF_GUARD_S if ttf_s is None else float(ttf_s)
+    if window <= 0:
+        return False, "", 0.0
+    from core.policy import next_funding_income_usd, position_leg_rates
+
+    lr, sr = position_leg_rates(pos)
+    notional = float(pos.notional_usd or 0.0)
+    if notional <= 0:
+        return False, "", 0.0
+    iv_l = float(pos.funding_interval_long_h or 8.0)
+    iv_s = float(pos.funding_interval_short_h or 8.0)
+    net_next = next_funding_income_usd(
+        long_rate_8h_pct=lr, short_rate_8h_pct=sr, notional_usd=notional,
+        long_next_ts=pos.next_funding_long_ts, short_next_ts=pos.next_funding_short_ts,
+        long_interval_h=iv_l, short_interval_h=iv_s, now=now,
+    )
+    if net_next <= 0:
+        return False, "", 0.0
+
+    active: list[tuple[str, float]] = []
+    if lr < 0:
+        up = _upcoming_ts(pos.next_funding_long_ts, iv_l, now)
+        if up is not None and 0.0 < up - now <= window + 1e-9:
+            amt = (-lr) * iv_l / 8.0 / 100.0 * notional
+            active.append((f"多腿 {pos.long_exchange}（预计收 ${amt:.4f}）", up))
+    if sr > 0:
+        up = _upcoming_ts(pos.next_funding_short_ts, iv_s, now)
+        if up is not None and 0.0 < up - now <= window + 1e-9:
+            amt = sr * iv_s / 8.0 / 100.0 * notional
+            active.append((f"空腿 {pos.short_exchange}（预计收 ${amt:.4f}）", up))
+    if not active:
+        return False, "", 0.0
+    post = settings.EXIT_SETTLE_POST_S if post_s is None else float(post_s)
+    post = max(0.0, post)
+    until = max(ts for _, ts in active) + post
+    parts = []
+    for desc, ts in active:
+        parts.append(f"收益腿 {desc} 距结算 {ts - now:.0f}s ≤ 保护窗口 {window:g}s")
+    reason = "；".join(parts) + f"（下一笔资费净收入预估 ${net_next:+.4f}）"
+    return True, reason, until
+
+
 # ---------------------------------------------------------------------- 快照 / 结果
 @dataclass
 class LegSnapshot:
@@ -139,6 +206,8 @@ class HedgeCheck:
     gap_change_pct: float | None = None
     price_pnl_usd: float | None = None
     basis_pnl_pct: float | None = None
+    basis_expansion_pct_min: float | None = None  # 窗口内基差不利扩大速度（%/min，正=逆向扩大）
+    basis_risk_warn: bool = False                 # 基差分级告警：期间禁止新开/轮换
     liq_dist_long_pct: float | None = None
     liq_dist_short_pct: float | None = None
 
@@ -163,6 +232,8 @@ class HedgeCheck:
         if self.price_pnl_usd is not None:
             pct = f"{self.basis_pnl_pct:+.2f}%" if self.basis_pnl_pct is not None else "?"
             parts.append(f"价差浮盈亏 ${self.price_pnl_usd:+.2f}({pct})")
+        if self.basis_expansion_pct_min is not None:
+            parts.append(f"基差不利扩大速度 {self.basis_expansion_pct_min:+.3f}%/min")
         if self.liq_dist_long_pct is not None or self.liq_dist_short_pct is not None:
             dl = f"{self.liq_dist_long_pct:.1f}%" if self.liq_dist_long_pct is not None else "--"
             ds = f"{self.liq_dist_short_pct:.1f}%" if self.liq_dist_short_pct is not None else "--"
@@ -184,6 +255,9 @@ class HedgeMonitor:
         gap_extreme_pct: float | None = None,
         liq_warn_pct: float | None = None,
         liq_close_pct: float | None = None,
+        basis_risk_enabled: bool | None = None,
+        basis_expansion_window_s: float | None = None,
+        basis_expansion_velocity_pct_min: float | None = None,
     ) -> None:
         self.clients = {str(k).lower(): v for k, v in clients.items()}
         self.delta_warn_pct = (settings.HEDGE_DELTA_WARN_PCT if delta_warn_pct is None
@@ -202,6 +276,17 @@ class HedgeMonitor:
                              else float(liq_warn_pct))
         self.liq_close_pct = (settings.HEDGE_LIQ_DIST_CLOSE_PCT if liq_close_pct is None
                               else float(liq_close_pct))
+        self.basis_risk_enabled = (
+            settings.HEDGE_BASIS_RISK_ENABLED if basis_risk_enabled is None
+            else bool(basis_risk_enabled))
+        self.basis_expansion_window_s = (
+            settings.HEDGE_BASIS_EXPANSION_WINDOW_S if basis_expansion_window_s is None
+            else float(basis_expansion_window_s))
+        self.basis_expansion_velocity_pct_min = (
+            settings.HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN
+            if basis_expansion_velocity_pct_min is None
+            else float(basis_expansion_velocity_pct_min))
+        self._basis_hist: dict[str, list[tuple[float, float]]] = {}
 
     # ---------------- 真实持仓 / 标记价 ----------------
     def _snapshot(self, exchange: str, symbol: str, qty_mult: float) -> LegSnapshot:
@@ -354,6 +439,31 @@ class HedgeMonitor:
                                 f"价差逆向浮亏 {pnl_pct:.2f}% ≤ -{self.basis_warn_pct:g}%"
                                 f"（${price_pnl:+.2f}）"
                             )
+                            if self.basis_risk_enabled:
+                                chk.basis_risk_warn = True
+                        if self.basis_risk_enabled:
+                            window = max(float(self.basis_expansion_window_s), 0.0)
+                            hist = self._basis_hist.setdefault(pos.id, [])
+                            ts_now = float(now)
+                            if hist and abs(hist[-1][0] - ts_now) <= 1e-9:
+                                hist[-1] = (ts_now, float(pnl_pct))
+                            else:
+                                hist.append((ts_now, float(pnl_pct)))
+                            hist[:] = [(ts, p) for ts, p in hist
+                                       if ts_now - ts <= window + 1e-9]
+                            min_span = max(30.0, min(window * 0.2, 60.0))
+                            if len(hist) >= 2:
+                                old_ts, old_pnl = hist[0]
+                                elapsed_s = ts_now - old_ts
+                                if elapsed_s >= min_span:
+                                    velocity = (old_pnl - pnl_pct) / (elapsed_s / 60.0)
+                                    chk.basis_expansion_pct_min = velocity
+                                    if velocity > self.basis_expansion_velocity_pct_min + 1e-9:
+                                        chk.basis_risk_warn = True
+                                        warnings.append(
+                                            f"基差不利扩大速度 {velocity:+.3f}%/min > 阈值 "
+                                            f"{self.basis_expansion_velocity_pct_min:g}%/min"
+                                            f"（窗口 {elapsed_s:.0f}s，当前价差浮亏 {pnl_pct:+.2f}%）")
 
         # ---------------- 强平距离 ----------------
         for is_long, label, snap in ((True, "多腿", snap_l), (False, "空腿", snap_s)):
@@ -394,3 +504,128 @@ class HedgeMonitor:
             chk.level = LEVEL_OK
             chk.issues = []
         return chk
+
+
+# ---------------------------------------------------------------------- 启动强对账
+@dataclass
+class ReconcileResult:
+    ok: bool
+    skipped: bool = False
+    checked_exchanges: list[str] = field(default_factory=list)
+    checked_legs: int = 0
+    issues: list[str] = field(default_factory=list)
+
+    def summary(self) -> str:
+        if self.skipped:
+            return "纸面模式（无真实客户端），跳过启动对账"
+        if self.ok:
+            return (f"启动对账通过：核对 {self.checked_legs} 条腿 / "
+                    f"{len(self.checked_exchanges)} 个交易所（{','.join(self.checked_exchanges) or '无'}），"
+                    f"账本与实际持仓一致，无孤立持仓")
+        return "启动对账失败：" + "；".join(self.issues)
+
+
+def _expected_legs(store) -> dict[str, dict[str, float]]:
+    """按账本计算各交易所应持有的带符号原生张数 {ex: {symbol: signed_qty}}。"""
+    expected: dict[str, dict[str, float]] = {}
+    for pos in getattr(store, "positions", []) or []:
+        lx = str(getattr(pos, "long_exchange", "") or "").lower()
+        sx = str(getattr(pos, "short_exchange", "") or "").lower()
+        q_l = abs(float(getattr(pos, "qty_long", 0.0) or 0.0))
+        q_s = abs(float(getattr(pos, "qty_short", 0.0) or 0.0))
+        if q_l <= 0:
+            base_l = abs(float(getattr(pos, "qty_long_base", 0.0) or 0.0))
+            mult_l = float(getattr(pos, "qty_mult_long", 1.0) or 1.0)
+            q_l = base_l / mult_l if base_l > 0 and mult_l > 0 else 0.0
+        if q_s <= 0:
+            base_s = abs(float(getattr(pos, "qty_short_base", 0.0) or 0.0))
+            mult_s = float(getattr(pos, "qty_mult_short", 1.0) or 1.0)
+            q_s = base_s / mult_s if base_s > 0 and mult_s > 0 else 0.0
+        if lx and q_l > 0:
+            expected.setdefault(lx, {})[str(pos.long_symbol)] = (
+                expected.setdefault(lx, {}).get(str(pos.long_symbol), 0.0) + q_l)
+        if sx and q_s > 0:
+            expected.setdefault(sx, {})[str(pos.short_symbol)] = (
+                expected.setdefault(sx, {}).get(str(pos.short_symbol), 0.0) - q_s)
+    return expected
+
+
+def reconcile_state_on_startup(
+    store,
+    clients: dict[str, Any],
+    *,
+    tol_pct: float | None = None,
+    log_fn=None,
+) -> ReconcileResult:
+    """启动时用交易所实际持仓与本地 state.json 强制对账（只核对，不自动改仓/改账本）。
+
+    - 纸面模式（没有任何 live 客户端）直接跳过，不影响模拟/测试。
+    - 实盘/模拟盘：逐交易所拉取全部持仓，与账本逐腿比对；数量不一致、孤立持仓、
+      查询失败或客户端不支持全量持仓查询，全部 fail-closed 由调用方停机。
+    """
+    def log(msg: str) -> None:
+        if log_fn is not None:
+            try:
+                log_fn(msg)
+            except Exception:  # noqa: BLE001
+                pass
+
+    live_clients = {str(k).lower(): c for k, c in (clients or {}).items() if getattr(c, "live", False)}
+    if not live_clients:
+        res = ReconcileResult(ok=True, skipped=True)
+        log("✓ " + res.summary())
+        return res
+
+    tol = settings.RECONCILE_TOL_PCT if tol_pct is None else float(tol_pct)
+    tol = max(0.0, tol)
+    expected = _expected_legs(store)
+    res = ReconcileResult(ok=True)
+    res.checked_exchanges = sorted(live_clients)
+
+    # 账本里出现但当前没有真实客户端的交易所 → 无法核对，fail-closed
+    for ex in sorted(expected):
+        if ex not in live_clients:
+            res.issues.append(f"{ex} 账本有持仓但缺少真实客户端，无法核对该腿")
+
+    def log(msg: str) -> None:
+        if log_fn is not None:
+            try:
+                log_fn(msg)
+            except Exception:  # noqa: BLE001
+                pass
+
+    total_legs = 0
+    for ex in sorted(live_clients):
+        client = live_clients[ex]
+        exp_map = expected.get(ex, {})
+        total_legs += len(exp_map)
+        try:
+            actual = client.open_positions()
+        except Exception as exc:  # noqa: BLE001
+            res.issues.append(f"{ex} 实际持仓查询异常：{str(exc)[:120]}")
+            continue
+        if actual is None:
+            res.issues.append(f"{ex} 不支持/无法获取全量持仓（fail-closed，无法确认是否存在孤立持仓）")
+            continue
+        actual_map = {str(sym): float(qty) for sym, qty in actual.items() if abs(float(qty)) > 1e-12}
+        for sym in sorted(set(exp_map) | set(actual_map)):
+            exp_q = float(exp_map.get(sym, 0.0))
+            act_q = float(actual_map.get(sym, 0.0))
+            diff = abs(act_q - exp_q)
+            tol_q = max(1e-9, abs(exp_q) * tol / 100.0)
+            if diff <= tol_q:
+                continue
+            if abs(exp_q) <= 1e-9:
+                res.issues.append(
+                    f"{ex} {sym} 发现孤立持仓：实际 {act_q:+g} 张，账本无此腿（需人工核对/处理）")
+            elif abs(act_q) <= 1e-9:
+                res.issues.append(
+                    f"{ex} {sym} 实际无持仓，账本应为 {exp_q:+g} 张（可能已被强平/人工平仓）")
+            else:
+                res.issues.append(
+                    f"{ex} {sym} 持仓不一致：实际 {act_q:+g} 张 / 账本 {exp_q:+g} 张"
+                    f"（差 {act_q - exp_q:+g} 张，容差 {tol:g}%）")
+    res.checked_legs = total_legs
+    res.ok = not res.issues
+    log(("✓ " if res.ok else "❗ ") + res.summary())
+    return res

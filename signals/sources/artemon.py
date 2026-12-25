@@ -141,9 +141,13 @@ class ArtemonSource(SignalSource):
 
     # ---------------- 对外 ----------------
     def fetch(self, mode: str = "funding", min_apr: float = 0.0, pages: int = 1) -> list[Opportunity]:
-        f: dict[str, Any] = {"apr_min": max(0.0, float(min_apr))}
+        # 价差模式不能带 apr_min：接口的 apr 是资费 APR，会连带过滤掉负资费价差机会；
+        # 负资费应作为成本参与年化净额比较，是否开仓交给策略决定
+        f: dict[str, Any] = {}
         if self.nodl:
             f["nodl"] = True
+        if mode != "price":
+            f["apr_min"] = max(0.0, float(min_apr))
         out: list[Opportunity] = []
         seen_total = 0
         for page in range(1, max(1, pages) + 1):

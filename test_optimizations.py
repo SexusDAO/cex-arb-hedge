@@ -1,0 +1,1238 @@
+"""本轮小资金优化自检：启动强对账、开仓前实时复验/深度、单号幂等/结果不明、单向告警、收益腿 TTF 保护。
+
+全离线：仅纸面客户端 / 本地假客户端与假时钟，不联网、不下真单。
+"""
+from __future__ import annotations
+
+import io
+import sys
+import tempfile
+import time
+from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
+
+import requests
+
+import engine as engine_mod
+from config import settings
+from config.console import ensure_utf8_stdout
+from core.alerts import AlertManager
+from core.maintenance import profit_leg_ttf_guard, reconcile_state_on_startup
+from core.policy import funding_both_legs_settled
+from core.state import Position, StateStore
+from engine import depth_vwap_impact_bps
+from executor.clients.base import (BUY, SELL, LiveClientUnavailable, OrderResult,
+                                   is_uncertain_error, make_client_order_id)
+from executor.clients.binance import BinanceClient
+from executor.clients.bitget import BitgetClient
+from executor.clients.bybit import BybitClient
+from executor.clients.gate import GateClient
+from executor.clients.okx import OkxClient
+from executor.clients.paper import PaperClient
+from executor.scale_in import (B_UNCERTAIN, HEDGED, NAKED, UNCERTAIN, ScaleInReport,
+                               ScaledHedgeExecutor)
+from test_engine import (BASE_T, Clock, _sym, build_engine, expect, is_flat, make_opp,
+                         make_price_opp, make_quote)
+
+# 让开仓前复验/深度/轮换测试不受本机 .env 差异影响
+ENTRY_DEFAULTS = dict(
+    CAPITAL_USD=100.0, LEVERAGE=5.0, ORDER_SIZE_USD=0.0, MARGIN_BUFFER_PCT=0.0,
+    ENTRY_REQUIRE_BOOK=True, ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT=1.0,
+    ENTRY_DEPTH_CHECK=True, ENTRY_DEPTH_LIMIT=20, ENTRY_MAX_DEPTH_IMPACT_BPS=50.0,
+    ENTRY_BLACKLIST_COINS=[], ENTRY_BLACKLIST_SYMBOLS=[], MAX_LEG_SPREAD_PCT=2.0,
+    PROFIT_LEG_TTF_GUARD_S=0.0, RECONCILE_TOL_PCT=0.01,
+)
+
+
+@contextmanager
+def settings_override(**kw):
+    old = {k: getattr(settings, k) for k in kw}
+    try:
+        for k, v in kw.items():
+            setattr(settings, k, v)
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(settings, k, v)
+
+
+def make_position(coin: str = "A", long_exchange: str = "binance", short_exchange: str = "bybit",
+                  qty_long: float = 100.0, qty_short: float | None = None,
+                  long_symbol: str | None = None, short_symbol: str | None = None,
+                  **kw) -> Position:
+    qn = float(qty_long)
+    qs = qn if qty_short is None else float(qty_short)
+    base = dict(
+        id=f"pos-{coin}-1", coin=coin,
+        long_exchange=long_exchange, long_symbol=long_symbol or _sym(long_exchange, coin),
+        short_exchange=short_exchange, short_symbol=short_symbol or _sym(short_exchange, coin),
+        qty=qn, notional_usd=qn, entry_ts=BASE_T,
+        entry_price_long=1.0, entry_price_short=1.0,
+        entry_gap_8h_pct=-1.0, entry_apr_pct=400.0,
+        qty_long=qn, qty_short=qs, qty_long_base=qn, qty_short_base=qs,
+        qty_mult_long=1.0, qty_mult_short=1.0,
+        last_gap_8h_pct=1.0, last_apr_pct=400.0,
+        last_long_rate_8h_pct=-1.0, last_short_rate_8h_pct=0.0,
+        funding_interval_long_h=8.0, funding_interval_short_h=8.0,
+    )
+    base.update(kw)
+    return Position(**base)
+
+
+class FakeAlerts:
+    def __init__(self) -> None:
+        self.items: list[tuple[str, str, str]] = []
+        self.enabled = True
+
+    def notify(self, text: str, *, key: str = "", level: str = "WARN", force: bool = False) -> bool:
+        self.items.append((key, level, text))
+        return True
+
+    def describe(self) -> str:
+        return "fake"
+
+    def close(self, timeout: float = 2.0) -> None:
+        pass
+
+
+class FakeLive:
+    live = True
+    live_tested = True
+
+    def __init__(self, name: str, positions=None, error: Exception | None = None) -> None:
+        self.name = name
+        self.positions = positions
+        self.error = error
+        self.calls = 0
+
+    def open_positions(self):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.positions
+
+
+# ====================================================================== 1 深度 VWAP
+def scenario_depth_helper(results: list[bool]) -> None:
+    print("\n优化 1：盘口深度 / VWAP 冲击计算")
+    ok, impact, filled, vwap = depth_vwap_impact_bps(([], [(1.0, 10.0)]), BUY, 5.0)
+    expect(results, "BUY 吃首档：深度足、冲击 0、VWAP=首档价",
+           ok and abs(impact) < 1e-9 and abs(filled - 5.0) < 1e-9 and abs(vwap - 1.0) < 1e-9,
+           f"{ok} impact={impact} filled={filled} vwap={vwap}")
+
+    ok, impact, filled, vwap = depth_vwap_impact_bps(([], [(1.0, 10.0)]), BUY, 20.0)
+    expect(results, "BUY 深度不足：返回 enough=False + inf 冲击",
+           (not ok) and impact == float("inf") and abs(filled - 10.0) < 1e-9,
+           f"{ok} impact={impact} filled={filled}")
+
+    ok, impact, filled, vwap = depth_vwap_impact_bps(
+        ([(1.0, 100.0), (0.98, 100.0)], [(1.01, 100.0)]), SELL, 150.0)
+    exp_vwap = (100.0 * 1.0 + 50.0 * 0.98) / 150.0
+    exp_impact = (1.0 - exp_vwap) * 10000.0
+    expect(results, "SELL 吃多档：VWAP 按档位加权，冲击 bps 正确",
+           ok and abs(vwap - exp_vwap) < 1e-9 and abs(impact - exp_impact) < 1e-6 and abs(filled - 150.0) < 1e-9,
+           f"vwap={vwap:.6f} impact={impact:.4f}bps")
+
+    bad = [
+        depth_vwap_impact_bps(([], []), BUY, 1.0),
+        depth_vwap_impact_bps(([(1.0, 10.0)], [(1.0, 10.0)]), BUY, 0.0),
+        depth_vwap_impact_bps(([(0.0, 10.0)], [(0.0, 10.0)]), SELL, 1.0),
+    ]
+    expect(results, "空盘口/非法目标/无效价：返回 enough=False",
+           all(not x[0] and x[1] == float("inf") for x in bad))
+
+
+# ====================================================================== 2 开仓前复验
+def scenario_preflight(results: list[bool]) -> None:
+    print("\n优化 2：开仓前实时盘口复验 / 漂移 / 保本下限 / 深度 VWAP / 黑名单")
+    with settings_override(**ENTRY_DEFAULTS), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        notional = settings.per_leg_notional_usd()
+
+        cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
+        why = eng._preflight(cand, notional)
+        expect(results, "正常盘口/深度/余额：预检通过", why == "", why)
+
+        # ---- 实时盘口缺失：默认 fail-closed；关闭开关后跳过 ----
+        orig_ba = clients["binance"].best_bid_ask
+        clients["binance"].best_bid_ask = lambda symbol: None
+        why = eng._preflight(cand, notional)
+        expect(results, "实时盘口不可用：fail-closed 拒绝开仓",
+               "实时盘口不可用" in why and "fail-closed" in why, why)
+        with settings_override(ENTRY_REQUIRE_BOOK=False):
+            why = eng._preflight(cand, notional)
+        expect(results, "ENTRY_REQUIRE_BOOK=false：缺失盘口时跳过实时复验并放行",
+               why == "", why)
+        clients["binance"].best_bid_ask = orig_ba
+
+        # ---- 实时价差相对信号价差漂移 ----
+        orig_bin_ba = clients["binance"].best_bid_ask
+        orig_by_ba = clients["bybit"].best_bid_ask
+        clients["binance"].best_bid_ask = lambda symbol: (1.000, 1.006)
+        clients["bybit"].best_bid_ask = lambda symbol: (0.990, 0.996)
+        why = eng._preflight(cand, notional)
+        expect(results, "实时价差漂移超上限：拒绝开仓（信号过期/盘口变化）",
+               "漂移" in why and "上限" in why and "拒绝开仓" in why, why)
+        clients["binance"].best_bid_ask = orig_bin_ba
+        clients["bybit"].best_bid_ask = orig_by_ba
+
+        # ---- 实时净期望：资费仓基差不计入成本、无价差保本下限，仅要求净期望 > 0 ----
+        weak = make_opp("W", "binance", -0.05, "bybit", 0.0, price=1.0, price_gap=0.1)
+        why = eng._preflight(weak, notional)
+        expect(results, "资费仓实时净期望≤0（24h 资费不够覆盖往返交易成本）：拒绝开仓",
+               "实时净期望" in why and "基差按中性不计入" in why and "拒绝开仓" in why
+               and "保本下限" not in why, why)
+
+        # ---- 价差模式：多头入场价差必须 > 0 ----
+        price_cand = make_price_opp("P", "binance", -1.0, "bybit", 2.0, price_gap=0.8, long_price=1.0)
+        clients["binance"].set_price(1.0, symbol=price_cand.long.symbol)
+        clients["bybit"].set_price(0.999, symbol=price_cand.short.symbol)
+        why = eng._preflight(price_cand, notional)
+        expect(results, "价差模式实时多头入场价差≤0：拒绝开仓",
+               "价差模式要求实时多头入场价差 > 0" in why, why)
+
+        # ---- 盘口深度：不足 / VWAP 冲击 / 查询异常 / 开关关闭 ----
+        tiny = 1e-6
+        clients["binance"].order_book = lambda symbol, limit=20: ([(1.0, tiny)], [(1.0, tiny)])
+        why = eng._preflight(cand, notional)
+        expect(results, "盘口深度不足（前 N 档吃不下整笔目标）：拒绝开仓",
+               "盘口深度不足" in why and "拒绝开仓" in why, why)
+
+        def _impact_book(symbol, limit=20):
+            return ([(0.999, notional * 2.0)],
+                    [(1.0, notional * 0.4), (1.02, notional * 0.8)])
+
+        clients["binance"].order_book = _impact_book
+        why = eng._preflight(cand, notional)
+        expect(results, "盘口 VWAP 冲击超上限：拒绝开仓",
+               "VWAP 冲击" in why and "120.00bps" in why and "上限" in why, why)
+
+        def _raise_book(symbol, limit=20):
+            raise RuntimeError("book timeout")
+
+        clients["binance"].order_book = _raise_book
+        why = eng._preflight(cand, notional)
+        expect(results, "盘口深度查询异常：fail-closed 拒绝开仓",
+               "盘口深度查询异常" in why and "fail-closed" in why, why)
+
+        clients["binance"].order_book = lambda symbol, limit=20: None
+        why = eng._preflight(cand, notional)
+        expect(results, "盘口深度不可用：fail-closed 拒绝开仓",
+               "盘口深度不可用" in why and "fail-closed" in why, why)
+        with settings_override(ENTRY_DEPTH_CHECK=False):
+            why = eng._preflight(cand, notional)
+        expect(results, "ENTRY_DEPTH_CHECK=false：跳过深度检查放行", why == "", why)
+
+        # 恢复纸面深度
+        clients["binance"].order_book = lambda symbol, limit=20: (
+            [(1.0 * (1.0 - i * 0.0005), 1e12) for i in range(max(1, int(limit)))],
+            [(1.0 * (1.0 + i * 0.0005), 1e12) for i in range(max(1, int(limit)))],
+        )
+
+        # ---- 黑名单：预检 + 候选过滤 ----
+        with settings_override(ENTRY_BLACKLIST_COINS=["a"]):
+            why = eng._preflight(cand, notional)
+            eligible = eng.policy.eligible_candidates([cand], [], store, clock.now())
+        expect(results, "币种黑名单：预检拒绝且候选列表过滤",
+               "黑名单" in why and eligible == [], f"{why} eligible={len(eligible)}")
+        with settings_override(ENTRY_BLACKLIST_SYMBOLS=["ausdt"]):
+            why = eng._preflight(cand, notional)
+            eligible = eng.policy.eligible_candidates([cand], [], store, clock.now())
+        expect(results, "合约黑名单：预检拒绝且候选列表过滤",
+               "黑名单" in why and eligible == [], f"{why} eligible={len(eligible)}")
+        eligible = eng.policy.eligible_candidates([cand], [], store, clock.now())
+        expect(results, "未命中黑名单：候选正常保留", len(eligible) == 1 and eligible[0].coin == "A")
+
+
+# ====================================================================== 3 分批执行器
+class _UncertainClient(PaperClient):
+    def __init__(self, name: str, *, raise_timeout: bool = False) -> None:
+        super().__init__(name, price=1.0, latency_ms=0.1, slippage_bps=0.0)
+        self.raise_timeout = raise_timeout
+        self.limit_cids: list[str] = []
+
+    def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
+        cid = client_order_id or make_client_order_id("unc")
+        self.limit_cids.append(cid)
+        if self.raise_timeout:
+            raise TimeoutError("simulated order timeout")
+        return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                           error="order timeout", client_order_id=cid, uncertain=True, ts=time.time())
+
+
+def scenario_scale_in_floor_uncertain(results: list[bool]) -> None:
+    print("\n优化 3：分批执行器绝对保本下限 + 下单结果不明（禁止重试/回撤）")
+    c_l = PaperClient("binance", price=1.0, latency_ms=0.1, slippage_bps=0.0)
+    c_s = PaperClient("bybit", price=1.0, latency_ms=0.1, slippage_bps=0.0)
+    ex = ScaledHedgeExecutor({"binance": c_l, "bybit": c_s}, batches=2, slip_tol_pct=0.3,
+                             batch_tol_bps=10.0, retries=0, pause_s=0.0, hard_limit=0.5,
+                             logger=lambda *_: None)
+    rep = ex.execute("A", "binance", "bybit", 100.0,
+                     symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                     price_map={"binance": 1.0, "bybit": 1.0}, min_spread_pct=0.1)
+    expect(results, "初始价差未高于绝对保本下限：REJECTED 且不发任何单",
+           rep.state == "REJECTED" and rep.floor_spread_pct == 0.1
+           and "绝对保本下限" in rep.detail and len(c_l.calls) == 0 and len(c_s.calls) == 0,
+           f"{rep.state} floor={rep.floor_spread_pct} detail={rep.detail}")
+
+    rep2 = ex.execute("A", "binance", "bybit", 100.0,
+                      symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                      price_map={"binance": 1.0, "bybit": 1.0}, min_spread_pct=-0.05)
+    expect(results, "绝对下限低于初始价差：floor=max(初始-容忍, 下限) 并正常分批成交",
+           rep2.state == HEDGED and abs((rep2.floor_spread_pct or 0.0) - (-0.05)) < 1e-9
+           and len(rep2.batches) == 2 and len(c_l.calls) == 2 and len(c_s.calls) == 2,
+           f"{rep2.state} floor={rep2.floor_spread_pct} batches={len(rep2.batches)}")
+
+    # ---- 结果不明：一腿返回 uncertain，一腿抛超时 → UNCERTAIN，只发 1 批，不重试不回撤 ----
+    u_l = _UncertainClient("binance")
+    u_s = _UncertainClient("bybit", raise_timeout=True)
+    ex_u = ScaledHedgeExecutor({"binance": u_l, "bybit": u_s}, batches=3, slip_tol_pct=0.3,
+                               batch_tol_bps=10.0, retries=2, pause_s=0.0, hard_limit=0.5,
+                               logger=lambda *_: None)
+    rep3 = ex_u.execute("A", "binance", "bybit", 100.0,
+                        symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                        price_map={"binance": 1.0, "bybit": 1.0})
+    expect(results, "下单结果不明：标记 UNCERTAIN/protected，禁止自动重试/回撤并提示人工核对",
+           rep3.state == UNCERTAIN and rep3.protected
+           and "禁止自动重试/回撤" in rep3.detail and "需人工核对" in rep3.detail,
+           f"{rep3.state} protected={rep3.protected} detail={rep3.detail}")
+    expect(results, "结果不明只执行首批、不重试不回撤、保留幂等单号",
+           len(rep3.batches) == 1 and rep3.batches[0].state == B_UNCERTAIN
+           and len(u_l.limit_cids) == 1 and len(u_s.limit_cids) == 1
+           and u_l.limit_cids[0] and u_s.limit_cids[0]
+           and len(u_l.calls) == 0 and len(u_s.calls) == 0,
+           f"batches={len(rep3.batches)} cids={u_l.limit_cids}/{u_s.limit_cids} "
+           f"unwind_calls={len(u_l.calls)}/{len(u_s.calls)}")
+
+
+# ====================================================================== 4 引擎停机告警
+def scenario_engine_open_alerts(results: list[bool]) -> None:
+    print("\n优化 4：引擎开仓 UNCERTAIN / NAKED 停机与 CRITICAL 告警")
+    with settings_override(**ENTRY_DEFAULTS), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        for state_name, key_name, word in (
+            (UNCERTAIN, "open-uncertain-A", "结果不明"),
+            (NAKED, "open-naked-A", "裸仓"),
+        ):
+            eng, src, clients, store, logs = build_engine(tmp, clock)
+            alerts = FakeAlerts()
+            eng.alerts = alerts
+            cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
+            stub = ScaleInReport(state=state_name, symbol="A", long_exchange="binance",
+                                 short_exchange="bybit", target_notional_usd=250.0,
+                                 detail=f"stub {word}")
+            eng.scaled.execute = lambda *a, **k: stub
+            report = eng._open(cand, clock.now())
+            match = [x for x in alerts.items if x[0] == key_name]
+            expect(results, f"开仓 {state_name}：引擎停机 + 不新增持仓 + 告警 {key_name} CRITICAL",
+                   report.state == state_name and store.halted
+                   and word in store.halt_reason and len(store.positions) == 0
+                   and len(match) == 1 and match[0][1] == "CRITICAL",
+                   f"halted={store.halted} reason={store.halt_reason} alerts={alerts.items}")
+
+
+# ====================================================================== 5 启动对账（直接）
+def scenario_reconcile_direct(results: list[bool]) -> None:
+    print("\n优化 5：启动强制对账（账本 vs 交易所实际持仓，只核对不自动改）")
+    with settings_override(RECONCILE_TOL_PCT=0.01), tempfile.TemporaryDirectory() as tmp:
+        store = StateStore(Path(tmp) / "state.json")
+        pos = make_position("A", "binance", "bybit", qty_long=100.0, qty_short=50.0)
+        store.add_position(pos)
+
+        b_ok = FakeLive("binance", {"AUSDT": 100.0})
+        s_ok = FakeLive("bybit", {"AUSDT": -50.0})
+        logs: list[str] = []
+        res = reconcile_state_on_startup(store, {"binance": b_ok, "bybit": s_ok}, log_fn=logs.append)
+        expect(results, "实际持仓与账本一致：通过并统计核对腿数",
+               res.ok and not res.skipped and res.checked_legs == 2
+               and res.checked_exchanges == ["binance", "bybit"] and not res.issues
+               and "一致" in res.summary() and any("启动对账通过" in x for x in logs),
+               res.summary())
+
+        b_near = FakeLive("binance", {"AUSDT": 100.005})
+        res_near = reconcile_state_on_startup(store, {"binance": b_near, "bybit": FakeLive("bybit", {"AUSDT": -50.0})})
+        expect(results, "0.01% 容差内微小数量差：通过（不误杀正常取整/费率残差）",
+               res_near.ok, res_near.summary())
+
+        b_bad = FakeLive("binance", {"AUSDT": 100.5})
+        res_bad = reconcile_state_on_startup(store, {"binance": b_bad, "bybit": FakeLive("bybit", {"AUSDT": -50.0})})
+        expect(results, "数量不一致：失败并报告交易所/差额/容差",
+               (not res_bad.ok) and any("持仓不一致" in x and "AUSDT" in x and "容差" in x
+                                        for x in res_bad.issues),
+               res_bad.summary())
+
+        b_orphan = FakeLive("binance", {"AUSDT": 100.0})
+        s_orphan = FakeLive("bybit", {"AUSDT": -50.0, "CUSDT": -5.0})
+        res_or = reconcile_state_on_startup(store, {"binance": b_orphan, "bybit": s_orphan})
+        expect(results, "交易所存在账本未记录的孤立持仓：失败并报告",
+               (not res_or.ok) and any("孤立持仓" in x and "CUSDT" in x for x in res_or.issues),
+               res_or.summary())
+
+        b_miss = FakeLive("binance", {})
+        res_miss = reconcile_state_on_startup(store, {"binance": b_miss, "bybit": FakeLive("bybit", {"AUSDT": -50.0})})
+        expect(results, "账本有仓但交易所实际无持仓（强平/人工平）：失败并报告",
+               (not res_miss.ok) and any("实际无持仓" in x and "AUSDT" in x for x in res_miss.issues),
+               res_miss.summary())
+
+        b_err = FakeLive("binance", error=RuntimeError("query timeout"))
+        res_err = reconcile_state_on_startup(store, {"binance": b_err, "bybit": FakeLive("bybit", {"AUSDT": -50.0})})
+        expect(results, "交易所持仓查询异常：fail-closed 失败",
+               (not res_err.ok) and any("查询异常" in x and "binance" in x for x in res_err.issues),
+               res_err.summary())
+
+        res_uns = reconcile_state_on_startup(store, {"binance": FakeLive("binance", {"AUSDT": 100.0}),
+                                                     "bybit": FakeLive("bybit", None)})
+        expect(results, "客户端不支持全量持仓查询（返回 None）：fail-closed 失败",
+               (not res_uns.ok) and any("不支持/无法获取全量持仓" in x for x in res_uns.issues),
+               res_uns.summary())
+
+        store2 = StateStore(Path(tmp) / "state2.json")
+        store2.add_position(make_position("B", "okx", "bybit", qty_long=10.0, qty_short=5.0,
+                                          long_symbol="B-USDT-SWAP", short_symbol="BUSDT"))
+        res_missing_client = reconcile_state_on_startup(
+            store2, {"binance": FakeLive("binance", {}), "bybit": FakeLive("bybit", {"BUSDT": -5.0})})
+        expect(results, "账本持仓所在交易所缺少真实客户端：fail-closed 失败",
+               (not res_missing_client.ok)
+               and any("okx" in x and "缺少真实客户端" in x for x in res_missing_client.issues),
+               res_missing_client.summary())
+
+        paper_clients = {"binance": PaperClient("binance", price=1.0),
+                         "bybit": PaperClient("bybit", price=1.0)}
+        res_paper = reconcile_state_on_startup(store, paper_clients)
+        expect(results, "纸面模式（无 live 客户端）：跳过对账且不报错",
+               res_paper.ok and res_paper.skipped and res_paper.checked_legs == 0
+               and not res_paper.issues and "跳过启动对账" in res_paper.summary(),
+               res_paper.summary())
+        expect(results, "对账只读：账本仓位与交易所持仓均未被自动修改",
+               len(store.positions) == 1 and store.positions[0].qty_long == 100.0
+               and b_bad.positions == {"AUSDT": 100.5} and s_orphan.positions == {"AUSDT": -50.0, "CUSDT": -5.0})
+
+
+# ====================================================================== 6 启动对账（main）
+def scenario_main_reconcile(results: list[bool]) -> None:
+    print("\n优化 6：main 启动强对账 —— --reconcile 仅复检、正常启动不一致 fail-closed 停机、纸面跳过")
+    saved_build = engine_mod.build_clients
+    saved_alert_cls = engine_mod.AlertManager
+
+    def _disabled_alert(**kw):
+        return AlertManager(webhook_url="", telegram_bot_token="", telegram_chat_id="",
+                            discord_webhook_url="", wecom_webhook_url="", log_fn=kw.get("log_fn"))
+
+    engine_mod.AlertManager = _disabled_alert
+    try:
+        with settings_override(DRY_RUN=True, SANDBOX=False), tempfile.TemporaryDirectory() as tmp:
+            # --reconcile：不一致返回 2，不改账本、不置 halted；一致返回 0
+            st_path = Path(tmp) / "reconcile_cli.json"
+            st = StateStore(st_path)
+            st.add_position(make_position("A", "binance", "bybit", qty_long=100.0, qty_short=50.0))
+            st.save()
+            fake_bad = {"binance": FakeLive("binance", {"AUSDT": 100.0}),
+                        "bybit": FakeLive("bybit", {"AUSDT": -60.0})}
+            engine_mod.build_clients = lambda: fake_bad
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = engine_mod.main(["--reconcile", "--state", str(st_path), "--no-log-file"])
+            out = buf.getvalue()
+            reloaded = StateStore(st_path)
+            expect(results, "--reconcile 不一致：退出码 2、只打印问题不改账本/不停机",
+                   rc == 2 and "对账未通过" in out and "持仓不一致" in out
+                   and not reloaded.halted and len(reloaded.positions) == 1
+                   and reloaded.positions[0].qty_long == 100.0,
+                   f"rc={rc} halted={reloaded.halted}")
+
+            engine_mod.build_clients = lambda: {
+                "binance": FakeLive("binance", {"AUSDT": 100.0}),
+                "bybit": FakeLive("bybit", {"AUSDT": -50.0}),
+            }
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = engine_mod.main(["--reconcile", "--state", str(st_path), "--no-log-file"])
+            out = buf.getvalue()
+            expect(results, "--reconcile 一致：退出码 0 且报告核对腿数",
+                   rc == 0 and "启动对账通过" in out and "核对 2 条腿" in out, out.strip()[-160:])
+
+            # 正常启动遇到不一致：fail-closed 停机并持久化，不进入交易
+            st_path2 = Path(tmp) / "startup_fail.json"
+            st2 = StateStore(st_path2)
+            st2.add_position(make_position("A", "binance", "bybit", qty_long=100.0, qty_short=50.0))
+            st2.save()
+            fake_bad2 = {"binance": FakeLive("binance", {"AUSDT": 100.0}),
+                         "bybit": FakeLive("bybit", {"AUSDT": -70.0})}
+            engine_mod.build_clients = lambda: fake_bad2
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = engine_mod.main(["--iterations", "1", "--state", str(st_path2), "--no-log-file"])
+            out = buf.getvalue()
+            reloaded2 = StateStore(st_path2)
+            expect(results, "正常启动对账失败：halted 持久化 + 日志提示人工核对（fail-closed）",
+                   rc == 0 and reloaded2.halted
+                   and "启动对账失败" in reloaded2.halt_reason
+                   and "持仓不一致" in reloaded2.halt_reason
+                   and "fail-closed" in reloaded2.halt_reason
+                   and "已停机" in out and len(reloaded2.positions) == 1
+                   and fake_bad2["binance"].calls >= 1 and fake_bad2["bybit"].calls >= 1,
+                   f"rc={rc} halted={reloaded2.halted} reason={reloaded2.halt_reason}")
+
+            # 纸面跳过启动对账（DRY_RUN=true）
+            engine_mod.build_clients = saved_build
+            st_path3 = Path(tmp) / "paper_skip.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = engine_mod.main(["--reconcile", "--state", str(st_path3), "--no-log-file"])
+            out = buf.getvalue()
+            expect(results, "DRY_RUN 纸面模式：--reconcile 跳过对账并正常退出 0",
+                   rc == 0 and "跳过启动对账" in out, out.strip()[-160:])
+    finally:
+        engine_mod.build_clients = saved_build
+        engine_mod.AlertManager = saved_alert_cls
+
+
+# ====================================================================== 7 单向告警
+def scenario_alerts(results: list[bool]) -> None:
+    print("\n优化 7：单向 Webhook 告警（未配置禁用 / 异步去重 / 脱敏日志 / 关闭）")
+    disabled = AlertManager(webhook_url="", telegram_bot_token="", telegram_chat_id="",
+                            discord_webhook_url="", wecom_webhook_url="")
+    expect(results, "未配置任何渠道：完全禁用（无线程、notify=False、describe 不泄露配置）",
+           not disabled.enabled and disabled._thread is None
+           and disabled.describe() == "告警：未配置（关闭）"
+           and disabled.notify("x") is False and disabled.flush() is True,
+           disabled.describe())
+    tg_only = AlertManager(webhook_url="", telegram_bot_token="secret-tok", telegram_chat_id="",
+                           discord_webhook_url="", wecom_webhook_url="")
+    expect(results, "Telegram 仅填 token 缺 chat_id：视为未配置且 describe 不出现 token",
+           not tg_only.enabled and "secret-tok" not in tg_only.describe() and "未配置" in tg_only.describe())
+    disabled.close()
+
+    clock = [100.0]
+    logs: list[str] = []
+    sent: list[tuple[str, dict, float]] = []
+
+    def fake_sender(url: str, payload: dict, timeout: float) -> None:
+        sent.append((url, payload, timeout))
+
+    mgr = AlertManager(
+        webhook_url="https://hook.example/abc",
+        telegram_bot_token="tg-secret",
+        telegram_chat_id="12345",
+        discord_webhook_url="https://discord.example/api/webhooks/d",
+        wecom_webhook_url="https://wecom.example/w",
+        timeout_s=1.25, dedup_s=60.0, sender=fake_sender, log_fn=logs.append,
+        now_fn=lambda: clock[0],
+    )
+    desc = mgr.describe()
+    ok = mgr.notify("紧急平仓 A", key="k1", level="CRITICAL")
+    flushed = mgr.flush(2.0)
+    expect(results, "四渠道配置：describe 仅列渠道名、notify 异步入队并全部发送",
+           mgr.enabled and desc == "告警：webhook/telegram/discord/wecom"
+           and "tg-secret" not in desc and "hook.example" not in desc
+           and ok and flushed and mgr.sent_count == 4 and len(sent) == 4,
+           f"enabled={mgr.enabled} desc={desc} sent={mgr.sent_count}")
+    by_url = {u: (p, t) for u, p, t in sent}
+    tg_p, tg_t = by_url["https://api.telegram.org/bottg-secret/sendMessage"]
+    hook_p, hook_t = by_url["https://hook.example/abc"]
+    disc_p, _ = by_url["https://discord.example/api/webhooks/d"]
+    wecom_p, _ = by_url["https://wecom.example/w"]
+    body_ok = all("[CEX套利][CRITICAL]" in str(p.get("text") or p.get("content") or
+                                               (p.get("text") or {}).get("content", ""))
+                  for p in (tg_p, hook_p, disc_p, wecom_p))
+    expect(results, "各渠道 payload 格式正确、文本含级别/内容、webhook 保留 key/ts/level",
+           body_ok and tg_p["chat_id"] == "12345" and tg_p["disable_web_page_preview"] is True
+           and "content" in disc_p and len(disc_p["content"]) <= 1900
+           and wecom_p.get("msgtype") == "text"
+           and "紧急平仓 A" in wecom_p["text"]["content"]
+           and hook_p["source"] == "cex-arb-hedge" and hook_p["level"] == "CRITICAL"
+           and hook_p["key"] == "k1" and hook_p["ts"] == 100.0
+           and all(abs(t - 1.25) < 1e-9 for t in (tg_t, hook_t)),
+           f"tg_chat={tg_p.get('chat_id')} hook_keys={sorted(hook_p.keys())}")
+    mgr.close(timeout=1.0)
+    expect(results, "close 后不再接收新告警", mgr.notify("after close", key="k2") is False)
+
+    # ---- 去重与 force ----
+    clock2 = [100.0]
+    sent2: list[tuple[str, dict, float]] = []
+    logs2: list[str] = []
+    dedup = AlertManager(
+        webhook_url="https://hook.example/dedup", telegram_bot_token="", telegram_chat_id="",
+        discord_webhook_url="", wecom_webhook_url="", timeout_s=1.0, dedup_s=60.0,
+        sender=lambda u, p, t: sent2.append((u, p, t)), log_fn=logs2.append,
+        now_fn=lambda: clock2[0],
+    )
+    ok1 = dedup.notify("same", key="same-key", level="WARN")
+    dedup.flush(1.0)
+    ok2 = dedup.notify("same", key="same-key", level="WARN")
+    clock2[0] = 130.0
+    ok3 = dedup.notify("same", key="same-key", level="WARN")
+    clock2[0] = 161.0
+    ok4 = dedup.notify("same", key="same-key", level="WARN")
+    dedup.flush(1.0)
+    clock2[0] = 162.0
+    ok5 = dedup.notify("same", key="same-key", level="WARN", force=True)
+    dedup.flush(1.0)
+    expect(results, "同 key 在去重窗口内丢弃；超过窗口可再发；force=True 绕过去重",
+           ok1 and not ok2 and not ok3 and ok4 and ok5
+           and dedup.dropped_count == 2 and dedup.sent_count == 3 and len(sent2) == 3,
+           f"ok={ok1,ok2,ok3,ok4,ok5} dropped={dedup.dropped_count} sent={dedup.sent_count}")
+    dedup.close(timeout=1.0)
+
+    # ---- 脱敏日志 ----
+    logs3: list[str] = []
+    bad_http = AlertManager(
+        webhook_url="https://hooks.example.invalid/secret-token-abc", telegram_bot_token="",
+        telegram_chat_id="", discord_webhook_url="", wecom_webhook_url="",
+        timeout_s=1.0, dedup_s=60.0,
+        sender=lambda u, p, t: (_ for _ in ()).throw(
+            RuntimeError("HTTP 502 https://hooks.example.invalid/secret-token-abc")),
+        log_fn=logs3.append,
+    )
+    bad_http.notify("fail http", key="e1", level="CRITICAL")
+    bad_http.flush(1.0)
+    joined3 = "\n".join(logs3)
+    expect(results, "HTTP 失败日志只保留状态码：不输出 URL/token",
+           bad_http.error_count == 1 and "告警发送失败[webhook]：HTTP 502" in joined3
+           and "secret-token-abc" not in joined3 and "hooks.example.invalid" not in joined3,
+           joined3)
+    bad_http.close(timeout=1.0)
+
+    logs4: list[str] = []
+    bad_generic = AlertManager(
+        webhook_url="https://hook.example/generic", telegram_bot_token="", telegram_chat_id="",
+        discord_webhook_url="", wecom_webhook_url="", timeout_s=1.0, dedup_s=60.0,
+        sender=lambda u, p, t: (_ for _ in ()).throw(ValueError("secret-value-xyz")),
+        log_fn=logs4.append,
+    )
+    bad_generic.notify("fail generic", key="e2", level="WARN")
+    bad_generic.flush(1.0)
+    joined4 = "\n".join(logs4)
+    expect(results, "其他异常日志只保留异常类型：不输出异常文本/敏感值",
+           bad_generic.error_count == 1 and "告警发送失败[webhook]：ValueError" in joined4
+           and "secret-value-xyz" not in joined4,
+           joined4)
+    bad_generic.close(timeout=1.0)
+
+
+# ====================================================================== 8 TTF 保护
+def scenario_ttf_guard(results: list[bool]) -> None:
+    print("\n优化 8：收益腿临近结算 TTF 保护（直接 + 引擎普通离场延后 + 紧急风控绕过）")
+    with settings_override(PROFIT_LEG_TTF_GUARD_S=0.0, EXIT_SETTLE_PRE_S=60.0,
+                           EXIT_SETTLE_POST_S=180.0):
+        pos = make_position("A", "binance", "bybit", qty_long=250.0, qty_short=250.0)
+        pos.notional_usd = 250.0
+        pos.last_long_rate_8h_pct = -1.0
+        pos.last_short_rate_8h_pct = 0.0
+        pos.next_funding_long_ts = BASE_T + 100.0
+        pos.next_funding_short_ts = 0.0
+        deferred, why, until = profit_leg_ttf_guard(pos, BASE_T, ttf_s=200.0, post_s=180.0)
+        expect(results, "多腿为收益腿且临近结算：延后普通离场，until=结算+post",
+               deferred and "收益腿" in why and "多腿 binance" in why
+               and "距结算 100s" in why and "保护窗口 200s" in why
+               and abs(until - (BASE_T + 280.0)) < 1e-6,
+               f"deferred={deferred} until-now={until - BASE_T:.0f} {why}")
+
+        pos.last_long_rate_8h_pct = 0.0
+        pos.last_short_rate_8h_pct = 1.0
+        pos.next_funding_long_ts = 0.0
+        pos.next_funding_short_ts = BASE_T + 150.0
+        deferred, why, until = profit_leg_ttf_guard(pos, BASE_T, ttf_s=200.0, post_s=180.0)
+        expect(results, "空腿为收益腿：识别空腿并延后到空腿结算+post",
+               deferred and "空腿 bybit" in why and "距结算 150s" in why
+               and abs(until - (BASE_T + 330.0)) < 1e-6,
+               f"deferred={deferred} until-now={until - BASE_T:.0f} {why}")
+
+        pos.last_long_rate_8h_pct = -1.0
+        pos.last_short_rate_8h_pct = 1.0
+        pos.next_funding_long_ts = BASE_T + 100.0
+        pos.next_funding_short_ts = BASE_T + 150.0
+        deferred, why, until = profit_leg_ttf_guard(pos, BASE_T, ttf_s=200.0, post_s=180.0)
+        expect(results, "两腿都是收益腿：取最晚结算时间 + post",
+               deferred and "多腿 binance" in why and "空腿 bybit" in why
+               and abs(until - (BASE_T + 330.0)) < 1e-6,
+               f"until-now={until - BASE_T:.0f} {why}")
+
+        pos.last_long_rate_8h_pct = -1.0
+        pos.last_short_rate_8h_pct = -0.98
+        pos.next_funding_long_ts = BASE_T + 100.0
+        pos.next_funding_short_ts = BASE_T + 100.0
+        deferred, why, _until = profit_leg_ttf_guard(pos, BASE_T, ttf_s=200.0, post_s=180.0)
+        expect(results, "同时结算净收入>0：只保护实际收款腿（不把付费腿算收益腿）",
+               deferred and "多腿 binance" in why and "空腿" not in why and "净收入预估 $+0.0500" in why,
+               why.replace("\n", " "))
+
+    with settings_override(PROFIT_LEG_TTF_GUARD_S=0.0):
+        pos = make_position("A", "binance", "bybit", qty_long=250.0, qty_short=250.0)
+        pos.notional_usd = 250.0
+        pos.next_funding_long_ts = BASE_T + 100.0
+        pos.next_funding_short_ts = BASE_T + 100.0
+        pos.last_long_rate_8h_pct = -1.0
+        pos.last_short_rate_8h_pct = 0.0
+        cases = [
+            ("保护窗口外（ttf=50s，距结算 100s）", profit_leg_ttf_guard(pos, BASE_T, ttf_s=50.0, post_s=180.0)),
+            ("保护窗口=0（关闭）", profit_leg_ttf_guard(pos, BASE_T, ttf_s=0.0, post_s=180.0)),
+        ]
+        pos2 = make_position("A", "binance", "bybit", qty_long=250.0, qty_short=250.0)
+        pos2.notional_usd = 250.0
+        pos2.last_long_rate_8h_pct = 1.0
+        pos2.last_short_rate_8h_pct = 0.5
+        pos2.next_funding_long_ts = BASE_T + 100.0
+        pos2.next_funding_short_ts = BASE_T + 100.0
+        cases.append(("下一笔资费净收入≤0（付费腿更贵）",
+                      profit_leg_ttf_guard(pos2, BASE_T, ttf_s=200.0, post_s=180.0)))
+        pos3 = make_position("A", "binance", "bybit", qty_long=250.0, qty_short=250.0)
+        pos3.notional_usd = 250.0
+        pos3.last_long_rate_8h_pct = -1.0
+        pos3.next_funding_long_ts = 0.0
+        cases.append(("缺少收益腿结算时间戳",
+                      profit_leg_ttf_guard(pos3, BASE_T, ttf_s=200.0, post_s=180.0)))
+        expect(results, "窗口外/关闭/净收入≤0/缺时间戳：不延后离场",
+               all((not d) and w == "" and u == 0.0 for _name, (d, w, u) in cases),
+               "; ".join(f"{n}:{d}" for n, (d, _w, _u) in cases))
+
+        pos4 = make_position("A", "binance", "bybit", qty_long=250.0, qty_short=250.0,
+                             funding_interval_long_h=1.0)
+        pos4.notional_usd = 250.0
+        pos4.last_long_rate_8h_pct = -1.0
+        pos4.last_short_rate_8h_pct = 0.0
+        # 时间戳已过期（now-3500s），按 1h 周期滚动到下一结算 now+100s
+        pos4.next_funding_long_ts = BASE_T - 3500.0
+        deferred, why, until = profit_leg_ttf_guard(pos4, BASE_T, ttf_s=200.0, post_s=180.0)
+        expect(results, "过期结算时间戳按周期滚动到下一次结算再判断",
+               deferred and "距结算 100s" in why and abs(until - (BASE_T + 280.0)) < 1e-6,
+               f"deferred={deferred} {why}")
+
+    # ---- 引擎集成：普通 CLOSE 延后；紧急风控绕过 TTF ----
+    with settings_override(**{**ENTRY_DEFAULTS, "PROFIT_LEG_TTF_GUARD_S": 200.0,
+                              "EXIT_SETTLE_PRE_S": 60.0, "EXIT_SETTLE_POST_S": 180.0}), \
+            tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        out = eng.run_once()
+        pos = store.positions[0] if store.positions else None
+        expect(results, "TTF 集成前置：A 正常开仓", bool(out["reports"]) and pos is not None)
+
+        src.opps = []
+        next_ts = BASE_T + 220.0
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0, 1.0, 8.0, next_ts),
+                                             ("bybit", -0.98, 1.0, 1.0, 8.0, next_ts)])]}
+        clock.advance(60.0)
+        out1 = eng.run_once()
+        pos = store.positions[0]
+        expect(results, "TTF 集成：低 APR 第 1 轮确认 HOLD，不提前平仓",
+               out1["actions"][0].type == "HOLD" and pos.low_apr_streak == 1
+               and len(store.positions) == 1 and pos.next_funding_long_ts == next_ts,
+               f"{out1['actions'][0].type} {out1['actions'][0].reason}")
+
+        clock.advance(60.0)  # now = BASE_T+120，距结算 100s，TTF 窗口 200s
+        logs.clear()
+        out2 = eng.run_once()
+        act2 = out2["actions"][0]
+        deferred_logs = [l for l in logs if "离场保护" in l]
+        expect(results, "TTF 集成：应 CLOSE 但落在收益腿保护窗口 → 普通离场延后、持仓保留、不发平仓单",
+               act2.type == "CLOSE" and out2["reports"] == []
+               and len(store.positions) == 1 and len(store.trades) == 0
+               and any("收益腿" in l and "多腿 binance" in l and "普通/轮换离场延后" in l
+                       for l in deferred_logs),
+               f"{act2.type} deferred={deferred_logs[:1]}")
+
+        alerts = FakeAlerts()
+        eng.alerts = alerts
+        clients["bybit"].positions[pos.short_symbol] = 0.0   # 模拟空腿被强平/ADL
+        eng.run_guard_once()
+        expect(results, "TTF 保护期间紧急风控仍立即双腿市价平仓并触发 CRITICAL 告警（不受 TTF 限制）",
+               len(store.positions) == 0 and len(store.trades) == 1
+               and is_flat(clients)
+               and any(k == "emergency-A" and lvl == "CRITICAL" for k, lvl, _t in alerts.items),
+               f"pos={len(store.positions)} trades={len(store.trades)} alerts={[(k, l) for k, l, _ in alerts.items]}")
+
+
+# ====================================================================== 8.5 旧状态结算时间迁移
+def scenario_legacy_settlement_infer(results: list[bool]) -> None:
+    print("\n优化 8.5：旧版状态缺少 next_funding_* 时，刷新能补认开仓后已发生的结算")
+    with tempfile.TemporaryDirectory() as tmp, settings_override(
+            ENTRY_BLACKLIST_COINS=[], ENTRY_BLACKLIST_SYMBOLS=[], EXIT_SETTLE_PRE_S=60.0,
+            EXIT_SETTLE_POST_S=180.0):
+        entry = BASE_T + 26 * 60.0          # 基准小时 +26m 开仓
+        clock = Clock(entry + 9 * 60.0)     # +35m：尚未到下一个整点结算
+        eng, src, clients, store, _logs = build_engine(tmp, clock)
+        pos = make_position("GALA", "binance", "bybit", qty_long=250.0, qty_short=250.0,
+                            entry_ts=entry,
+                            entry_price_long=0.001002, entry_price_short=0.0009914,
+                            entry_price_gap_pct=-1.0579,
+                            funding_interval_long_h=8.0, funding_interval_short_h=8.0,
+                            next_funding_long_ts=0.0, next_funding_short_ts=0.0,
+                            last_settlement_long_ts=0.0, last_settlement_short_ts=0.0,
+                            last_long_rate_8h_pct=None, last_short_rate_8h_pct=None)
+        pos.notional_usd = 250.0
+        store.positions = [pos]
+
+        # 结算前刷新：反推的上一周期早于 entry_ts，不能误记为已结算
+        src.quotes = {"GALA": [make_quote("GALA", [("binance", -1.0, 1.0, 1.0, 8.0, BASE_T + 2 * 3600.0),
+                                                   ("bybit", 0.0, 1.0, 1.0, 1.0, BASE_T + 3600.0)])]}
+        eng._refresh_positions(clock.now())
+        expect(results, "结算前刷新旧状态：不误记已结算，仍等待结算",
+               pos.last_settlement_long_ts == 0.0 and pos.last_settlement_short_ts == 0.0
+               and not funding_both_legs_settled(pos),
+               f"last={pos.last_settlement_long_ts}/{pos.last_settlement_short_ts} "
+               f"next={pos.next_funding_long_ts}/{pos.next_funding_short_ts}")
+
+        # 结算后重启：旧状态仍为 next=0，且空腿周期已由 8h 变为 1h
+        pos.next_funding_long_ts = 0.0
+        pos.next_funding_short_ts = 0.0
+        pos.funding_interval_short_h = 8.0
+        pos.last_settlement_long_ts = 0.0
+        pos.last_settlement_short_ts = 0.0
+        now1 = BASE_T + 2 * 3600.0 + 65 * 60.0   # 结算后 65 分钟
+        src.quotes = {"GALA": [make_quote("GALA", [("binance", -1.0, 1.0, 1.0, 8.0, BASE_T + 10 * 3600.0),
+                                                   ("bybit", 0.0, 1.0, 1.0, 1.0, BASE_T + 4 * 3600.0)])]}
+        eng._refresh_positions(now1)
+        expect(results, "结算后重启旧状态：按当前周期反推 08:00 多腿与 09:00 空腿已结算，并记录周期变化",
+               abs(pos.last_settlement_long_ts - (BASE_T + 2 * 3600.0)) < 1e-6
+               and abs(pos.last_settlement_short_ts - (BASE_T + 3 * 3600.0)) < 1e-6
+               and pos.next_funding_long_ts == BASE_T + 10 * 3600.0
+               and pos.next_funding_short_ts == BASE_T + 4 * 3600.0
+               and pos.funding_interval_short_h == 1.0 and pos.interval_changed_ts > 0,
+               f"last={pos.last_settlement_long_ts}/{pos.last_settlement_short_ts} "
+               f"next={pos.next_funding_long_ts}/{pos.next_funding_short_ts} iv={pos.funding_interval_long_h}/"
+               f"{pos.funding_interval_short_h}")
+
+        # 补认结算后：当前时薪约 $0.3125/h，更优候选约 $0.47/h → 应 ROTATE 而非继续等 16:00
+        cand = make_opp("DIA", "binance", -3.3, "bybit", -1.6, price=1.0, price_gap=-0.3)
+        actions = eng.policy.decide(positions=[pos], opps=[cand], store=store, now=now1)
+        act = actions[0]
+        expect(results, "旧状态补认结算后可立即比较时薪：更优候选 → ROTATE（不再空等下一 8h 结算）",
+               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "DIA"
+               and act.current_hourly_usd is not None and act.current_hourly_usd > 0.3
+               and act.best_hourly_usd is not None and act.best_hourly_usd > act.current_hourly_usd,
+               f"{act.type} {act.reason}")
+
+
+# ====================================================================== 9 客户端幂等/超时/结果不明
+def _okx_client():
+    c = FakeOkx("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
+    c._pos_mode = "net_mode"
+    return c
+
+
+class FakeBinance(BinanceClient):
+    def _sync_time(self) -> None:
+        self._offset = 0.0
+
+    def __init__(self, *args, **kwargs):
+        self.reqs = []
+        super().__init__(*args, **kwargs)
+
+    def _request(self, method, path, params, signed, timeout=None):
+        self.reqs.append({"method": method, "path": path, "params": dict(params),
+                          "signed": signed, "timeout": timeout})
+        return self.handler(method, path, params, signed, timeout)
+
+
+class FakeBybit(BybitClient):
+    def _sync_time(self) -> None:
+        self._offset = 0.0
+
+    def __init__(self, *args, **kwargs):
+        self.calls = []
+        super().__init__(*args, **kwargs)
+
+    def _call(self, method, path, params=None, timeout=None):
+        self.calls.append({"method": method, "path": path, "params": dict(params or {}),
+                           "timeout": timeout})
+        return self.handler(method, path, params or {}, timeout)
+
+
+class _FakeReq:
+    def __init__(self, *args, **kwargs):
+        self.reqs = []
+        super().__init__(*args, **kwargs)
+
+    def _request(self, method, path, query=None, body=None, signed=False, timeout=None):
+        self.reqs.append({"method": method, "path": path, "query": dict(query or {}),
+                          "body": dict(body) if isinstance(body, dict) else body,
+                          "signed": signed, "timeout": timeout})
+        return self.handler(method, path, query, body, signed, timeout)
+
+
+class FakeGate(_FakeReq, GateClient):
+    pass
+
+
+class FakeBitget(_FakeReq, BitgetClient):
+    pass
+
+
+class FakeOkx(_FakeReq, OkxClient):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pos_mode = "net_mode"
+
+
+def scenario_client_orders(results: list[bool]) -> None:
+    print("\n优化 9：五所客户端 clientOrderId 幂等单号 / 下单-查询分离超时 / 结果不明语义")
+    # 单号与异常分类
+    cid_a = make_client_order_id("L00!")
+    cid_b = make_client_order_id("L00")
+    expect(results, "make_client_order_id：字母数字、≤24 字符、标签清洗、生成的单号不重复",
+           cid_a.isalnum() and len(cid_a) <= 24 and cid_a.startswith("l00")
+           and cid_b.startswith("l00") and cid_a != cid_b
+           and make_client_order_id("$$").startswith("arb"),
+           f"{cid_a} / {cid_b}")
+    classify = [
+        (TimeoutError("t"), True),
+        (ConnectionError("c"), True),
+        (requests.exceptions.Timeout("t"), True),
+        (requests.exceptions.ConnectionError("c"), True),
+        (requests.exceptions.ChunkedEncodingError("x"), True),
+        (LiveClientUnavailable("binance /fapi/v1/order HTTP 503: down"), True),
+        (LiveClientUnavailable("binance /fapi/v1/order 非 JSON 响应: <html>"), True),
+        (LiveClientUnavailable("binance /fapi/v1/order HTTP 400: bad"), False),
+        (ValueError("bad request"), False),
+    ]
+    bad_cls = [(type(e).__name__, str(e), exp, is_uncertain_error(e))
+               for e, exp in classify if is_uncertain_error(e) is not exp]
+    expect(results, "is_uncertain_error：超时/断连/5xx/非JSON=结果不明；明确 4xx/普通异常=确定失败",
+           not bad_cls, str(bad_cls))
+
+    # ---- Binance ----
+    b = FakeBinance("key", "secret", timeout=9.0, order_timeout=2.5)
+    b.handler = lambda method, path, params, signed, timeout: {
+        "orderId": 11, "symbol": params["symbol"], "executedQty": "2.5",
+        "avgPrice": "1.2", "status": "FILLED",
+    }
+    r = b.place_ioc_limit("AUSDT", BUY, 2.5, 1.2, client_order_id="bin_limit")
+    rq = b.reqs[-1]
+    expect(results, "Binance 限价 IOC：带 newClientOrderId + 使用下单短超时，回填 cid/成交量",
+           r.ok and r.filled_qty == 2.5 and r.avg_price == 1.2 and r.client_order_id == "bin_limit"
+           and not r.uncertain and rq["params"].get("newClientOrderId") == "bin_limit"
+           and rq["params"].get("timeInForce") == "IOC" and rq["timeout"] == 2.5,
+           f"ok={r.ok} cid={r.client_order_id} timeout={rq['timeout']}")
+    r2 = b.place_ioc_market("AUSDT", SELL, 1.0, client_order_id="bin_mkt")
+    expect(results, "Binance 市价单同样带 newClientOrderId 与下单短超时",
+           r2.ok and b.reqs[-1]["params"].get("newClientOrderId") == "bin_mkt"
+           and b.reqs[-1]["timeout"] == 2.5, str(b.reqs[-1]["params"]))
+    b.handler = lambda *a: (_ for _ in ()).throw(requests.exceptions.Timeout("read timeout"))
+    rt = b.place_ioc_market("AUSDT", BUY, 1.0, client_order_id="bin_timeout")
+    b.handler = lambda *a: (_ for _ in ()).throw(
+        LiveClientUnavailable("binance /fapi/v1/order HTTP 400: invalid qty"))
+    rj = b.place_ioc_market("AUSDT", BUY, 1.0, client_order_id="bin_reject")
+    b.handler = lambda *a: (_ for _ in ()).throw(
+        LiveClientUnavailable("binance /fapi/v1/order 非 JSON 响应: <html>"))
+    rnj = b.place_ioc_market("AUSDT", BUY, 1.0, client_order_id="bin_nonjson")
+    expect(results, "Binance 异常：超时/非JSON=uncertain，明确 4xx=确定失败，均保留 cid",
+           rt.uncertain and not rt.ok and rt.client_order_id == "bin_timeout"
+           and (not rj.uncertain) and rj.client_order_id == "bin_reject"
+           and rnj.uncertain and rnj.client_order_id == "bin_nonjson",
+           f"timeout={rt.uncertain} reject={rj.uncertain} nonjson={rnj.uncertain}")
+
+    # ---- Bybit ----
+    by = FakeBybit("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def by_handler(method, path, params, timeout):
+        if path == "/v5/order/create":
+            return {"orderId": "by-ord-1"}
+        if path == "/v5/order/realtime":
+            return {"list": [{"cumExecQty": "3", "avgPrice": "2.0", "orderStatus": "Filled"}]}
+        raise AssertionError(path)
+
+    by.handler = by_handler
+    r = by.place_ioc_limit("AUSDT", BUY, 3.0, 2.0, client_order_id="by_limit")
+    post_call = by.calls[0]
+    detail_call = by.calls[1]
+    expect(results, "Bybit 限价 IOC：orderLinkId/Limit/Ioc/price + 下单短超时，回查用默认查询超时",
+           r.ok and r.filled_qty == 3.0 and r.avg_price == 2.0 and r.order_id == "by-ord-1"
+           and r.client_order_id == "by_limit" and not r.uncertain
+           and post_call["path"] == "/v5/order/create"
+           and post_call["params"].get("orderLinkId") == "by_limit"
+           and post_call["params"].get("orderType") == "Limit"
+           and post_call["params"].get("timeInForce") == "Ioc"
+           and post_call["params"].get("price") == "2" and post_call["timeout"] == 2.5
+           and detail_call["path"] == "/v5/order/realtime" and detail_call["timeout"] is None,
+           f"ok={r.ok} cid={r.client_order_id} post_timeout={post_call['timeout']} "
+           f"detail_timeout={detail_call['timeout']}")
+    r_mkt = by.place_ioc_market("AUSDT", SELL, 1.0, client_order_id="by_mkt")
+    expect(results, "Bybit 市价单同样带 orderLinkId/下单短超时",
+           r_mkt.ok and by.calls[2]["params"].get("orderLinkId") == "by_mkt"
+           and by.calls[2]["timeout"] == 2.5, str(by.calls[2]))
+
+    by.calls.clear()
+    by.handler = lambda method, path, params, timeout: (_ for _ in ()).throw(
+        requests.exceptions.Timeout("post timeout"))
+    rt = by.place_ioc_limit("AUSDT", BUY, 1.0, 2.0, client_order_id="by_timeout")
+    by.handler = lambda method, path, params, timeout: (
+        {"orderId": "by-ord-2"} if path == "/v5/order/create" else
+        (_ for _ in ()).throw(TimeoutError("detail timeout")))
+    rd = by.place_ioc_limit("AUSDT", BUY, 1.0, 2.0, client_order_id="by_detail_fail")
+    by.handler = lambda method, path, params, timeout: (_ for _ in ()).throw(
+        LiveClientUnavailable("bybit /v5/order/create HTTP 400: bad"))
+    rj = by.place_ioc_limit("AUSDT", BUY, 1.0, 2.0, client_order_id="by_reject")
+    expect(results, "Bybit 异常：POST 超时=uncertain；已提交但回查失败=uncertain+orderId；明确 4xx=失败",
+           rt.uncertain and rt.client_order_id == "by_timeout"
+           and rd.uncertain and rd.order_id == "by-ord-2" and rd.client_order_id == "by_detail_fail"
+           and "订单已提交但回查失败" in rd.error
+           and (not rj.uncertain) and rj.client_order_id == "by_reject",
+           f"timeout={rt.uncertain} detail={rd.uncertain} reject={rj.uncertain}")
+
+    # ---- Gate ----
+    gt = FakeGate("key", "secret", timeout=9.0, order_timeout=2.5)
+    gt.handler = lambda method, path, query, body, signed, timeout: {
+        "id": "gt-ord-1", "size": 4, "left": 0, "fill_price": "2.5", "status": "finished",
+    }
+    r = gt.place_ioc_limit("A_USDT", BUY, 4.0, 2.5, client_order_id="gate_limit")
+    rq = gt.reqs[-1]
+    expect(results, "Gate 限价 IOC：body.text=t-<cid> + 下单短超时，回填 cid/成交量",
+           r.ok and r.filled_qty == 4.0 and r.avg_price == 2.5 and r.order_id == "gt-ord-1"
+           and r.client_order_id == "gate_limit" and not r.uncertain
+           and rq["body"].get("text") == "t-gate_limit" and rq["body"].get("tif") == "ioc"
+           and rq["timeout"] == 2.5,
+           f"ok={r.ok} cid={r.client_order_id} text={rq['body'].get('text')} timeout={rq['timeout']}")
+    r_mkt = gt.place_ioc_market("A_USDT", SELL, 4.0, client_order_id="gate_mkt")
+    expect(results, "Gate 市价单同样带 text 幂等单号与下单短超时",
+           r_mkt.ok and gt.reqs[-1]["body"].get("text") == "t-gate_mkt"
+           and gt.reqs[-1]["body"].get("price") == "0" and gt.reqs[-1]["timeout"] == 2.5,
+           str(gt.reqs[-1]["body"]))
+    gt.handler = lambda *a: (_ for _ in ()).throw(TimeoutError("gate timeout"))
+    rt = gt.place_ioc_limit("A_USDT", BUY, 1.0, 2.0, client_order_id="gate_timeout")
+    gt.handler = lambda *a: (_ for _ in ()).throw(
+        LiveClientUnavailable("gate /api/v4/futures/usdt/orders HTTP 400: bad"))
+    rj = gt.place_ioc_limit("A_USDT", BUY, 1.0, 2.0, client_order_id="gate_reject")
+    expect(results, "Gate 异常：超时=uncertain，明确 4xx=确定失败，均保留 cid",
+           rt.uncertain and rt.client_order_id == "gate_timeout"
+           and (not rj.uncertain) and rj.client_order_id == "gate_reject",
+           f"timeout={rt.uncertain} reject={rj.uncertain}")
+
+    # ---- Bitget ----
+    bg = FakeBitget("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
+
+    def bg_handler(method, path, query, body, signed, timeout):
+        if path == "/api/v3/trade/place-order":
+            return {"orderId": "bg-ord-1"}
+        if path == "/api/v3/trade/order-info":
+            return {"cumExecQty": "4", "avgPrice": "3.0", "orderStatus": "filled"}
+        raise AssertionError(path)
+
+    bg.handler = bg_handler
+    r = bg.place_ioc_limit("AUSDT", BUY, 4.0, 3.0, client_order_id="bg_limit")
+    post_call, detail_call = bg.reqs[0], bg.reqs[1]
+    expect(results, "Bitget 限价 IOC：clientOid + 下单短超时，回查用默认查询超时",
+           r.ok and r.filled_qty == 4.0 and r.avg_price == 3.0 and r.order_id == "bg-ord-1"
+           and r.client_order_id == "bg_limit" and not r.uncertain
+           and post_call["body"].get("clientOid") == "bg_limit"
+           and post_call["body"].get("orderType") == "limit"
+           and post_call["body"].get("timeInForce") == "ioc"
+           and post_call["timeout"] == 2.5
+           and detail_call["path"] == "/api/v3/trade/order-info" and detail_call["timeout"] is None,
+           f"ok={r.ok} cid={r.client_order_id} post_timeout={post_call['timeout']} "
+           f"detail_timeout={detail_call['timeout']}")
+    r_mkt = bg.place_ioc_market("AUSDT", SELL, 1.0, client_order_id="bg_mkt")
+    expect(results, "Bitget 市价单同样带 clientOid/下单短超时",
+           r_mkt.ok and bg.reqs[2]["body"].get("clientOid") == "bg_mkt"
+           and bg.reqs[2]["body"].get("orderType") == "market"
+           and bg.reqs[2]["timeout"] == 2.5, str(bg.reqs[2]["body"]))
+
+    bg.reqs.clear()
+    bg.handler = lambda *a: (_ for _ in ()).throw(requests.exceptions.Timeout("bg timeout"))
+    rt = bg.place_ioc_market("AUSDT", BUY, 1.0, client_order_id="bg_timeout")
+    bg.handler = lambda method, path, query, body, signed, timeout: (
+        {"orderId": "bg-ord-2"} if path == "/api/v3/trade/place-order" else
+        (_ for _ in ()).throw(TimeoutError("detail timeout")))
+    rd = bg.place_ioc_market("AUSDT", BUY, 1.0, client_order_id="bg_detail_fail")
+    bg.handler = lambda *a: (_ for _ in ()).throw(
+        LiveClientUnavailable("bitget /api/v3/trade/place-order HTTP 400: bad"))
+    rj = bg.place_ioc_market("AUSDT", BUY, 1.0, client_order_id="bg_reject")
+    expect(results, "Bitget 异常：POST 超时=uncertain；回查失败=uncertain+orderId；明确 4xx=失败",
+           rt.uncertain and rt.client_order_id == "bg_timeout"
+           and rd.uncertain and rd.order_id == "bg-ord-2" and rd.client_order_id == "bg_detail_fail"
+           and "订单已提交但回查失败" in rd.error
+           and (not rj.uncertain) and rj.client_order_id == "bg_reject",
+           f"timeout={rt.uncertain} detail={rd.uncertain} reject={rj.uncertain}")
+
+    # ---- OKX ----
+    ox = _okx_client()
+    ox.handler = lambda method, path, query, body, signed, timeout: (
+        [{"ordId": "ok-ord-1", "sCode": "0", "sMsg": ""}] if path == "/api/v5/trade/order"
+        and method == "POST" else
+        [{"accFillSz": "6", "avgPx": "2.5", "state": "filled"}])
+    r = ox.place_ioc_limit("A-USDT-SWAP", BUY, 6.0, 2.5, client_order_id="ok_limit")
+    post_call, detail_call = ox.reqs[0], ox.reqs[1]
+    expect(results, "OKX 限价 IOC：clOrdId + 下单短超时，回查用默认查询超时",
+           r.ok and r.filled_qty == 6.0 and r.avg_price == 2.5 and r.order_id == "ok-ord-1"
+           and r.client_order_id == "ok_limit" and not r.uncertain
+           and post_call["body"].get("clOrdId") == "ok_limit"
+           and post_call["body"].get("ordType") == "ioc"
+           and post_call["timeout"] == 2.5
+           and detail_call["path"] == "/api/v5/trade/order" and detail_call["timeout"] is None,
+           f"ok={r.ok} cid={r.client_order_id} post_timeout={post_call['timeout']} "
+           f"detail_timeout={detail_call['timeout']}")
+    r_mkt = ox.place_ioc_market("A-USDT-SWAP", SELL, 1.0, client_order_id="ok_mkt")
+    expect(results, "OKX 市价单同样带 clOrdId/下单短超时",
+           r_mkt.ok and ox.reqs[2]["body"].get("clOrdId") == "ok_mkt"
+           and ox.reqs[2]["body"].get("ordType") == "market"
+           and ox.reqs[2]["timeout"] == 2.5, str(ox.reqs[2]["body"]))
+
+    ox.reqs.clear()
+    ox.handler = lambda *a: (_ for _ in ()).throw(requests.exceptions.Timeout("okx timeout"))
+    rt = ox.place_ioc_market("A-USDT-SWAP", BUY, 1.0, client_order_id="ok_timeout")
+    ox.handler = lambda method, path, query, body, signed, timeout: (
+        [{"ordId": "ok-ord-2", "sCode": "0"}] if method == "POST" else
+        (_ for _ in ()).throw(TimeoutError("detail timeout")))
+    rd = ox.place_ioc_market("A-USDT-SWAP", BUY, 1.0, client_order_id="ok_detail_fail")
+    ox.handler = lambda method, path, query, body, signed, timeout: (
+        [{"sCode": "51008", "sMsg": "insufficient margin"}] if method == "POST" else
+        (_ for _ in ()).throw(AssertionError("should not query detail after sCode reject")))
+    rj = ox.place_ioc_market("A-USDT-SWAP", BUY, 1.0, client_order_id="ok_reject")
+    expect(results, "OKX 异常：POST 超时=uncertain；回查失败=uncertain；sCode 明确拒单=确定失败",
+           rt.uncertain and rt.client_order_id == "ok_timeout"
+           and rd.uncertain and rd.order_id == "ok-ord-2" and rd.client_order_id == "ok_detail_fail"
+           and "订单已提交但回查失败" in rd.error
+           and (not rj.uncertain) and rj.client_order_id == "ok_reject"
+           and "51008" in rj.error,
+           f"timeout={rt.uncertain} detail={rd.uncertain} reject={rj.uncertain} err={rj.error}")
+
+
+def scenario_client_books_positions(results: list[bool]) -> None:
+    print("\n优化 10：五所客户端全量持仓 open_positions 与深度盘口 order_book（对账/深度检查数据源）")
+    b = FakeBinance("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def b_handler(method, path, params, signed, timeout):
+        if path == "/fapi/v2/positionRisk":
+            return [{"symbol": "AUSDT", "positionAmt": "10"},
+                    {"symbol": "AUSDT", "positionAmt": "-2.5"},
+                    {"symbol": "BUSDT", "positionAmt": "0"}]
+        if path == "/fapi/v1/depth":
+            return {"bids": [["1.0", "5"], ["0", "1"]], "asks": [["1.1", "3"]]}
+        raise AssertionError(path)
+
+    b.handler = b_handler
+    b_pos = b.open_positions()
+    b_book = b.order_book("AUSDT", limit=15)
+    expect(results, "Binance open_positions 聚合带符号净张数；order_book 过滤无效档位",
+           b_pos == {"AUSDT": 7.5} and b_book == ([(1.0, 5.0)], [(1.1, 3.0)])
+           and b.reqs[-1]["params"].get("limit") == 15,
+           f"pos={b_pos} book={b_book}")
+    b.handler = lambda *a: (_ for _ in ()).throw(RuntimeError("net down"))
+    expect(results, "Binance 持仓/盘口接口异常：返回 None（由上层 fail-closed）",
+           b.open_positions() is None and b.order_book("AUSDT") is None)
+
+    by = FakeBybit("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def by_handler2(method, path, params, timeout):
+        if path == "/v5/position/list":
+            return {"list": [
+                {"symbol": "AUSDT", "size": "10", "side": "Buy"},
+                {"symbol": "BUSDT", "size": "4", "side": "Sell"},
+                {"symbol": "CUSDT", "size": "3", "posSide": "short"},
+            ]}
+        if path == "/v5/market/orderbook":
+            return {"b": [["1.0", "5"]], "a": [["1.1", "3"]]}
+        raise AssertionError(path)
+
+    by.handler = by_handler2
+    by_pos = by.open_positions()
+    by_book = by.order_book("AUSDT", limit=15)
+    pos_req = next(x for x in by.calls if x["path"] == "/v5/position/list")
+    expect(results, "Bybit open_positions 处理 Buy/Sell 与 posSide；order_book 解析 b/a",
+           by_pos == {"AUSDT": 10.0, "BUSDT": -4.0, "CUSDT": -3.0}
+           and by_book == ([(1.0, 5.0)], [(1.1, 3.0)])
+           and pos_req["params"].get("settleCoin") == "USDT" and pos_req["params"].get("limit") == 200,
+           f"pos={by_pos} book={by_book}")
+    by.handler = lambda *a: (_ for _ in ()).throw(RuntimeError("net down"))
+    expect(results, "Bybit 持仓/盘口接口异常：返回 None",
+           by.open_positions() is None and by.order_book("AUSDT") is None)
+
+    gt = FakeGate("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def gt_handler(method, path, query, body, signed, timeout):
+        if path.endswith("/positions"):
+            return {"positions": [{"contract": "A_USDT", "size": 5},
+                                  {"contract": "B_USDT", "size": -2},
+                                  {"contract": "C_USDT", "size": 0}]}
+        if path.endswith("/order_book"):
+            return {"bids": [{"p": "1.0", "s": "5"}], "asks": [[1.1, 3]]}
+        raise AssertionError(path)
+
+    gt.handler = gt_handler
+    gt_pos = gt.open_positions()
+    gt_book = gt.order_book("A_USDT", limit=15)
+    expect(results, "Gate open_positions 解析 positions 字典；order_book 兼容 dict/list 档位",
+           gt_pos == {"A_USDT": 5.0, "B_USDT": -2.0}
+           and gt_book == ([(1.0, 5.0)], [(1.1, 3.0)]), f"pos={gt_pos} book={gt_book}")
+    gt.handler = lambda *a: (_ for _ in ()).throw(RuntimeError("net down"))
+    expect(results, "Gate 持仓/盘口接口异常：返回 None",
+           gt.open_positions() is None and gt.order_book("A_USDT") is None)
+
+    bg = FakeBitget("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
+
+    def bg_handler2(method, path, query, body, signed, timeout):
+        if path == "/api/v3/position/current-position":
+            return {"list": [
+                {"symbol": "AUSDT", "total": "5", "posSide": "long"},
+                {"symbol": "BUSDT", "total": "3", "posSide": "short"},
+                {"symbol": "CUSDT", "total": "0", "posSide": "long"},
+                {"symbol": "DUSDT", "total": "2", "posSide": "net", "holdSide": "short"},
+                {"symbol": "EUSDT", "total": "-4", "posSide": "net"},
+            ]}
+        if path == "/api/v3/market/orderbook":
+            return {"b": [[1.0, 5]], "a": [["1.1", "3"]]}
+        raise AssertionError(path)
+
+    bg.handler = bg_handler2
+    bg_pos = bg.open_positions()
+    bg_book = bg.order_book("AUSDT", limit=15)
+    pos_req = next(x for x in bg.reqs if x["path"] == "/api/v3/position/current-position")
+    book_req = next(x for x in bg.reqs if x["path"] == "/api/v3/market/orderbook")
+    expect(results, "Bitget open_positions 兼容 posSide/holdSide/net 净持仓给符号；order_book 走 UTA v3 orderbook 并解析 b/a",
+           bg_pos == {"AUSDT": 5.0, "BUSDT": -3.0, "DUSDT": -2.0, "EUSDT": -4.0}
+           and bg_book == ([(1.0, 5.0)], [(1.1, 3.0)])
+           and "symbol" not in pos_req["query"]
+           and book_req["query"].get("category") == "USDT-FUTURES"
+           and book_req["query"].get("symbol") == "AUSDT",
+           f"pos={bg_pos} book={bg_book} query={pos_req['query']} book_query={book_req['query']}")
+    bg.handler = lambda *a: (_ for _ in ()).throw(RuntimeError("net down"))
+    expect(results, "Bitget 持仓/盘口接口异常：返回 None",
+           bg.open_positions() is None and bg.order_book("AUSDT") is None)
+
+    ox = _okx_client()
+
+    def ox_handler(method, path, query, body, signed, timeout):
+        if path == "/api/v5/account/positions":
+            return [{"instId": "A-USDT-SWAP", "pos": "5", "posSide": "net"},
+                    {"instId": "B-USDT-SWAP", "pos": "3", "posSide": "short"},
+                    {"instId": "C-USDT-SWAP", "pos": "0", "posSide": "long"}]
+        if path == "/api/v5/market/books":
+            return [{"bids": [["1.0", "5", "0", "1"]], "asks": [["1.1", "3", "0", "1"]]}]
+        raise AssertionError(path)
+
+    ox.handler = ox_handler
+    ox_pos = ox.open_positions()
+    ox_book = ox.order_book("A-USDT-SWAP", limit=15)
+    expect(results, "OKX open_positions 解析 net/short；order_book 解析 data[0] 档位",
+           ox_pos == {"A-USDT-SWAP": 5.0, "B-USDT-SWAP": -3.0}
+           and ox_book == ([(1.0, 5.0)], [(1.1, 3.0)]), f"pos={ox_pos} book={ox_book}")
+    ox.handler = lambda *a: (_ for _ in ()).throw(RuntimeError("net down"))
+    expect(results, "OKX 持仓/盘口接口异常：返回 None",
+           ox.open_positions() is None and ox.order_book("A-USDT-SWAP") is None)
+
+
+def main() -> int:
+    ensure_utf8_stdout()
+    results: list[bool] = []
+    scenario_depth_helper(results)
+    scenario_preflight(results)
+    scenario_scale_in_floor_uncertain(results)
+    scenario_engine_open_alerts(results)
+    scenario_reconcile_direct(results)
+    scenario_main_reconcile(results)
+    scenario_alerts(results)
+    scenario_ttf_guard(results)
+    scenario_legacy_settlement_infer(results)
+    scenario_client_orders(results)
+    scenario_client_books_positions(results)
+    passed = sum(1 for x in results if x)
+    print(f"\n{'=' * 70}\n优化自检结果：{passed}/{len(results)} 通过")
+    return 0 if passed == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

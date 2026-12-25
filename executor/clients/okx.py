@@ -15,7 +15,8 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo, TradingClient
+from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo,
+                                   TradingClient, is_uncertain_error, make_client_order_id)
 
 
 class OkxClient(TradingClient):
@@ -26,7 +27,8 @@ class OkxClient(TradingClient):
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
                  proxies: dict | None = None, timeout: float = 5.0,
-                 base_url: str | None = None, demo: bool = False) -> None:
+                 base_url: str | None = None, demo: bool = False,
+                 order_timeout: float | None = None) -> None:
         if not api_key or not api_secret or not passphrase:
             raise LiveClientUnavailable(
                 "okx: 缺少 API Key/Secret/Passphrase（OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE）")
@@ -37,6 +39,7 @@ class OkxClient(TradingClient):
         self.passphrase = passphrase
         self.proxies = proxies
         self.timeout = timeout
+        self.order_timeout = float(order_timeout) if order_timeout else float(timeout)
         self.session = requests.Session()
         self._rules: dict[str, InstrumentRules] = {}
         self._fees: dict[str, float] = {}
@@ -49,7 +52,8 @@ class OkxClient(TradingClient):
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
     def _request(self, method: str, path: str, query: dict | None = None,
-                 body: dict | None = None, signed: bool = False):
+                 body: dict | None = None, signed: bool = False,
+                 timeout: float | None = None):
         qs = urlencode(query or {})
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
         request_path = path + (f"?{qs}" if qs and method.upper() == "GET" else "")
@@ -64,7 +68,8 @@ class OkxClient(TradingClient):
                             "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self.passphrase})
         url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
         resp = self.session.request(method, url, data=body_str if body is not None else None,
-                                    headers=headers, proxies=self.proxies, timeout=self.timeout)
+                                    headers=headers, proxies=self.proxies,
+                                    timeout=self.timeout if timeout is None else timeout)
         try:
             payload = resp.json()
         except ValueError:
@@ -116,14 +121,16 @@ class OkxClient(TradingClient):
         return "long" if is_buy else "short"
 
     def _submit(self, symbol: str, side: str, qty: float, price: float | None,
-                reduce_only: bool) -> OrderResult:
+                reduce_only: bool, client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         body: dict = {
             "instId": symbol,
             "tdMode": "cross",
             "side": "buy" if side.upper() == BUY else "sell",
             "ordType": "ioc" if price else "market",
             "sz": f"{qty:.8f}".rstrip("0").rstrip("."),
+            "clOrdId": cid,
         }
         pos_side = self._pos_side(side, reduce_only)
         if pos_side:
@@ -133,11 +140,18 @@ class OkxClient(TradingClient):
         if reduce_only:
             body["reduceOnly"] = True
         try:
-            data = self._request("POST", "/api/v5/trade/order", body=body, signed=True) or [{}]
+            data = self._request("POST", "/api/v5/trade/order", body=body, signed=True,
+                                 timeout=self.order_timeout) or [{}]
             row = data[0]
             if str(row.get("sCode", "0")) != "0":
                 raise LiveClientUnavailable(f"okx 下单被拒 sCode={row.get('sCode')}: {row.get('sMsg')}")
             order_id = str(row.get("ordId", ""))
+        except Exception as exc:  # noqa: BLE001
+            return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, client_order_id=cid,
+                               uncertain=is_uncertain_error(exc), ts=time.time())
+        try:
             detail = self._request("GET", "/api/v5/trade/order",
                                    query={"instId": symbol, "ordId": order_id}, signed=True) or [{}]
             od = detail[0]
@@ -145,20 +159,23 @@ class OkxClient(TradingClient):
             avg = float(od.get("avgPx") or od.get("fillPx") or 0)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
-                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
-                               reduce_only=reduce_only, ts=time.time())
+                               order_id=order_id, client_order_id=cid,
+                               error=f"订单已提交但回查失败：{str(exc)[:140]}",
+                               latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, uncertain=True, ts=time.time())
         return OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
                            filled_qty=filled, avg_price=avg, order_id=order_id,
                            error="" if filled > 0 else f"未成交 state={od.get('state')}",
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                           reduce_only=reduce_only, raw=od, ts=time.time())
+                           reduce_only=reduce_only, client_order_id=cid, raw=od, ts=time.time())
 
-    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
-        return self._submit(symbol, side, qty, None, reduce_only)
+    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
+                         client_order_id: str = "") -> OrderResult:
+        return self._submit(symbol, side, qty, None, reduce_only, client_order_id)
 
     def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
-                        reduce_only: bool = False) -> OrderResult:
-        return self._submit(symbol, side, qty, price, reduce_only)
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
+        return self._submit(symbol, side, qty, price, reduce_only, client_order_id)
 
     @staticmethod
     def _signed_position(r: dict) -> float:
@@ -245,3 +262,43 @@ class OkxClient(TradingClient):
             return (bid, ask) if bid > 0 and ask > 0 else None
         except Exception:  # noqa: BLE001
             return None
+
+    def order_book(self, symbol: str, limit: int = 20
+                   ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
+        try:
+            data = self._request("GET", "/api/v5/market/books",
+                                 query={"instId": symbol, "sz": str(int(limit))}) or []
+        except Exception:  # noqa: BLE001
+            return None
+        if not data:
+            return None
+        d = data[0]
+
+        def _levels(rows) -> list[tuple[float, float]]:
+            out: list[tuple[float, float]] = []
+            for row in rows or []:
+                try:
+                    p, q = float(row[0]), float(row[1])
+                    if p > 0 and q > 0:
+                        out.append((p, q))
+                except (TypeError, ValueError, IndexError):
+                    continue
+            return out
+
+        bids = _levels(d.get("bids"))
+        asks = _levels(d.get("asks"))
+        return (bids, asks) if bids and asks else None
+
+    def open_positions(self) -> dict[str, float] | None:
+        try:
+            rows = self._request("GET", "/api/v5/account/positions",
+                                 query={"instType": "SWAP"}, signed=True) or []
+        except Exception:  # noqa: BLE001
+            return None
+        out: dict[str, float] = {}
+        for r in rows:
+            sym = str(r.get("instId") or "")
+            qty = self._signed_position(r)
+            if sym and abs(qty) > 1e-12:
+                out[sym] = out.get(sym, 0.0) + qty
+        return out

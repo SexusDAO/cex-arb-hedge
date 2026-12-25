@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import math
+import secrets
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -17,6 +19,27 @@ TRANSFER_FAILED = "FAILED"
 
 def opposite(side: str) -> str:
     return SELL if side.upper() == BUY else BUY
+
+
+def make_client_order_id(tag: str = "arb") -> str:
+    """生成各所通用、仅字母数字的短幂等单号（<=24 字符）。"""
+    clean = "".join(ch for ch in str(tag or "").lower() if ch.isalnum())[:4] or "arb"
+    return f"{clean}{int(time.time() * 1000):x}{secrets.token_hex(3)}"
+
+
+def is_uncertain_error(exc: BaseException) -> bool:
+    """下单/查单异常是否属于「结果不明」（超时、断连、5xx/非 JSON）：禁止盲目重试。"""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    try:
+        import requests
+        if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                            requests.exceptions.ChunkedEncodingError)):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    txt = str(exc)
+    return "HTTP 5" in txt or "非 JSON" in txt
 
 
 class LiveClientUnavailable(RuntimeError):
@@ -72,6 +95,9 @@ class OrderResult:
     error: str = ""
     latency_ms: float = 0.0
     reduce_only: bool = False
+    client_order_id: str = ""
+    #: True=网络超时/连接中断等导致「订单是否已提交/成交」无法确认，禁止盲目重试
+    uncertain: bool = False
     raw: dict = field(default_factory=dict)
     ts: float = 0.0
 
@@ -127,8 +153,9 @@ class TradingClient(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
-        """市价 IOC 单：能成交多少吃多少，剩余立即撤销。"""
+    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
+                         client_order_id: str = "") -> OrderResult:
+        """市价 IOC 单：能成交多少吃多少，剩余立即撤销。client_order_id 用于幂等追踪。"""
         raise NotImplementedError
 
     @abstractmethod
@@ -138,7 +165,7 @@ class TradingClient(ABC):
 
     # ---- 分批建仓 / 风控需要的可选能力（真实客户端都应实现）----
     def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
-                        reduce_only: bool = False) -> OrderResult:
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
         """限价 IOC 单：只在该价格或更优价格成交，剩余立即撤销。"""
         raise NotImplementedError(f"{self.name}: 未实现 place_ioc_limit")
 
@@ -164,6 +191,15 @@ class TradingClient(ABC):
 
     def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
         """盘口最优买卖价；取不到返回 None。"""
+        return None
+
+    def order_book(self, symbol: str, limit: int = 20
+                   ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
+        """盘口档位 (bids, asks)，每档 (价格, 原生张数)；买盘价降序、卖盘价升序。取不到返回 None。"""
+        return None
+
+    def open_positions(self) -> dict[str, float] | None:
+        """账户全部非零持仓 {symbol: 带符号原生张数}；不支持/查询失败返回 None（实盘对账将 fail-closed）。"""
         return None
 
     def contract_mult(self, symbol: str) -> float:

@@ -9,7 +9,8 @@ import time
 
 import requests
 
-from executor.clients.base import InstrumentRules, LiveClientUnavailable, OrderResult, TradingClient
+from executor.clients.base import (InstrumentRules, LiveClientUnavailable, OrderResult, TradingClient,
+                                   is_uncertain_error, make_client_order_id)
 
 
 class BybitClient(TradingClient):
@@ -20,7 +21,7 @@ class BybitClient(TradingClient):
     RECV_WINDOW = "5000"
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0,
-                 base_url: str | None = None) -> None:
+                 base_url: str | None = None, order_timeout: float | None = None) -> None:
         if not api_key or not api_secret:
             raise LiveClientUnavailable("bybit: 缺少 API Key/Secret（BYBIT_API_KEY / BYBIT_API_SECRET）")
         self.base = (base_url or self.BASE).rstrip("/")
@@ -28,6 +29,7 @@ class BybitClient(TradingClient):
         self.api_secret = api_secret
         self.proxies = proxies
         self.timeout = timeout
+        self.order_timeout = float(order_timeout) if order_timeout else float(timeout)
         self.session = requests.Session()
         self._rules: dict[str, InstrumentRules] = {}
         self._mult: dict[str, float] = {}
@@ -45,7 +47,8 @@ class BybitClient(TradingClient):
         raw = f"{ts_ms}{self.api_key}{self.RECV_WINDOW}{payload}"
         return hmac.new(self.api_secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
 
-    def _call(self, method: str, path: str, params: dict | None = None) -> dict:
+    def _call(self, method: str, path: str, params: dict | None = None,
+              timeout: float | None = None) -> dict:
         ts = str(int((time.time() + self._offset) * 1000))
         params = params or {}
         if method.upper() == "GET":
@@ -65,8 +68,11 @@ class BybitClient(TradingClient):
             "Content-Type": "application/json",
         }
         resp = self.session.request(method, url, data=body, headers=headers,
-                                    proxies=self.proxies, timeout=self.timeout)
-        payload = resp.json()
+                                    proxies=self.proxies, timeout=self.timeout if timeout is None else timeout)
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise LiveClientUnavailable(f"bybit {path} 非 JSON 响应: {resp.text[:120]}") from None
         if str(payload.get("retCode")) != "0":
             raise LiveClientUnavailable(f"bybit {path} retCode={payload.get('retCode')} {payload.get('retMsg')}")
         return payload.get("result") or {}
@@ -95,8 +101,10 @@ class BybitClient(TradingClient):
     def contract_mult(self, symbol: str) -> float:
         return self._mult.get(symbol, 1.0)
 
-    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
+    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
+                         client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         try:
             res = self._call("POST", "/v5/order/create", {
                 "category": "linear",
@@ -106,8 +114,15 @@ class BybitClient(TradingClient):
                 "qty": f"{qty:.8f}".rstrip("0").rstrip("."),
                 "timeInForce": "Ioc",
                 "reduceOnly": bool(reduce_only),
-            })
-            order_id = str(res.get("orderId", ""))
+                "orderLinkId": cid,
+            }, timeout=self.order_timeout)
+        except Exception as exc:  # noqa: BLE001
+            return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, client_order_id=cid,
+                               uncertain=is_uncertain_error(exc), ts=time.time())
+        order_id = str(res.get("orderId", ""))
+        try:
             detail = self._call("GET", "/v5/order/realtime",
                                 {"category": "linear", "symbol": symbol, "orderId": order_id})
             od = (detail.get("list") or [{}])[0]
@@ -115,13 +130,15 @@ class BybitClient(TradingClient):
             avg = float(od.get("avgPrice") or 0)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
-                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
-                               reduce_only=reduce_only, ts=time.time())
+                               order_id=order_id, client_order_id=cid,
+                               error=f"订单已提交但回查失败：{str(exc)[:140]}",
+                               latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, uncertain=True, ts=time.time())
         return OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
                            filled_qty=filled, avg_price=avg, order_id=order_id,
                            error="" if filled > 0 else f"未成交 status={od.get('orderStatus')}",
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                           reduce_only=reduce_only, raw=od, ts=time.time())
+                           reduce_only=reduce_only, client_order_id=cid, raw=od, ts=time.time())
 
     @staticmethod
     def _signed_position(r: dict) -> float:
@@ -147,8 +164,9 @@ class BybitClient(TradingClient):
 
     # ---------------- 分批建仓 / 风控 ----------------
     def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
-                        reduce_only: bool = False) -> OrderResult:
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         try:
             res = self._call("POST", "/v5/order/create", {
                 "category": "linear",
@@ -159,8 +177,15 @@ class BybitClient(TradingClient):
                 "price": f"{price:.10f}".rstrip("0").rstrip("."),
                 "timeInForce": "Ioc",
                 "reduceOnly": bool(reduce_only),
-            })
-            order_id = str(res.get("orderId", ""))
+                "orderLinkId": cid,
+            }, timeout=self.order_timeout)
+        except Exception as exc:  # noqa: BLE001
+            return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, client_order_id=cid,
+                               uncertain=is_uncertain_error(exc), ts=time.time())
+        order_id = str(res.get("orderId", ""))
+        try:
             detail = self._call("GET", "/v5/order/realtime",
                                 {"category": "linear", "symbol": symbol, "orderId": order_id})
             od = (detail.get("list") or [{}])[0]
@@ -168,13 +193,15 @@ class BybitClient(TradingClient):
             avg = float(od.get("avgPrice") or 0)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
-                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
-                               reduce_only=reduce_only, ts=time.time())
+                               order_id=order_id, client_order_id=cid,
+                               error=f"订单已提交但回查失败：{str(exc)[:140]}",
+                               latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, uncertain=True, ts=time.time())
         return OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
                            filled_qty=filled, avg_price=avg, order_id=order_id,
                            error="" if filled > 0 else f"限价未成交 status={od.get('orderStatus')}",
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                           reduce_only=reduce_only, raw=od, ts=time.time())
+                           reduce_only=reduce_only, client_order_id=cid, raw=od, ts=time.time())
 
     def ping(self) -> tuple[bool, str]:
         try:
@@ -249,3 +276,28 @@ class BybitClient(TradingClient):
             return (bid, ask) if bid > 0 and ask > 0 else None
         except Exception:  # noqa: BLE001
             return None
+
+    def order_book(self, symbol: str, limit: int = 20
+                   ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
+        try:
+            res = self._call("GET", "/v5/market/orderbook",
+                             {"category": "linear", "symbol": symbol, "limit": int(limit)})
+            bids = [(float(p), float(q)) for p, q in (res.get("b") or []) if float(p) > 0 and float(q) > 0]
+            asks = [(float(p), float(q)) for p, q in (res.get("a") or []) if float(p) > 0 and float(q) > 0]
+            return (bids, asks) if bids and asks else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def open_positions(self) -> dict[str, float] | None:
+        try:
+            res = self._call("GET", "/v5/position/list",
+                             {"category": "linear", "settleCoin": "USDT", "limit": 200})
+        except Exception:  # noqa: BLE001
+            return None
+        out: dict[str, float] = {}
+        for r in res.get("list") or []:
+            sym = str(r.get("symbol") or "")
+            qty = self._signed_position(r)
+            if sym and abs(qty) > 1e-12:
+                out[sym] = out.get(sym, 0.0) + qty
+        return out

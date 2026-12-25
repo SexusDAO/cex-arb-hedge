@@ -170,8 +170,9 @@ class SignalListener:
                                       else float(price_score_horizon_h))
 
     def _price_score(self, o: Opportunity) -> float:
-        return ((o.price_gap_pct or 0.0) * self.price_spread_haircut
-                + o.gap_8h_pct * self.price_score_horizon_h / 8.0)
+        # 价差模式严格按接口价差排名（价差最大优先）去重/排序；
+        # 资费正负与收敛收益统一交给策略按年化净收益比较，不在这里预筛
+        return float(o.price_gap_pct or 0.0)
 
     # ---------------- 过滤 ----------------
     def filter(self, opps: list[Opportunity]) -> tuple[list[Opportunity], Counter]:
@@ -212,7 +213,7 @@ class SignalListener:
                 if o.price_gap_pct is None or o.price_gap_pct <= 0:
                     dropped["价差无空间"] += 1
                     continue
-                # 价差模式必须先确认资费为正，且要在同币去重之前过滤，避免留下负资费大价差
+                # 兼容旧硬门槛：仅当显式开启时才要求正资费，且在同币去重前过滤
                 if self.price_require_positive_funding and o.gap_8h_pct <= 0:
                     dropped["价差无正向资费"] += 1
                     continue
@@ -227,10 +228,10 @@ class SignalListener:
             if o.transfer == "unknown" and self.require_transfer_ok:
                 dropped["充提未知"] += 1
                 continue
-            # 入场价差是立刻付出的成本：太负说明是「买贵卖便宜」，先扣一笔
+            # 可选基差风险上限：只做负价差初筛（默认 0 不启用），不把价差当已实现成本扣减
             if (self.max_entry_cost_pct > 0 and o.price_gap_pct is not None
                     and o.price_gap_pct < -self.max_entry_cost_pct):
-                dropped["入场价差过大"] += 1
+                dropped["基差负偏离过大"] += 1
                 continue
             # 两条腿盘口差太多，多半是同名不同标的（假机会），至少标出来；
             # 资费模式价差是噪音（2%），价差模式价差是信号（单独更高阈值，如 10%）
@@ -343,7 +344,7 @@ def _main() -> None:
     ap.add_argument("--require-transfer-ok", action="store_true")
     ap.add_argument("--all-pairs", action="store_true", help="同一币种保留所有交易所组合")
     ap.add_argument("--max-entry-cost", type=float, default=settings.MAX_ENTRY_COST_PCT,
-                    help="入场价差最多容忍多少 %%（0=不限制）")
+                    help="负基差风险上限 %%（仅初筛、不扣成本；0=不限制）")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 

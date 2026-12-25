@@ -10,27 +10,35 @@
   0. [可选，默认关闭] 结算周期中途变化（交易所自动切 1h/4h 等）：
      仅当 EXIT_ON_INTERVAL_CHANGE=true 时 CLOSE 退出重估；默认只记录，
      继续按实时 APR 优势消失、结算窗口和风控规则处理。
-  1. 优势消失：持仓实时 APR < exit_min_apr 连续 exit_confirm_cycles 轮 →
-     有合格候选则 ROTATE，没有则 CLOSE（费率翻转 / 价差收敛都属于这一类）。
+  1. 优势消失：资费仓 gap 反转/≤0、实时 APR < exit_min_apr、或未来 horizon_h
+     扣未来平仓成本后的净收益 ≤ 0，连续 exit_confirm_cycles 轮 →
+     有合格候选则 ROTATE，没有则 CLOSE。价差仓由价差仓资费失效规则处理。
   2. 更优机会：
-     - 资费仓：两腿都完成结算后，按结算周期平均到每小时的净收益与市场最优
-       资费候选比较；候选净时薪 > 当前时薪才 ROTATE。
+     - 资费仓：两腿都完成结算后，按同一未来窗口（默认 ROTATE_HORIZON_H=24h）
+       比较「继续持有净收益」与「平旧换新净收益」的增量 USD；两分支都持有到共同
+       窗口末，旧仓平仓成本相互抵消，沉没的开仓/平仓成本不重复扣；增量须同时超过
+       ROTATE_MIN_ADVANTAGE_USD 与名义×ROTATE_MIN_ADVANTAGE_PCT% 才 ROTATE。
+       基差按「不变」情景记 0，不计入交易成本，也不预扣负价差；实际顺向/收敛盈亏
+       在持仓与平仓时分项核算。
      - 价差仓：价差缩小后，比较「剩余价差收敛收益 × 折算系数 + 下一笔资费触发」
-       与市场最优资费套利的净期望 USD；前者严格小于后者才平仓换套利。
+       与市场最优资费套利的净期望 USD；前者必须低于后者且增量达到最小优势才平仓换套利。
+  2b. 基差风险告警期（HEDGE_BASIS_WARN_PCT 或扩大速度触发）：禁止新开/轮换新开仓，
+       正常 CLOSE 不受限；空仓也不开新仓。
   3. 空仓位：仍有仓位名额、未在风险暂停期且单日开仓未超限 → OPEN 净期望最优候选。
   4. 其余 HOLD。
 """
 from __future__ import annotations
 
+import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from config import settings
 from core.state import Position, StateStore
 from signals.models import Opportunity
 
 
-# 候选资格：持有 horizon_h 后的净收益（扣开仓成本）> 0 才值得开
+# 候选资格：持有 horizon_h 后的净期望（扣往返交易成本，基差按中性记 0）> 0 才值得开
 def horizon_yield_pct(gap_8h_pct: float, horizon_h: float) -> float:
     return gap_8h_pct * horizon_h / 8.0
 
@@ -40,28 +48,52 @@ def oneway_fee_pct(ex1: str, ex2: str, fee_bps: dict[str, float]) -> float:
     return (fee_bps.get(ex1.lower(), 6.0) + fee_bps.get(ex2.lower(), 6.0)) / 100.0
 
 
+def trade_cost_pct(long_ex: str, short_ex: str, fee_bps: dict[str, float],
+                   slippage_bps: float) -> float:
+    """单边（开仓或平仓）已确定交易成本 %：两腿各一笔 taker + 两腿滑点，不含基差。"""
+    return oneway_fee_pct(long_ex, short_ex, fee_bps) + 2.0 * slippage_bps / 100.0
+
+
 def entry_cost_pct(opp: Opportunity, fee_bps: dict[str, float], slippage_bps: float) -> float:
-    """开仓成本 %：两腿 taker + 两腿滑点 + 不利的入场盘口价差（有利价差不抵扣，保守）。"""
-    return (oneway_fee_pct(opp.long.exchange, opp.short.exchange, fee_bps)
-            + 2.0 * slippage_bps / 100.0
-            + max(0.0, -(opp.price_gap_pct or 0.0)))
-
-
-def _side_exit_cost_pct(long_ex: str, short_ex: str, fee_bps: dict[str, float],
-                        slippage_bps: float) -> float:
-    """平仓成本 %：两腿 taker + 两腿滑点（与建仓对称，开+平共 4 笔 taker）。"""
-    return (oneway_fee_pct(long_ex, short_ex, fee_bps)
-            + 2.0 * slippage_bps / 100.0)
+    """开仓交易成本 %：两腿 taker + 两腿滑点。跨腿基差是未实现浮盈亏，不计入成本。"""
+    return trade_cost_pct(opp.long.exchange, opp.short.exchange, fee_bps, slippage_bps)
 
 
 def exit_cost_pct(pos: Position, fee_bps: dict[str, float], slippage_bps: float) -> float:
-    return _side_exit_cost_pct(pos.long_exchange, pos.short_exchange, fee_bps, slippage_bps)
+    """平仓交易成本 %：两腿 taker + 两腿滑点，与开仓对称。"""
+    return trade_cost_pct(pos.long_exchange, pos.short_exchange, fee_bps, slippage_bps)
 
 
 def roundtrip_cost_pct(opp: Opportunity, fee_bps: dict[str, float], slippage_bps: float) -> float:
-    """完整开+平往返成本 %：两边各开各平共 4 笔 taker + 进出滑点 + 不利入场价差。"""
+    """完整开+平往返交易成本 %：4 笔 taker + 进出滑点，不含基差。"""
     return (entry_cost_pct(opp, fee_bps, slippage_bps)
-            + _side_exit_cost_pct(opp.long.exchange, opp.short.exchange, fee_bps, slippage_bps))
+            + trade_cost_pct(opp.long.exchange, opp.short.exchange, fee_bps, slippage_bps))
+
+
+def basis_pnl_pct(entry_gap_pct: float, current_gap_pct: float) -> float:
+    """未实现/已实现基差盈亏 %（相对单腿名义）：入场价差 − 当前价差，正=朝有利方向。"""
+    return float(entry_gap_pct) - float(current_gap_pct)
+
+
+def basis_pnl_usd(entry_gap_pct: float, current_gap_pct: float, notional_usd: float) -> float:
+    """基差盈亏 USD 近似（与 (入场价差−当前价差)/100×名义 同口径）。"""
+    return basis_pnl_pct(entry_gap_pct, current_gap_pct) / 100.0 * float(notional_usd)
+
+
+def basis_scenarios_usd(entry_gap_pct: float | None, notional_usd: float) -> dict[str, float]:
+    """基差三情景（未实现，不计入交易成本/净期望基准）：
+
+    unchanged   价差不变 → 0
+    converge    价差收敛至 0 → entry_gap/100×名义（负入场价差对应收敛亏损）
+    favorable   价差再朝有利方向变动 |entry_gap| → +|entry_gap|/100×名义（额外收益）
+    """
+    gap = float(entry_gap_pct or 0.0)
+    notional = float(notional_usd or 0.0)
+    return {
+        "unchanged": 0.0,
+        "converge": gap / 100.0 * notional,
+        "favorable": abs(gap) / 100.0 * notional,
+    }
 
 
 # ---------------------------------------------------------------- 时薪 / 下一笔资费 / 价差估值
@@ -121,10 +153,35 @@ def next_funding_income_usd(
     return sum(amt for ts, amt in payments if ts - earliest <= 1.0)
 
 
-def price_carry_gone(apr_pct: float, gap_8h_pct: float, min_apr: float) -> bool:
+def price_carry_gone(apr_pct: float, gap_8h_pct: float, min_apr: float,
+                     entry_gap_8h_pct: float | None = None,
+                     neg_carry_worsen_pct: float = 1.0) -> bool:
+    """价差仓资费逻辑是否失效。
+
+    入场时已接受负资费作为成本（entry_gap_8h_pct <= 0）的仓位，不再以「gap <= 0」直接判失效，
+    只有资费比入场时显著恶化超过 neg_carry_worsen_pct（%/8h）才确认逻辑破坏。
+    """
+    if entry_gap_8h_pct is not None and float(entry_gap_8h_pct) <= 0:
+        floor_gap = min(float(entry_gap_8h_pct), 0.0) - max(float(neg_carry_worsen_pct), 0.0)
+        return float(gap_8h_pct) < floor_gap - 1e-9
     if min_apr > 0:
         return gap_8h_pct <= 0 or apr_pct < min_apr
     return gap_8h_pct <= 0
+
+
+def funding_forward_net_pct(pos: Position, horizon_h: float, fee_bps: dict[str, float],
+                            slippage_bps: float) -> float:
+    """当前持仓继续持有 horizon_h 的资费净收益 %：资费差收益 − 未来平仓交易成本。"""
+    return (horizon_yield_pct(pos.last_gap_8h_pct, horizon_h)
+            - exit_cost_pct(pos, fee_bps, slippage_bps))
+
+
+def funding_carry_gone(apr_pct: float, gap_8h_pct: float, min_apr: float,
+                       forward_net_pct: float) -> bool:
+    """资费仓硬退出条件：资费反转/消失、APR 低于阈值、或未来持有净收益 ≤ 0。"""
+    return (gap_8h_pct <= 0.0
+            or apr_pct < min_apr
+            or forward_net_pct <= 0.0)
 
 
 def position_leg_rates(pos: Position) -> tuple[float, float]:
@@ -196,6 +253,13 @@ class Action:
     arb_value_usd: float | None = None           # 价差仓：市场最优资费套利净期望 USD
     current_hourly_usd: float | None = None      # 资费仓：当前平均每小时净收益 USD
     best_hourly_usd: float | None = None         # 资费仓：市场最优候选净时薪 USD
+    hold_window_h: float | None = None           # 轮换比较的共同未来窗口（小时）
+    hold_window_usd: float | None = None         # 继续持有到窗口末的净收益 USD
+    switch_window_usd: float | None = None       # 切换候选到窗口末的净收益 USD
+    advantage_usd: float | None = None           # 切换相对继续持有的增量净收益 USD
+    advantage_pct: float | None = None           # 同上，按仓位名义 %
+    min_advantage_usd: float | None = None       # 本轮生效的最小优势门槛 USD
+    fallback_candidates: list[Opportunity] = field(default_factory=list)  # 轮换备选（按净时薪降序）
 
 
 class RotationPolicy:
@@ -216,6 +280,10 @@ class RotationPolicy:
         price_exit_min_apr: float | None = None,
         price_exit_confirm_cycles: int | None = None,
         price_spread_haircut: float | None = None,
+        price_convergence_enabled: bool = False,
+        price_neg_carry_worsen_exit_pct: float | None = None,
+        rotate_min_advantage_usd: float | None = None,
+        rotate_min_advantage_pct: float | None = None,
     ) -> None:
         self.exit_min_apr = settings.EXIT_MIN_APR if exit_min_apr is None else float(exit_min_apr)
         self.exit_confirm_cycles = (settings.EXIT_CONFIRM_CYCLES if exit_confirm_cycles is None
@@ -242,6 +310,17 @@ class RotationPolicy:
         self.price_spread_haircut = (settings.PRICE_SPREAD_HAIRCUT if price_spread_haircut is None
                                      else float(price_spread_haircut))
         self.price_spread_haircut = max(0.0, min(1.0, self.price_spread_haircut))
+        # 只有引擎注入了历史收敛提供者才启用；未注入时保持旧价差估值路径（兼容旧测试/离线纸面）
+        self.price_convergence_enabled = bool(price_convergence_enabled)
+        self.price_neg_carry_worsen_exit_pct = (
+            settings.PRICE_NEG_CARRY_WORSEN_EXIT_PCT
+            if price_neg_carry_worsen_exit_pct is None else float(price_neg_carry_worsen_exit_pct))
+        self.rotate_min_advantage_usd = (
+            settings.ROTATE_MIN_ADVANTAGE_USD
+            if rotate_min_advantage_usd is None else float(rotate_min_advantage_usd))
+        self.rotate_min_advantage_pct = (
+            settings.ROTATE_MIN_ADVANTAGE_PCT
+            if rotate_min_advantage_pct is None else float(rotate_min_advantage_pct))
 
     # ---------------- 成本 / 收益估算 ----------------
     def entry_cost_pct(self, opp: Opportunity) -> float:
@@ -257,12 +336,123 @@ class RotationPolicy:
         # 持有旧仓到 horizon 也要付旧仓平仓费；切换的增量成本 = 新候选的完整开+平成本
         return self.roundtrip_cost_pct(cand)
 
+    def funding_forward_net_pct(self, pos: Position) -> float:
+        return funding_forward_net_pct(pos, self.horizon_h, self.fee_bps, self.slippage_bps)
+
+    def funding_carry_gone(self, pos: Position) -> bool:
+        return funding_carry_gone(
+            float(pos.last_apr_pct or 0.0), float(pos.last_gap_8h_pct or 0.0),
+            self.exit_min_apr, self.funding_forward_net_pct(pos))
+
+    def funding_exit_reason(self, pos: Position) -> str | None:
+        if not self.funding_carry_gone(pos):
+            return None
+        gap = float(pos.last_gap_8h_pct or 0.0)
+        apr = float(pos.last_apr_pct or 0.0)
+        fwd = self.funding_forward_net_pct(pos)
+        parts: list[str] = []
+        if gap <= 0.0:
+            parts.append("资费反转/≤0")
+        if apr < self.exit_min_apr:
+            parts.append(f"APR {apr:,.0f}% < {self.exit_min_apr:g}%")
+        if fwd <= 0.0:
+            parts.append(f"未来{self.horizon_h:g}h扣平仓成本净收益 {fwd:+.3f}% ≤ 0")
+        return f"优势消失(gap {gap:+.4f}%/8h，{'，'.join(parts)})"
+
+    @staticmethod
+    def basis_warn_active(pos: Position, now: float) -> bool:
+        return float(getattr(pos, "basis_warn_until", 0.0) or 0.0) > now
+
+    def hold_window_usd(self, pos: Position, horizon_h: float | None = None) -> float:
+        """继续持有旧仓到共同未来窗口末的净收益 USD（基差按不变记 0）。"""
+        h = self.horizon_h if horizon_h is None else float(horizon_h)
+        return self.current_funding_hourly_usd(pos) * h
+
+    def switch_window_usd(self, pos: Position, cand: Opportunity,
+                          horizon_h: float | None = None) -> float:
+        """轮换候选到共同未来窗口末的净收益 USD；无效候选返回 -inf。
+
+        共同窗口内两分支都要在窗口末平旧仓，旧仓平仓成本抵消；候选扣完整开+平成本。
+        """
+        h = self.horizon_h if horizon_h is None else float(horizon_h)
+        notional = float(pos.notional_usd or 0.0)
+        if cand.mode == "price" and self.price_convergence_enabled:
+            t = self.price_conv_hours(cand)
+            net_t = self.price_conv_net_pct(cand)
+            if t is None or t <= 0 or not math.isfinite(net_t):
+                return float("-inf")
+            if t <= h:
+                val = net_t / 100.0 * notional + self.current_funding_hourly_usd(pos) * (h - t)
+            else:
+                spread = float(cand.price_gap_pct or 0.0) * self.price_spread_haircut * (h / t)
+                carry = float(cand.gap_8h_pct) * h / 8.0
+                net = spread + carry - self.roundtrip_cost_pct(cand)
+                val = net / 100.0 * notional
+            return val if math.isfinite(val) else float("-inf")
+        return self.expected_net_pct(cand) / 100.0 * notional
+
+    def rotate_advantage_usd(self, pos: Position, cand: Opportunity,
+                             hold_usd: float | None = None) -> float:
+        hold = self.hold_window_usd(pos) if hold_usd is None else float(hold_usd)
+        sw = self.switch_window_usd(pos, cand)
+        if not math.isfinite(sw):
+            return float("-inf")
+        return sw - hold
+
+    def min_rotate_advantage_usd(self, pos: Position) -> float:
+        notional = max(float(pos.notional_usd or 0.0), 0.0)
+        return max(0.0, self.rotate_min_advantage_usd,
+                   self.rotate_min_advantage_pct / 100.0 * notional)
+
+    @staticmethod
+    def _meaningful_advantage(adv: float, min_adv: float) -> bool:
+        return math.isfinite(adv) and adv > 1e-9 and adv + 1e-9 >= min_adv
+
+    @staticmethod
+    def _adv_fields(adv: float, notional_usd: float,
+                    min_adv: float) -> dict[str, float | None]:
+        finite = math.isfinite(adv)
+        pct = (adv / float(notional_usd) * 100.0
+               if finite and float(notional_usd or 0.0) > 0 else None)
+        return {
+            "advantage_usd": round(adv, 6) if finite else None,
+            "advantage_pct": round(pct, 4) if pct is not None else None,
+            "min_advantage_usd": round(min_adv, 6),
+        }
+
     def net_horizon_pct(self, opp: Opportunity) -> float:
-        """持有 horizon_h 的期望净收益（%）：费率差收益 − 完整开平往返成本（4 笔 taker）。"""
+        """持有 horizon_h 的期望净收益（%）：费率差收益 − 往返交易成本；基差按不变记 0。"""
         return horizon_yield_pct(opp.gap_8h_pct, self.horizon_h) - self.roundtrip_cost_pct(opp)
 
+    # ---------------- 价差收敛模型（4h 历史 K 线估计） ----------------
+    def price_conv_hours(self, opp: Opportunity) -> float | None:
+        """预计收敛时间 T = 当前价差 / 历史同档收敛速度（小时）。"""
+        speed = opp.conv_speed_pct_h
+        gap = opp.price_gap_pct
+        if speed is None or float(speed) <= 0 or gap is None or float(gap) <= 0:
+            return None
+        return float(gap) / float(speed)
+
+    def price_conv_net_pct(self, opp: Opportunity) -> float:
+        """收敛价差的净收益（%）：价差×折算 + 两腿资费(正加负减) − 完整往返成本。"""
+        hours = self.price_conv_hours(opp)
+        if hours is None or hours <= 0:
+            return float("-inf")
+        spread = float(opp.price_gap_pct or 0.0) * self.price_spread_haircut
+        carry = opp.gap_8h_pct * hours / 8.0          # 负资费自动成为成本项
+        return spread + carry - self.roundtrip_cost_pct(opp)
+
+    def price_conv_annualized_pct(self, opp: Opportunity) -> float:
+        hours = self.price_conv_hours(opp)
+        net = self.price_conv_net_pct(opp)
+        if hours is None or hours <= 0 or not math.isfinite(net):
+            return float("-inf")
+        return net / hours * 24.0 * 365.0
+
     def price_expected_net_pct(self, opp: Opportunity) -> float:
-        """价差候选的 horizon 净期望：价差收敛按折算系数计入 + 正资费 − 往返成本。"""
+        """价差候选净期望（%）：收敛校验模式按预计收敛期计，旧模式按 horizon 计。"""
+        if self.price_convergence_enabled:
+            return self.price_conv_net_pct(opp)
         spread = (opp.price_gap_pct or 0.0) * self.price_spread_haircut
         return spread + horizon_yield_pct(opp.gap_8h_pct, self.horizon_h) - self.roundtrip_cost_pct(opp)
 
@@ -271,16 +461,74 @@ class RotationPolicy:
             return self.price_expected_net_pct(opp)
         return self.net_horizon_pct(opp)
 
+    def annualized_net_pct(self, opp: Opportunity) -> float:
+        """策略口径的年化净收益（%）：资费仓按 horizon 年化；收敛价差仓按预计收敛期 T 年化。"""
+        if opp.mode == "price" and self.price_convergence_enabled:
+            return self.price_conv_annualized_pct(opp)
+        hours = max(self.horizon_h, 1e-9)
+        net = self.expected_net_pct(opp)
+        if not math.isfinite(net):
+            return float("-inf")
+        return net / hours * 24.0 * 365.0
+
+    def expected_net_pct_with_spread(self, opp: Opportunity, live_spread_pct: float) -> float:
+        """用实时跨腿价差替换信号价差后，重算净期望（%）。
+
+        价差收敛模式会同步重算 T；资费仓基差按中性不计入期望，结果与价差无关。
+        """
+        probe = copy.copy(opp)
+        probe.price_gap_pct = float(live_spread_pct)
+        return self.expected_net_pct(probe)
+
+    def min_entry_spread_pct(self, opp: Opportunity) -> float:
+        """实时跨腿价差的最低保本门槛（%），低于/等于该值则开仓净期望 <= 0。
+
+        资费仓：基差不计入成本，期望收益与入场价差无关 → 不设保本价差下限（返回 -inf）。
+        价差仓（收敛模式）：net(s) = s*(haircut + gap_8h/(8v)) - C，要求 s > C/系数；
+        系数 <= 0（负资费拖累超过价差收益）则无解 → inf。
+        价差仓（旧模式）：e(s)=e0+s*haircut，要求 s > max(0, -e0/haircut)。
+        """
+        probe = copy.copy(opp)
+        probe.price_gap_pct = 0.0
+        if opp.mode == "price":
+            if self.price_convergence_enabled:
+                speed = opp.conv_speed_pct_h
+                if speed is None or float(speed) <= 0:
+                    return float("inf")
+                coeff = self.price_spread_haircut + opp.gap_8h_pct / (8.0 * float(speed))
+                if coeff <= 1e-12:
+                    return float("inf")
+                return max(0.0, self.roundtrip_cost_pct(probe) / coeff)
+            e0 = self.expected_net_pct(probe)
+            haircut = max(self.price_spread_haircut, 1e-9)
+            return max(0.0, -e0 / haircut)
+        return float("-inf")
+
     def expected_net_usd(self, opp: Opportunity, notional_usd: float) -> float:
         return self.expected_net_pct(opp) / 100.0 * float(notional_usd)
 
     def expected_hourly_net_usd(self, opp: Opportunity, notional_usd: float) -> float:
+        """净收益按各自持有期平均到每小时的美元收益（与年化排序等价）。"""
+        if opp.mode == "price" and self.price_convergence_enabled:
+            hours = self.price_conv_hours(opp)
+            if hours is None or hours <= 0:
+                return float("-inf")
+            return self.expected_net_usd(opp, notional_usd) / hours
         hours = max(self.horizon_h, 1e-9)
         return self.expected_net_usd(opp, notional_usd) / hours
 
     def gain_pct(self, pos: Position, cand: Opportunity) -> float:
-        """换到 cand 相比继续持有 pos，在 horizon_h 内多赚的资费差（%）。"""
-        return horizon_yield_pct(cand.gap_8h_pct - pos.last_gap_8h_pct, self.horizon_h)
+        """换到 cand 相比继续持有 pos 多赚的收益（%）；资费→资费保持按 horizon 费率差口径。"""
+        pos_mode = getattr(pos, "mode", "funding") or "funding"
+        if cand.mode == "funding" and pos_mode != "price":
+            return horizon_yield_pct(cand.gap_8h_pct - pos.last_gap_8h_pct, self.horizon_h)
+        return self.expected_net_pct(cand)
+
+    def candidate_label(self, cand: Opportunity) -> str:
+        if cand.mode == "price" and self.price_convergence_enabled:
+            ann = self.annualized_net_pct(cand)
+            return f"价差年化 {ann:,.0f}%" if math.isfinite(ann) else "价差年化 —"
+        return f"APR {cand.apr_pct:,.0f}%"
 
     def current_funding_hourly_usd(self, pos: Position) -> float:
         if (pos.last_long_rate_8h_pct is None and pos.last_short_rate_8h_pct is None
@@ -314,11 +562,26 @@ class RotationPolicy:
                 continue                            # 同名不同标的（假机会），禁止开新仓
             if o.coin.upper() in held_coins:
                 continue
+            if o.coin.upper() in {c.upper() for c in settings.ENTRY_BLACKLIST_COINS}:
+                continue
+            if (o.long.symbol.lower() in settings.ENTRY_BLACKLIST_SYMBOLS
+                    or o.short.symbol.lower() in settings.ENTRY_BLACKLIST_SYMBOLS):
+                continue
             if store.in_cooldown(o.coin, now):
                 continue
             if o.mode == "price":
                 if o.price_gap_pct is None or o.price_gap_pct <= 0:
                     continue
+                if self.price_convergence_enabled:
+                    # 只有做过 4h 历史收敛校验且确实收敛的价差候选才允许开仓/轮换；
+                    # 引擎按价差排名校验前 PRICE_CONV_TOP_N 个，Top N 之外未校验
+                    # （conv_checked=False）或校验失败 → 一律放弃
+                    if not o.conv_checked:
+                        continue
+                    if o.conv_speed_pct_h is None or o.conv_speed_pct_h <= 0:
+                        continue
+                    if self.price_conv_hours(o) is None:
+                        continue
                 if self.price_require_positive_funding:
                     if o.gap_8h_pct <= 0:
                         continue
@@ -335,9 +598,10 @@ class RotationPolicy:
                     if next_pay <= 0:
                         continue                    # 下一笔资费触发净扣钱，不强开价差
             if self.expected_net_pct(o) <= 0:
-                continue                            # 持有期内赚不回开仓成本
+                continue                            # 持有期内赚不回往返交易成本（基差按中性不计）
             out.append(o)
-        out.sort(key=self.expected_net_pct, reverse=True)
+        # 价差仓与资费仓统一按年化净收益排序（价差仓负资费已计入；资费仓基差不预扣）
+        out.sort(key=self.annualized_net_pct, reverse=True)
         return out
 
     def _daily_ok(self, store: StateStore, now: float) -> bool:
@@ -359,6 +623,8 @@ class RotationPolicy:
         closing: set[str] = set()
         used_coins: set[str] = set()
         pending_opens = 0   # ROTATE 会占掉一个仓位名额
+        any_basis_warn = any(
+            p.status == "OPEN" and self.basis_warn_active(p, now) for p in positions)
 
         def take_candidate(pool: list[Opportunity]) -> Opportunity | None:
             for c in pool:
@@ -366,8 +632,16 @@ class RotationPolicy:
                     return c
             return None
 
+        def alternatives(pool: list[Opportunity], first: Opportunity | None) -> list[Opportunity]:
+            if first is None:
+                return []
+            return [c for c in pool
+                    if c.coin.upper() != first.coin.upper()
+                    and c.coin.upper() not in used_coins]
+
         for pos in positions:
             mode = getattr(pos, "mode", "funding") or "funding"
+            basis_warn = self.basis_warn_active(pos, now)
             if pos.status != "OPEN":
                 actions.append(Action("HOLD", position_id=pos.id, coin=pos.coin,
                                       reason="仓位状态异常（CLOSE_NAKED），等待人工处理"))
@@ -389,11 +663,14 @@ class RotationPolicy:
 
             # ---------------- 价差仓位规则 ----------------
             if mode == "price":
-                # 价差仓的正向资费要求消失 → 确认后退出/换资费套利
-                if price_carry_gone(pos.last_apr_pct, pos.last_gap_8h_pct, self.price_exit_min_apr):
+                # 价差仓资费逻辑失效：入场即负资费者需比入场再恶化超过阈值才确认退出
+                if price_carry_gone(pos.last_apr_pct, pos.last_gap_8h_pct, self.price_exit_min_apr,
+                                    entry_gap_8h_pct=pos.entry_gap_8h_pct,
+                                    neg_carry_worsen_pct=self.price_neg_carry_worsen_exit_pct):
                     if pos.price_low_funding_streak >= self.price_exit_confirm_cycles:
                         cand = (take_candidate(funding_cands)
-                                if (self._daily_ok(store, now) and not risk_paused) else None)
+                                if (self._daily_ok(store, now) and not risk_paused
+                                    and not basis_warn) else None)
                         closing.add(pos.id)
                         if cand is not None:
                             used_coins.add(cand.coin.upper())
@@ -408,8 +685,9 @@ class RotationPolicy:
                                         f" → 平掉换资费套利 {cand.coin} (APR {cand.apr_pct:,.0f}%)"),
                             ))
                         else:
-                            tail = ("风险暂停期间不开新仓 → 平仓" if risk_paused
-                                    else "无合格资费替代 → 平仓")
+                            tail = ("基差风险告警期间不开新仓 → 平仓" if basis_warn
+                                    else ("风险暂停期间不开新仓 → 平仓" if risk_paused
+                                          else "无合格资费替代 → 平仓"))
                             actions.append(Action(
                                 "CLOSE", position_id=pos.id, coin=pos.coin,
                                 live_apr_pct=pos.last_apr_pct,
@@ -440,11 +718,17 @@ class RotationPolicy:
                     best = funding_cands[0] if funding_cands else None
                     arb_val = (self.net_horizon_pct(best) / 100.0 * pos.notional_usd
                                if best is not None else None)
+                    min_adv = self.min_rotate_advantage_usd(pos)
+                    adv = (arb_val - hold_val) if arb_val is not None else None
                     cmp_fields = dict(
                         remaining_spread_usd=round(raw_spread, 6),
                         next_funding_usd=round(next_f, 6),
                         hold_value_usd=round(hold_val, 6),
                         arb_value_usd=(round(arb_val, 6) if arb_val is not None else None),
+                        **(self._adv_fields(adv, pos.notional_usd, min_adv)
+                           if adv is not None else
+                           {"advantage_usd": None, "advantage_pct": None,
+                            "min_advantage_usd": round(min_adv, 6)}),
                     )
                     base_txt = (f"价差已缩小（{entry_gap:+.3f}% → {cur_gap:+.3f}%）：剩余价差面值 "
                                 f"${raw_spread:.2f}×折算 {self.price_spread_haircut:g}=${adj_spread:.2f} + "
@@ -471,18 +755,39 @@ class RotationPolicy:
                                 reason=(f"{base_txt} < 最优资费套利 {best.coin} 净期望 ${arb_val:.2f}，"
                                         f"但风险暂停中（剩余 {remain_min:.1f} 分钟）暂不轮换"),
                             ))
+                        elif basis_warn:
+                            actions.append(Action(
+                                "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
+                                **cmp_fields,
+                                reason=(f"{base_txt} < 最优资费套利 {best.coin} 净期望 ${arb_val:.2f}，"
+                                        f"但基差风险告警期间不开新仓，继续持有"),
+                            ))
+                        elif adv + 1e-9 < min_adv:
+                            actions.append(Action(
+                                "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
+                                **cmp_fields,
+                                reason=(f"{base_txt} < 最优资费套利 {best.coin} 净期望 ${arb_val:.2f}，"
+                                        f"但增量 ${adv:.2f} 低于最小优势 ${min_adv:.2f}，继续持有"),
+                            ))
                         else:
                             used_coins.add(best.coin.upper())
                             closing.add(pos.id)
                             pending_opens += 1
+                            # 备选同样要严格优于继续持有且达到最小优势，才可替代首选执行
+                            fallbacks = [c for c in alternatives(funding_cands, best)
+                                         if self._meaningful_advantage(
+                                             self.net_horizon_pct(c) / 100.0 * pos.notional_usd - hold_val,
+                                             min_adv)]
                             actions.append(Action(
                                 "ROTATE", position_id=pos.id, coin=pos.coin, candidate=best,
+                                fallback_candidates=fallbacks,
                                 live_apr_pct=pos.last_apr_pct,
                                 gain_pct=round(self.gain_pct(pos, best), 4),
                                 cost_pct=round(self.switch_cost_pct(pos, best), 4),
                                 **cmp_fields,
                                 reason=(f"{base_txt} < 市场最优资费套利 {best.coin} 净期望 "
-                                        f"${arb_val:.2f}（{self.horizon_h:g}h，APR {best.apr_pct:,.0f}%）"
+                                        f"${arb_val:.2f}（{self.horizon_h:g}h，APR {best.apr_pct:,.0f}%，"
+                                        f"增量 ${adv:+.2f} ≥ 最小优势 ${min_adv:.2f}）"
                                         f" → 平仓价差仓位，转而做套利"),
                             ))
                     else:
@@ -501,42 +806,51 @@ class RotationPolicy:
                 continue
 
             # ---------------- 资费仓位规则 ----------------
-            # 1) 优势消失
-            if pos.last_apr_pct < self.exit_min_apr:
+            # 1) 优势消失：资费反转/≤0、APR 低于阈值、或未来窗口扣平仓成本净收益 ≤ 0
+            exit_why = self.funding_exit_reason(pos)
+            if exit_why is not None:
                 if pos.low_apr_streak >= self.exit_confirm_cycles:
-                    cand = (take_candidate(funding_cands)
-                            if (self._daily_ok(store, now) and not risk_paused) else None)
+                    cand = (take_candidate(cands)
+                            if (self._daily_ok(store, now) and not risk_paused and not basis_warn)
+                            else None)
                     closing.add(pos.id)
                     if cand is not None:
                         used_coins.add(cand.coin.upper())
                         pending_opens += 1
                         actions.append(Action(
                             "ROTATE", position_id=pos.id, coin=pos.coin, candidate=cand,
+                            fallback_candidates=alternatives(cands, cand),
                             live_apr_pct=pos.last_apr_pct,
                             gain_pct=round(self.gain_pct(pos, cand), 4),
                             cost_pct=round(self.switch_cost_pct(pos, cand), 4),
-                            reason=(f"优势消失(APR {pos.last_apr_pct:,.0f}% < {self.exit_min_apr:g}%，"
-                                    f"连续 {pos.low_apr_streak} 轮) → 平掉换更优 {cand.coin} "
-                                    f"(APR {cand.apr_pct:,.0f}%)"),
+                            reason=(f"{exit_why}，连续 {pos.low_apr_streak} 轮 → 平掉换更优 "
+                                    f"{cand.coin} ({self.candidate_label(cand)})"),
                         ))
                     else:
-                        tail = ("风险暂停期间不开新仓 → 平仓" if risk_paused
-                                else "无合格替代 → 平仓")
+                        tail = ("基差风险告警期间不开新仓 → 平仓" if basis_warn
+                                else ("风险暂停期间不开新仓 → 平仓" if risk_paused
+                                      else "无合格替代 → 平仓"))
                         actions.append(Action(
                             "CLOSE", position_id=pos.id, coin=pos.coin,
                             live_apr_pct=pos.last_apr_pct,
-                            reason=(f"优势消失(APR {pos.last_apr_pct:,.0f}% < {self.exit_min_apr:g}%，"
-                                    f"连续 {pos.low_apr_streak} 轮)，{tail}"),
+                            reason=f"{exit_why}，连续 {pos.low_apr_streak} 轮，{tail}",
                         ))
                 else:
                     actions.append(Action(
                         "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
-                        reason=(f"APR {pos.last_apr_pct:,.0f}% 低于阈值 {self.exit_min_apr:g}%，"
-                                f"待确认 {pos.low_apr_streak}/{self.exit_confirm_cycles}"),
+                        reason=(f"{exit_why}，待确认 {pos.low_apr_streak}/{self.exit_confirm_cycles}"),
                     ))
                 continue
 
-            # 2) 更优机会：两腿都结算后，按平均时薪与市场资费候选比较
+            # 1b) 基差风险告警期：禁止轮换/新开仓，继续持有原仓等待恢复（正常 CLOSE 仍可走上面的失效/紧急通道）
+            if basis_warn:
+                actions.append(Action(
+                    "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
+                    reason="基差风险告警期间禁止轮换/新开仓，继续持有原仓等待风险恢复",
+                ))
+                continue
+
+            # 2) 更优机会：两腿都结算后，按共同未来窗口增量净收益与市场候选比较
             if not funding_both_legs_settled(pos):
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
@@ -552,23 +866,38 @@ class RotationPolicy:
                 ))
                 continue
 
-            best = take_candidate(funding_cands)
+            best = take_candidate(cands)
             cur_hourly = self.current_funding_hourly_usd(pos)
             if best is None:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     current_hourly_usd=round(cur_hourly, 6),
-                    reason=f"无更优资费候选，继续持有吃资费（当前约 ${cur_hourly:+.4f}/h）",
+                    reason=f"无更优候选，继续持有吃资费（当前约 ${cur_hourly:+.4f}/h）",
                 ))
                 continue
             gain = self.gain_pct(pos, best)
             cost = self.switch_cost_pct(pos, best)
             best_hourly = self.expected_hourly_net_usd(best, pos.notional_usd)
+            hold_usd = self.hold_window_usd(pos)
+            switch_usd = self.switch_window_usd(pos, best)
+            adv = switch_usd - hold_usd if math.isfinite(switch_usd) else float("-inf")
+            min_adv = self.min_rotate_advantage_usd(pos)
+            win_fields = dict(
+                current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
+                hold_window_h=self.horizon_h, hold_window_usd=round(hold_usd, 6),
+                switch_window_usd=(round(switch_usd, 6) if math.isfinite(switch_usd) else None),
+                **self._adv_fields(adv, pos.notional_usd, min_adv),
+            )
+            best_desc = (f"更优年化 {best.coin}[价差]：市场净时薪 ${best_hourly:.4f}/h"
+                         f"（年化 {self.annualized_net_pct(best):,.0f}%，预计 "
+                         f"{self.price_conv_hours(best) or 0.0:.1f}h 收敛，净 {self.expected_net_pct(best):+.3f}%）"
+                         if best.mode == "price" and self.price_convergence_enabled
+                         else f"更优时薪 {best.coin}：市场净时薪 ${best_hourly:.4f}/h")
             if not self._daily_ok(store, now):
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     gain_pct=round(gain, 4), cost_pct=round(cost, 4),
-                    current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
+                    **win_fields,
                     reason=f"候选 {best.coin} 时薪更优，但单日开仓已达上限 {self.max_opens_per_day}",
                 ))
             elif risk_paused:
@@ -576,27 +905,47 @@ class RotationPolicy:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     gain_pct=round(gain, 4), cost_pct=round(cost, 4),
-                    current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
+                    **win_fields,
                     reason=(f"候选 {best.coin} 时薪更优，但风险暂停中（剩余 {remain_min:.1f} 分钟）"
                             f"暂不轮换"),
                 ))
-            elif best_hourly > cur_hourly + 1e-9:
+            elif self._meaningful_advantage(adv, min_adv):
                 used_coins.add(best.coin.upper())
                 closing.add(pos.id)
                 pending_opens += 1
+                # 首选可能因某交易所模拟盘/实盘不支持下单而不可执行：
+                # 其余候选（按年化净收益降序）仍须在同一共同窗口达到最小优势才可作为备选
+                fallbacks = [c for c in alternatives(cands, best)
+                             if self._meaningful_advantage(
+                                 self.rotate_advantage_usd(pos, c, hold_usd), min_adv)]
+                switch_txt = (f"{best_desc} > 当前 ${cur_hourly:.4f}/h"
+                              f"（{self.horizon_h:g}h 增量 ${adv:+.2f} ≥ 最小优势 ${min_adv:.2f}）"
+                              f" → 平掉换价差"
+                              if best.mode == "price" and self.price_convergence_enabled
+                              else (f"{best_desc} > 当前 ${cur_hourly:.4f}/h（{self.horizon_h:g}h 多赚 "
+                                    f"{gain:.3f}% > 切换成本 {cost:.3f}%；共同窗口增量 "
+                                    f"${adv:+.2f} ≥ 最小优势 ${min_adv:.2f}）"))
                 actions.append(Action(
                     "ROTATE", position_id=pos.id, coin=pos.coin, candidate=best,
+                    fallback_candidates=fallbacks,
                     live_apr_pct=pos.last_apr_pct, gain_pct=round(gain, 4), cost_pct=round(cost, 4),
-                    current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
-                    reason=(f"更优时薪 {best.coin}：市场净时薪 ${best_hourly:.4f}/h > 当前 "
-                            f"${cur_hourly:.4f}/h（{self.horizon_h:g}h 多赚 {gain:.3f}% > "
-                            f"切换成本 {cost:.3f}%）"),
+                    **win_fields,
+                    reason=switch_txt,
+                ))
+            elif math.isfinite(adv) and adv > 1e-9:
+                actions.append(Action(
+                    "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
+                    gain_pct=round(gain, 4), cost_pct=round(cost, 4),
+                    **win_fields,
+                    reason=(f"市场最优时薪 {best.coin} ${best_hourly:.4f}/h > 当前 "
+                            f"${cur_hourly:.4f}/h，但 {self.horizon_h:g}h 增量净收益 ${adv:+.2f} "
+                            f"低于最小优势 ${min_adv:.2f}，继续持有吃资费"),
                 ))
             else:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     gain_pct=round(gain, 4), cost_pct=round(cost, 4),
-                    current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
+                    **win_fields,
                     reason=(f"市场最优时薪 {best.coin} ${best_hourly:.4f}/h ≤ 当前 "
                             f"${cur_hourly:.4f}/h，不足以覆盖切换成本，继续持有吃资费"),
                 ))
@@ -606,6 +955,8 @@ class RotationPolicy:
         if slots > 0 and risk_paused:
             remain_min = max(0.0, paused_until - now) / 60.0
             actions.append(Action("NONE", reason=f"风险暂停中（剩余 {remain_min:.1f} 分钟），暂不开新仓"))
+        elif slots > 0 and any_basis_warn:
+            actions.append(Action("NONE", reason="基差风险告警期间禁止新开仓，等待风险恢复"))
         else:
             for cand in cands:
                 if slots <= 0:
@@ -618,13 +969,24 @@ class RotationPolicy:
                 used_coins.add(cand.coin.upper())
                 slots -= 1
                 mode_txt = "价差" if cand.mode == "price" else "资费"
-                spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%×折算 {self.price_spread_haircut:g}"
-                              if cand.mode == "price" else "")
+                if cand.mode == "price" and self.price_convergence_enabled:
+                    spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%×折算 {self.price_spread_haircut:g}，"
+                                  f"历史收敛均速 {cand.conv_speed_pct_h or 0.0:.3f}%/h、预计 "
+                                  f"{self.price_conv_hours(cand) or 0.0:.1f}h 收敛")
+                    period_txt = f"净收益 {self.expected_net_pct(cand):+.3f}% 年化 {self.annualized_net_pct(cand):,.0f}%"
+                else:
+                    if cand.mode == "funding":
+                        spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%"
+                                      f"（基差不计入成本，按不变记 0）"
+                                      if cand.price_gap_pct is not None else "")
+                    else:
+                        spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%×折算 "
+                                      f"{self.price_spread_haircut:g}")
+                    period_txt = f"{self.horizon_h:g}h 净期望 {self.expected_net_pct(cand):+.3f}%"
                 actions.append(Action(
                     "OPEN", coin=cand.coin, candidate=cand,
                     reason=(f"仓位空余，开最优候选[{mode_txt}]（费率差 {cand.gap_8h_pct:+.4f}%/8h，"
-                            f"APR {cand.apr_pct:,.0f}%{spread_txt}，"
-                            f"{self.horizon_h:g}h 净期望 {self.expected_net_pct(cand):+.3f}%）"),
+                            f"APR {cand.apr_pct:,.0f}%{spread_txt}，{period_txt}）"),
                 ))
 
         if not actions:

@@ -23,12 +23,14 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from config import settings
-from executor.clients.base import BUY, SELL, OrderResult, TradingClient
+from executor.clients.base import (BUY, SELL, OrderResult, TradingClient,
+                                   is_uncertain_error, make_client_order_id)
 
 HEDGED = "HEDGED"
 RECOVERED = "RECOVERED"
 NO_FILL = "NO_FILL"
 NAKED = "NAKED"
+UNCERTAIN = "UNCERTAIN"
 REJECTED = "REJECTED"
 # 单批状态
 B_FILLED = "FILLED"
@@ -36,6 +38,7 @@ B_PARTIAL = "PARTIAL"
 B_NO_FILL = "NO_FILL"
 B_RECOVERED = "RECOVERED"
 B_NAKED = "NAKED"
+B_UNCERTAIN = "UNCERTAIN"
 
 
 def spread_pct(p_long: float, p_short: float) -> float:
@@ -104,7 +107,7 @@ class ScaleInReport:
 
     @property
     def protected(self) -> bool:
-        return self.state in (HEDGED, RECOVERED, NO_FILL)
+        return self.state in (HEDGED, RECOVERED, NO_FILL, UNCERTAIN)
 
     @property
     def filled_batches(self) -> int:
@@ -206,22 +209,50 @@ class ScaledHedgeExecutor:
         avg_s = (usd_short + qb_short * p_short) / nb_s if nb_s > 0 else p_short
         return spread_pct(avg_l, avg_s)
 
+    @staticmethod
+    def _place_limit(client: TradingClient, symbol: str, side: str, qty: float, price: float,
+                     client_order_id: str) -> OrderResult:
+        try:
+            return client.place_ioc_limit(symbol, side, qty, price, client_order_id=client_order_id)
+        except TypeError as exc:
+            if "client_order_id" not in str(exc):
+                raise
+            return client.place_ioc_limit(symbol, side, qty, price)
+
+    @staticmethod
+    def _place_market(client: TradingClient, symbol: str, side: str, qty: float,
+                      client_order_id: str) -> OrderResult:
+        try:
+            return client.place_ioc_market(symbol, side, qty, reduce_only=True,
+                                           client_order_id=client_order_id)
+        except TypeError as exc:
+            if "client_order_id" not in str(exc):
+                raise
+            return client.place_ioc_market(symbol, side, qty, reduce_only=True)
+
     def _unwind(self, client: TradingClient, symbol: str, side: str, qty_native: float,
                 eps_native: float) -> tuple[list[OrderResult], float]:
         """把单批多成交的 qty_native 张用 reduce-only 市价平掉（循环到 hard_limit）。
 
         返回 (回撤单列表, 尚未回撤的张数)。只动多出来的部分，不碰之前批次已建好的对冲仓。
+        若回撤单结果不明（超时/断连），立即停止，不盲目重复下单，由上层按裸仓停机。
         """
         orders: list[OrderResult] = []
         remaining = max(0.0, float(qty_native))
         deadline = time.perf_counter() + self.hard_limit
         while remaining > eps_native and time.perf_counter() < deadline:
+            cid = make_client_order_id("unw")
             try:
-                r = client.place_ioc_market(symbol, side, remaining, reduce_only=True)
+                r = self._place_market(client, symbol, side, remaining, cid)
             except Exception as exc:  # noqa: BLE001
                 r = OrderResult(ok=False, exchange=client.name, symbol=symbol, side=side,
-                                qty=remaining, error=str(exc)[:160])
+                                qty=remaining, error=str(exc)[:160], client_order_id=cid,
+                                uncertain=is_uncertain_error(exc))
+            if not r.client_order_id:
+                r.client_order_id = cid
             orders.append(r)
+            if r.uncertain:
+                break
             filled = r.filled_qty if r.filled else 0.0
             remaining = max(0.0, remaining - filled)
             if remaining <= eps_native:
@@ -232,33 +263,44 @@ class ScaledHedgeExecutor:
     def _fire_pair(self, c_long: TradingClient, c_short: TradingClient,
                    sym_long: str, sym_short: str,
                    q_long: float, q_short: float,
-                   p_long: float, p_short: float) -> tuple[OrderResult, OrderResult]:
+                   p_long: float, p_short: float,
+                   coid_long: str = "", coid_short: str = "") -> tuple[OrderResult, OrderResult]:
         barrier = threading.Barrier(2)
+        cid_l = coid_long or make_client_order_id("lng")
+        cid_s = coid_short or make_client_order_id("sht")
 
-        def fire(client: TradingClient, side: str, sym: str, qty: float, price: float) -> OrderResult:
+        def fire(client: TradingClient, side: str, sym: str, qty: float, price: float,
+                 cid: str) -> OrderResult:
             barrier.wait(timeout=self.leg_timeout)
             try:
-                return client.place_ioc_limit(sym, side, qty, price)
+                return self._place_limit(client, sym, side, qty, price, cid)
             except Exception as exc:  # noqa: BLE001
                 return OrderResult(ok=False, exchange=client.name, symbol=sym, side=side,
-                                   qty=qty, error=str(exc)[:160], ts=time.time())
+                                   qty=qty, error=str(exc)[:160], client_order_id=cid,
+                                   uncertain=is_uncertain_error(exc), ts=time.time())
 
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="scale")
         try:
-            f_l = pool.submit(fire, c_long, BUY, sym_long, q_long, p_long)
-            f_s = pool.submit(fire, c_short, SELL, sym_short, q_short, p_short)
+            f_l = pool.submit(fire, c_long, BUY, sym_long, q_long, p_long, cid_l)
+            f_s = pool.submit(fire, c_short, SELL, sym_short, q_short, p_short, cid_s)
             try:
                 lr = f_l.result(timeout=self.leg_timeout + 1)
             except FutureTimeout:
                 lr = OrderResult(ok=False, exchange=c_long.name, symbol=sym_long, side=BUY,
-                                 qty=q_long, error="腿超时")
+                                 qty=q_long, error="腿超时（结果不明）", client_order_id=cid_l,
+                                 uncertain=True)
             try:
                 sr = f_s.result(timeout=self.leg_timeout + 1)
             except FutureTimeout:
                 sr = OrderResult(ok=False, exchange=c_short.name, symbol=sym_short, side=SELL,
-                                 qty=q_short, error="腿超时")
+                                 qty=q_short, error="腿超时（结果不明）", client_order_id=cid_s,
+                                 uncertain=True)
         finally:
             pool.shutdown(wait=False)
+        if not lr.client_order_id:
+            lr.client_order_id = cid_l
+        if not sr.client_order_id:
+            sr.client_order_id = cid_s
         return lr, sr
 
     # ------------------------------------------------------------------ 主流程
@@ -274,6 +316,7 @@ class ScaledHedgeExecutor:
         price_mult_map: dict[str, float] | None = None,
         batches: int | None = None,
         slip_tol_pct: float | None = None,
+        min_spread_pct: float | None = None,
     ) -> ScaleInReport:
         t_start = time.perf_counter()
         long_ex, short_ex = long_exchange.lower(), short_exchange.lower()
@@ -356,11 +399,23 @@ class ScaledHedgeExecutor:
 
         init_spread = spread_pct(ask_coin_l, bid_coin_s)
         tol_pct = self.slip_tol_pct if slip_tol_pct is None else float(slip_tol_pct)
+        abs_floor = None if min_spread_pct is None else float(min_spread_pct)
+        if abs_floor is not None and init_spread <= abs_floor + 1e-9:
+            report.init_spread_pct = init_spread
+            report.floor_spread_pct = abs_floor
+            report.detail = (f"初始价差 {init_spread:+.4f}% 未高于绝对保本下限 {abs_floor:+.4f}%，拒绝建仓")
+            mark(f"结果 REJECTED：{report.detail}")
+            return report
         floor_spread = init_spread - tol_pct
+        if abs_floor is not None:
+            floor_spread = max(floor_spread, abs_floor)
         report.init_spread_pct = init_spread
         report.floor_spread_pct = floor_spread
+        floor_txt = f" 下限 {floor_spread:+.4f}%"
+        if abs_floor is not None:
+            floor_txt += f"（绝对保本下限 {abs_floor:+.4f}%）"
         mark(f"分批建仓开始：目标每腿≈${total_notional_usd:g}（币本位共≈{target_base0:g} 币，{len(child_usds)} 批×约 ${total_notional_usd / len(child_usds):.2f}）"
-             f" 初始价差 {init_spread:+.4f}% 下限 {floor_spread:+.4f}%")
+             f" 初始价差 {init_spread:+.4f}%{floor_txt}")
 
         # 累计：两腿币本位数量（目标完全相同，成交不齐时回撤多余部分，仅留极小的取整残差）
         base_long = 0.0
@@ -370,6 +425,7 @@ class ScaledHedgeExecutor:
         unwound_any = False
         stop_all = False
         naked_detail = ""
+        uncertain_detail = ""
 
         for idx, q_target_usd in enumerate(child_usds):
             batch = BatchReport(index=idx + 1, target_usd=q_target_usd)
@@ -468,10 +524,27 @@ class ScaledHedgeExecutor:
                                     f"（多:{why_l or 'ok'} 空:{why_s or 'ok'}）")
                     break
 
+                coid_l = make_client_order_id(f"l{idx}{attempt}")
+                coid_s = make_client_order_id(f"s{idx}{attempt}")
                 lr, sr = self._fire_pair(c_long, c_short, sym[long_ex], sym[short_ex],
-                                         q_long, q_short, p_long, p_short)
+                                         q_long, q_short, p_long, p_short, coid_l, coid_s)
                 batch.long_limit, batch.short_limit = p_long, p_short
                 batch.long_result, batch.short_result = lr, sr
+                if lr.uncertain or sr.uncertain:
+                    confirmed = ""
+                    if base_long > eps_base or base_short > eps_base:
+                        confirmed = (f"；此前批次已确认成交 币本位 多 {base_long:g}/空 {base_short:g} 币，"
+                                     f"可能已有真实仓位")
+                    err_l = f"{lr.error}[id={lr.client_order_id}]" if lr.uncertain else (
+                        "成交" if lr.filled else lr.error)
+                    err_s = f"{sr.error}[id={sr.client_order_id}]" if sr.uncertain else (
+                        "成交" if sr.filled else sr.error)
+                    batch.state = B_UNCERTAIN
+                    batch.detail = (f"下单结果不明（多:{err_l}；空:{err_s}），"
+                                    f"禁止自动重试/回撤，需人工核对")
+                    uncertain_detail = f"批{idx + 1} {batch.detail}{confirmed}"
+                    mark(f"❗批{idx + 1} 下单结果不明，停止后续批次：{batch.detail}")
+                    break
                 fb_long = lr.filled_qty * m_long if lr.filled else 0.0
                 fb_short = sr.filled_qty * m_short if sr.filled else 0.0
                 avg_l = lr.avg_price if (lr and lr.avg_price > 0) else p_long
@@ -558,11 +631,11 @@ class ScaledHedgeExecutor:
                     break
 
             # ---- 批次收尾 ----
-            if batch.state == B_NAKED:
+            if batch.state in (B_NAKED, B_UNCERTAIN):
                 stop_all = True
             elif not accepted:
                 stop_all = True
-            if batch.state == B_NAKED:
+            if batch.state in (B_NAKED, B_UNCERTAIN):
                 break
             if accepted and idx < len(child_usds) - 1 and self.pause_s > 0:
                 time.sleep(self.pause_s)
@@ -574,6 +647,12 @@ class ScaledHedgeExecutor:
         report.filled_qty_base_short = base_short
         report.filled_notional_long_usd = usd_long
         report.filled_notional_short_usd = usd_short
+        if uncertain_detail:
+            report.state = UNCERTAIN
+            report.detail = uncertain_detail
+            mark(f"结果 UNCERTAIN：{uncertain_detail}")
+            return report
+
         if naked_detail:
             report.state = NAKED
             report.detail = naked_detail

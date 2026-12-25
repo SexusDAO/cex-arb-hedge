@@ -15,7 +15,8 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo, TradingClient
+from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo,
+                                   TradingClient, is_uncertain_error, make_client_order_id)
 
 
 class BitgetClient(TradingClient):
@@ -28,7 +29,8 @@ class BitgetClient(TradingClient):
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
                  proxies: dict | None = None, timeout: float = 5.0,
-                 base_url: str | None = None, demo: bool = False) -> None:
+                 base_url: str | None = None, demo: bool = False,
+                 order_timeout: float | None = None) -> None:
         if not api_key or not api_secret or not passphrase:
             raise LiveClientUnavailable(
                 "bitget: 缺少 API Key/Secret/Passphrase（BITGET_API_KEY / BITGET_API_SECRET / BITGET_API_PASSPHRASE）")
@@ -39,6 +41,7 @@ class BitgetClient(TradingClient):
         self.passphrase = passphrase
         self.proxies = proxies
         self.timeout = timeout
+        self.order_timeout = float(order_timeout) if order_timeout else float(timeout)
         self.session = requests.Session()
         self._rules: dict[str, InstrumentRules] = {}
         self._fees: dict[str, float] = {}
@@ -46,23 +49,25 @@ class BitgetClient(TradingClient):
 
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
-                 body: dict | None = None, signed: bool = False):
+                 body: dict | None = None, signed: bool = False,
+                 timeout: float | None = None):
         qs = urlencode(query or {})
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
         request_path = path + (f"?{qs}" if qs and method.upper() == "GET" else "")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.demo:
+            # 模拟盘网关的公开行情/合约列表同样要带 paptrading: 1，否则会拿到主站标的（模拟盘并不支持）
+            headers["paptrading"] = "1"
         if signed:
             ts = str(int(time.time() * 1000))
             payload = f"{ts}{method.upper()}{request_path}{body_str}"
             sign = base64.b64encode(hmac.new(self.api_secret, payload.encode(), hashlib.sha256).digest()).decode()
             headers.update({"ACCESS-KEY": self.api_key, "ACCESS-SIGN": sign,
                             "ACCESS-TIMESTAMP": ts, "ACCESS-PASSPHRASE": self.passphrase})
-            if self.demo:
-                # 仅签名请求带 paptrading: 1（模拟盘网关不提供公开时间接口，ping 用 v3 行情）
-                headers["paptrading"] = "1"
         url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
         resp = self.session.request(method, url, data=body_str if body is not None else None,
-                                    headers=headers, proxies=self.proxies, timeout=self.timeout)
+                                    headers=headers, proxies=self.proxies,
+                                    timeout=self.timeout if timeout is None else timeout)
         try:
             payload = resp.json()
         except ValueError:
@@ -105,8 +110,9 @@ class BitgetClient(TradingClient):
         return self._mult.get(symbol, 1.0)
 
     def _submit(self, symbol: str, side: str, qty: float, price: float | None,
-                reduce_only: bool) -> OrderResult:
+                reduce_only: bool, client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
+        cid = client_order_id or make_client_order_id(self.name)
         is_limit = price is not None and price > 0
         body = {
             "category": self.CATEGORY,
@@ -114,6 +120,7 @@ class BitgetClient(TradingClient):
             "qty": f"{qty:.8f}".rstrip("0").rstrip("."),
             "side": "buy" if side.upper() == BUY else "sell",
             "orderType": "limit" if is_limit else "market",
+            "clientOid": cid,
         }
         if is_limit:
             body["price"] = f"{price:.10f}".rstrip("0").rstrip(".")
@@ -121,8 +128,15 @@ class BitgetClient(TradingClient):
         if reduce_only:
             body["reduceOnly"] = "yes"
         try:
-            placed = self._request("POST", "/api/v3/trade/place-order", body=body, signed=True)
-            order_id = str((placed or {}).get("orderId", "")) if isinstance(placed, dict) else ""
+            placed = self._request("POST", "/api/v3/trade/place-order", body=body, signed=True,
+                                   timeout=self.order_timeout)
+        except Exception as exc:  # noqa: BLE001
+            return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, client_order_id=cid,
+                               uncertain=is_uncertain_error(exc), ts=time.time())
+        order_id = str((placed or {}).get("orderId", "")) if isinstance(placed, dict) else ""
+        try:
             detail = self._request("GET", "/api/v3/trade/order-info",
                                    query={"orderId": order_id}, signed=True) or {}
             if isinstance(detail, list):
@@ -133,24 +147,30 @@ class BitgetClient(TradingClient):
             )
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
-                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
-                               reduce_only=reduce_only, ts=time.time())
+                               order_id=order_id, client_order_id=cid,
+                               error=f"订单已提交但回查失败：{str(exc)[:140]}",
+                               latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, uncertain=True, ts=time.time())
         return OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
                            filled_qty=filled, avg_price=avg, order_id=order_id,
                            error="" if filled > 0 else f"未成交 status={detail.get('orderStatus')}",
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
-                           reduce_only=reduce_only, raw=detail, ts=time.time())
+                           reduce_only=reduce_only, client_order_id=cid, raw=detail, ts=time.time())
 
-    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
-        return self._submit(symbol, side, qty, None, reduce_only)
+    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
+                         client_order_id: str = "") -> OrderResult:
+        return self._submit(symbol, side, qty, None, reduce_only, client_order_id)
 
     def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
-                        reduce_only: bool = False) -> OrderResult:
-        return self._submit(symbol, side, qty, price, reduce_only)
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
+        return self._submit(symbol, side, qty, price, reduce_only, client_order_id)
 
-    def _positions(self, symbol: str) -> list[dict]:
+    def _positions(self, symbol: str | None = None) -> list[dict]:
+        query = {"category": self.CATEGORY}
+        if symbol:
+            query["symbol"] = symbol
         data = self._request("GET", "/api/v3/position/current-position",
-                             query={"category": self.CATEGORY, "symbol": symbol}, signed=True)
+                             query=query, signed=True)
         if isinstance(data, dict):
             rows = data.get("list") or []
         elif isinstance(data, list):
@@ -159,12 +179,25 @@ class BitgetClient(TradingClient):
             rows = []
         return rows
 
+    @staticmethod
+    def _signed_qty(r: dict) -> float:
+        raw = float(r.get("total") or 0)
+        if abs(raw) <= 1e-12:
+            return 0.0
+        side = ""
+        for key in ("posSide", "holdSide"):
+            val = str(r.get(key) or "").lower()
+            if val and val != "net":
+                side = val
+                break
+        if side in ("short", "sell"):
+            return -abs(raw)
+        if side in ("long", "buy"):
+            return abs(raw)
+        return raw
+
     def position_qty(self, symbol: str) -> float:
-        total = 0.0
-        for r in self._positions(symbol):
-            qty = abs(float(r.get("total") or 0))
-            total += qty if str(r.get("posSide", "long")).lower() == "long" else -qty
-        return total
+        return sum(self._signed_qty(r) for r in self._positions(symbol))
 
     def ping(self) -> tuple[bool, str]:
         try:
@@ -221,10 +254,8 @@ class BitgetClient(TradingClient):
         if not rows:
             return None
         r = rows[0]
-        qty = abs(float(r.get("total") or 0))
-        signed = qty if str(r.get("posSide", "long")).lower() == "long" else -qty
         return RiskInfo(
-            exchange=self.name, symbol=symbol, position_qty=signed,
+            exchange=self.name, symbol=symbol, position_qty=self._signed_qty(r),
             leverage=float(r.get("leverage") or 0),
             mark_price=float(r.get("markPrice") or 0) or None,
             liq_price=float(r.get("liquidationPrice") or 0) or None,
@@ -244,3 +275,50 @@ class BitgetClient(TradingClient):
             return (bid, ask) if bid > 0 and ask > 0 else None
         except Exception:  # noqa: BLE001
             return None
+
+    def order_book(self, symbol: str, limit: int = 20
+                   ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
+        try:
+            d = self._request("GET", "/api/v3/market/orderbook",
+                              query={"category": self.CATEGORY, "symbol": symbol, "limit": str(int(limit))})
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(d, list):
+            d = d[0] if d else {}
+        if not isinstance(d, dict):
+            return None
+
+        def _levels(rows) -> list[tuple[float, float]]:
+            out: list[tuple[float, float]] = []
+            for row in rows or []:
+                try:
+                    if isinstance(row, dict):
+                        p = float(row.get("p") or row.get("price") or 0)
+                        q = abs(float(row.get("s") or row.get("size") or 0))
+                    else:
+                        p, q = float(row[0]), abs(float(row[1]))
+                    if p > 0 and q > 0:
+                        out.append((p, q))
+                except (TypeError, ValueError, IndexError):
+                    continue
+            return out
+
+        bids = _levels(d.get("bids") or d.get("buy") or d.get("b"))
+        asks = _levels(d.get("asks") or d.get("sell") or d.get("a"))
+        return (bids, asks) if bids and asks else None
+
+    def open_positions(self) -> dict[str, float] | None:
+        try:
+            rows = self._positions(None)
+        except Exception:  # noqa: BLE001
+            return None
+        out: dict[str, float] = {}
+        for r in rows:
+            sym = str(r.get("symbol") or "")
+            if not sym:
+                continue
+            signed = self._signed_qty(r)
+            if abs(signed) <= 1e-12:
+                continue
+            out[sym] = out.get(sym, 0.0) + signed
+        return out

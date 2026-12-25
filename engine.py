@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import sys
 import time
 from datetime import datetime
@@ -22,20 +23,66 @@ from pathlib import Path
 
 from config import settings
 from config.console import ensure_utf8_stdout
+from core.alerts import AlertManager
 from core.funding import (FundingRouter, TRANSFER_ACTIVE_STATES, TRANSFER_COMPLETED,
                           TRANSFER_FAILED, TRANSFER_SKIPPED)
 from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_HALT,
-                              LEVEL_OK, LEVEL_WARN, entry_settlement_guard, settlement_guard_until)
-from core.policy import (Action, RotationPolicy, funding_hourly_usd, next_funding_income_usd,
-                         oneway_fee_pct, position_entry_price_gap_pct, price_carry_gone)
+                              LEVEL_OK, LEVEL_WARN, entry_settlement_guard,
+                              profit_leg_ttf_guard, reconcile_state_on_startup,
+                              settlement_guard_until)
+from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_usd,
+                         funding_carry_gone, funding_forward_net_pct, funding_hourly_usd,
+                         next_funding_income_usd, oneway_fee_pct,
+                         position_entry_price_gap_pct, price_carry_gone, trade_cost_pct)
 from core.state import Position, StateStore
 from executor.atomic_order import (CLOSE_NAKED, NAKED, NO_QTY, PARTIAL_CLOSED, PARTIAL_FAILED,
                                    PARTIAL_NAKED, AtomicHedgeExecutor, CloseReport, HedgeReport,
                                    PartialCloseReport)
 from executor.clients import build_clients, describe
-from executor.scale_in import ScaledHedgeExecutor, ScaleInReport
+from executor.clients.base import BUY, SELL
+from executor.scale_in import ScaledHedgeExecutor, ScaleInReport, UNCERTAIN, spread_pct
 from signals.listener import SignalListener, format_opportunities
 from signals.models import Opportunity, match_pair_quote
+from signals.spread_history import SpreadHistoryProvider
+
+
+def depth_vwap_impact_bps(
+    book: tuple[list[tuple[float, float]], list[tuple[float, float]]],
+    side: str,
+    target_native_qty: float,
+) -> tuple[bool, float, float, float]:
+    """按盘口逐档吃单估算 VWAP 冲击（bps）。返回 (深度是否足够, 冲击bps, 已成交张数, VWAP)。"""
+    bids, asks = book
+    if side.upper() == BUY:
+        levels = sorted(((float(p), float(q)) for p, q in (asks or []) if float(p) > 0 and float(q) > 0),
+                        key=lambda x: x[0])
+        top = levels[0][0] if levels else 0.0
+    else:
+        levels = sorted(((float(p), float(q)) for p, q in (bids or []) if float(p) > 0 and float(q) > 0),
+                        key=lambda x: -x[0])
+        top = levels[0][0] if levels else 0.0
+    target = float(target_native_qty)
+    if top <= 0 or target <= 0:
+        return False, float("inf"), 0.0, 0.0
+    remaining = target
+    cost = 0.0
+    filled = 0.0
+    stop_eps = max(target * 1e-9, 1e-12)
+    for price, qty in levels:
+        take = min(remaining, qty)
+        cost += take * price
+        filled += take
+        remaining -= take
+        if remaining <= stop_eps:
+            break
+    if filled + stop_eps < target:
+        return False, float("inf"), filled, (cost / filled if filled > 0 else 0.0)
+    vwap = cost / filled
+    if side.upper() == BUY:
+        impact = (vwap / top - 1.0) * 10000.0
+    else:
+        impact = (1.0 - vwap / top) * 10000.0
+    return True, max(0.0, impact), filled, vwap
 
 
 class ArbEngine:
@@ -54,12 +101,21 @@ class ArbEngine:
         pages: int | None = None,
         scaled_executor: ScaledHedgeExecutor | None = None,
         leverage: float | None = None,
+        alerts: AlertManager | None = None,
+        price_history: SpreadHistoryProvider | None = None,
+        price_conv_top_n: int | None = None,
     ) -> None:
         self.listener = listener
         self.executor = executor
         self.clients = {k.lower(): v for k, v in clients.items()}
         self.store = store
         self.policy = policy or RotationPolicy(fee_bps=listener.fee_bps)
+        self.price_history = price_history
+        if self.price_history is not None:
+            # 注入历史收敛提供者才启用价差收敛模型（按价差排名校验前 PRICE_CONV_TOP_N 个候选）
+            self.policy.price_convergence_enabled = True
+        self.price_conv_top_n = max(
+            1, int(settings.PRICE_CONV_TOP_N if price_conv_top_n is None else price_conv_top_n))
         self.source = source if source is not None else (listener.sources[0] if listener.sources else None)
         self._now = now_fn
         self._print = log_fn
@@ -75,6 +131,7 @@ class ArbEngine:
         self._guard_stale_cycles = 0
         self._data_stale_paused = False
         self._restore_log: dict[str, tuple[str, float]] = {}
+        self.alerts = alerts if alerts is not None else AlertManager(log_fn=self._log)
 
     # ------------------------------------------------------------------ 日志
     def _log(self, msg: str = "") -> None:
@@ -101,6 +158,13 @@ class ArbEngine:
             setter(float(price), symbol=symbol)
         except TypeError:
             setter(float(price))
+
+    def _notify(self, text: str, *, key: str = "", level: str = "WARN", force: bool = False) -> bool:
+        """单向异步入队告警；未配置/异常时静默返回 False，不影响交易与风控。"""
+        try:
+            return bool(self.alerts.notify(text, key=key, level=level, force=force))
+        except Exception:  # noqa: BLE001
+            return False
 
     # ------------------------------------------------------------------ 单轮
     def run_once(self) -> dict:
@@ -146,6 +210,9 @@ class ArbEngine:
         # ---------- 1.5 实时费率档（走交易所接口，拿不到就用配置值） ----------
         self._refresh_fees(res.opportunities, now)
 
+        # ---------- 1.6 价差收敛历史估计（对价差排名前 PRICE_CONV_TOP_N 的候选逐个校验） ----------
+        self._estimate_price_convergence(res.opportunities, now)
+
         # ---------- 2. 持仓盯市 ----------
         self._refresh_positions(now)
 
@@ -165,20 +232,14 @@ class ArbEngine:
                 pos = self.store.get_position(act.position_id)
                 if pos is not None:
                     deferred, why, until = settlement_guard_until(pos, now)
+                    if not deferred and settings.PROFIT_LEG_TTF_GUARD_S > 0:
+                        deferred, why, until = profit_leg_ttf_guard(pos, now)
                     if deferred:
                         self._log(
                             f"离场保护：{pos.coin} {why}；普通/轮换离场延后至 "
-                            f"{datetime.fromtimestamp(until):%H:%M:%S} 再评估（紧急风控不受限）"
+                            f"{datetime.fromtimestamp(until):%H:%M:%S} 再评估（紧急风控/分级减仓不受限）"
                         )
                         continue
-            if act.type == "ROTATE" and act.candidate is not None and settings.ENTRY_SETTLE_GUARD:
-                deferred, why, until = entry_settlement_guard(act.candidate, now)
-                if deferred:
-                    self._log(
-                        f"入场保护：新候选 {act.candidate.coin} {why}；暂缓轮换（原仓保留），"
-                        f"待 {datetime.fromtimestamp(until):%H:%M:%S} 后再评估"
-                    )
-                    continue
             if act.type == "OPEN" and act.candidate is not None:
                 if settings.ENTRY_SETTLE_GUARD:
                     deferred, why, until = entry_settlement_guard(act.candidate, now)
@@ -196,22 +257,63 @@ class ArbEngine:
             elif act.type == "ROTATE" and act.candidate is not None:
                 pos = self.store.get_position(act.position_id)
                 if pos is not None:
-                    # 先比较已由 policy 完成；执行前再确认新候选接口/盘口/资金可开，
-                    # 不通过则保留原仓，绝不先平旧仓再发现新仓开不了。
-                    why_rot = self._preflight(
-                        act.candidate, settings.per_leg_notional_usd(),
-                        released_margin_usd=self._rotation_release_estimate(pos),
-                    )
-                    if why_rot:
-                        self.store.set_cooldown(act.candidate.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
-                        self._log(f"轮换取消：新候选 {act.candidate.coin} 开仓前检查未通过（{why_rot}）；"
-                                  f"保留原仓 {pos.coin}，本轮不平仓")
+                    # 先比较已由 policy 完成；执行前按净时薪顺序逐个确认候选可开
+                    # （首选不可执行时自动尝试次优候选），全部不通过则保留原仓，绝不先平旧仓。
+                    cands = [act.candidate]
+                    seen = {act.candidate.coin.upper()}
+                    for c in (act.fallback_candidates or []):
+                        key = c.coin.upper()
+                        if key not in seen:
+                            seen.add(key)
+                            cands.append(c)
+                    chosen = None
+                    failures: list[str] = []
+                    guards: list[tuple[str, str, float]] = []
+                    for cand in cands:
+                        if settings.ENTRY_SETTLE_GUARD:
+                            deferred, why, until = entry_settlement_guard(cand, now)
+                            if deferred:
+                                guards.append((cand.coin, why, until))
+                                continue
+                        why_rot = self._preflight(
+                            cand, settings.per_leg_notional_usd(),
+                            released_margin_usd=self._rotation_release_estimate(pos),
+                        )
+                        if why_rot:
+                            self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
+                            failures.append(f"{cand.coin} 预检失败（{why_rot}）")
+                            continue
+                        chosen = cand
+                        break
+                    if chosen is None:
+                        tried_txt = "；".join(
+                            failures + [f"{coin} 入场保护（{why}）" for coin, why, _ in guards])
+                        if failures:
+                            self._log(f"轮换取消：新候选 {tried_txt}；"
+                                      f"保留原仓 {pos.coin}，本轮不平仓")
+                        else:
+                            first_until = guards[0][2]
+                            self._log(
+                                f"入场保护：新候选 {tried_txt}；暂缓轮换（原仓保留），"
+                                f"待 {datetime.fromtimestamp(first_until):%H:%M:%S} 后再评估"
+                            )
                         self.store.save()
                         continue
-                    rep_close = self._close(pos, now, act.reason)
+                    if chosen is not act.candidate:
+                        hourly = self.policy.expected_hourly_net_usd(chosen, pos.notional_usd)
+                        self._log(
+                            f"轮换备选：首选 {act.candidate.coin} 不可执行"
+                            f"（{'; '.join(failures + [f'{c} 入场保护（{w}）' for c, w, _ in guards])}）；"
+                            f"按净时薪改选 {chosen.coin}（约 ${hourly:.4f}/h），先平 {pos.coin} 再开新仓"
+                        )
+                    close_reason = act.reason
+                    if chosen is not act.candidate:
+                        close_reason = (f"{act.reason}；首选 {act.candidate.coin} 不可执行，"
+                                        f"改换备选 {chosen.coin}")
+                    rep_close = self._close(pos, now, close_reason)
                     reports.append(rep_close)
                     if not self.store.halted and rep_close.closed:
-                        rep_open = self._open(act.candidate, now)
+                        rep_open = self._open(chosen, now)
                         reports.append(rep_open)
                         if rep_open.ok:
                             self.store.bump("rotations", now)
@@ -223,6 +325,59 @@ class ArbEngine:
         self._log_status(now)
         return {"ts": now, "halted": self.store.halted, "actions": actions,
                 "reports": reports, "kept": res.kept, "guard": guard}
+
+    # ------------------------------------------------------------------ 价差收敛估计
+    def _estimate_price_convergence(self, opps: list[Opportunity], now: float) -> None:
+        """对接口价差排名前 PRICE_CONV_TOP_N 的可交易价差候选逐个做历史收敛估计。
+
+        按跨腿价差降序取前 N 个（按腿缓存复用）；Top N 之外的价差候选保持
+        conv_checked=False，策略在收敛模式下不会按未校验假设开仓。
+        """
+        if self.price_history is None or not getattr(self.policy, "price_convergence_enabled", False):
+            return
+        held = {p.coin.upper() for p in self.store.positions if p.status == "OPEN"}
+        black_coins = {c.upper() for c in settings.ENTRY_BLACKLIST_COINS}
+        black_syms = set(settings.ENTRY_BLACKLIST_SYMBOLS)
+        pool: list[Opportunity] = []
+        for o in opps:
+            if o.mode != "price" or o.price_gap_pct is None or o.price_gap_pct <= 0:
+                continue
+            if (o.note or "").startswith("疑似"):
+                continue
+            if o.coin.upper() in held or o.coin.upper() in black_coins:
+                continue
+            if o.long.symbol.lower() in black_syms or o.short.symbol.lower() in black_syms:
+                continue
+            if self.store.in_cooldown(o.coin, now):
+                continue
+            if getattr(self.policy, "price_require_positive_funding", False) and o.gap_8h_pct <= 0:
+                continue
+            pool.append(o)
+        if not pool:
+            return
+        pool.sort(key=lambda o: float(o.price_gap_pct or 0.0), reverse=True)
+        for rank, top in enumerate(pool[:self.price_conv_top_n], start=1):
+            est = self.price_history.estimate(top)
+            top.conv_checked = True
+            top.conv_speed_pct_h = est.speed_pct_h
+            top.conv_hours = est.hours
+            top.conv_samples = int(est.samples or 0)
+            top.conv_narrow_freq_pct = est.narrow_freq_pct
+            top.conv_note = est.note
+            legs = f"{top.coin} 多{top.long.exchange}/空{top.short.exchange}"
+            pos_txt = f"接口价差第 {rank}/{len(pool)}"
+            if est.ok:
+                net = self.policy.expected_net_pct(top)
+                ann = self.policy.annualized_net_pct(top)
+                self._log(
+                    f"价差收敛[{legs}] {pos_txt}（价差 {top.price_gap_pct:+.3f}%）：{est.note} | "
+                    f"两腿资费 {top.gap_8h_pct:+.4f}%/8h 计入后净收益 {net:+.3f}%（年化 {ann:,.0f}%）"
+                )
+            else:
+                self._log(
+                    f"价差收敛[{legs}] {pos_txt}（价差 {top.price_gap_pct:+.3f}%）："
+                    f"不达标 — {est.note}（fail-closed，放弃该价差候选；其余 Top N 候选继续校验）"
+                )
 
     # ------------------------------------------------------------------ 盯市
     def _refresh_positions(self, now: float) -> None:
@@ -252,26 +407,47 @@ class ArbEngine:
                 continue
             ll = pq.legs[pos.long_exchange.lower()]
             sl = pq.legs[pos.short_exchange.lower()]
+            if getattr(pos, "cost_model", 1) < 2 or pos.entry_cost_pct <= 0:
+                # 旧状态迁移：开仓成本只算交易成本（两腿 taker + 滑点），基差单列不计入成本
+                old_cost = pos.entry_cost_pct
+                pos.entry_cost_pct = trade_cost_pct(pos.long_exchange, pos.short_exchange,
+                                                    self.fee_bps, self.policy.slippage_bps)
+                pos.cost_model = 2
+                self._log(
+                    f"  i {pos.coin} 成本口径迁移：开仓成本 {old_cost:.3f}% → "
+                    f"{pos.entry_cost_pct:.3f}%（仅taker+滑点；基差不计入成本，单列浮盈亏）"
+                )
             old_iv_l = pos.funding_interval_long_h
             old_iv_s = pos.funding_interval_short_h
             if pos.entry_funding_interval_long_h <= 0:
                 pos.entry_funding_interval_long_h = float(old_iv_l or 8.0)
             if pos.entry_funding_interval_short_h <= 0:
                 pos.entry_funding_interval_short_h = float(old_iv_s or 8.0)
+            new_iv_l = float(ll.funding_interval_h or old_iv_l or 8.0)
+            new_iv_s = float(sl.funding_interval_h or old_iv_s or 8.0)
             if ll.next_funding_ts:
                 new_ts_l = float(ll.next_funding_ts)
-                if pos.next_funding_long_ts > 0 and new_ts_l > pos.next_funding_long_ts + 1.0:
-                    pos.last_settlement_long_ts = max(pos.last_settlement_long_ts,
-                                                      pos.next_funding_long_ts)
+                if pos.next_funding_long_ts > 0:
+                    if new_ts_l > pos.next_funding_long_ts + 1.0:
+                        pos.last_settlement_long_ts = max(pos.last_settlement_long_ts,
+                                                          pos.next_funding_long_ts)
+                elif pos.last_settlement_long_ts <= 0:
+                    # 旧版状态没有 next_funding_*：按当前周期反推最近一次已发生的结算
+                    prev_l = new_ts_l - new_iv_l * 3600.0
+                    if pos.entry_ts - 1.0 <= prev_l <= now + 1.0:
+                        pos.last_settlement_long_ts = prev_l
                 pos.next_funding_long_ts = new_ts_l
             if sl.next_funding_ts:
                 new_ts_s = float(sl.next_funding_ts)
-                if pos.next_funding_short_ts > 0 and new_ts_s > pos.next_funding_short_ts + 1.0:
-                    pos.last_settlement_short_ts = max(pos.last_settlement_short_ts,
-                                                       pos.next_funding_short_ts)
+                if pos.next_funding_short_ts > 0:
+                    if new_ts_s > pos.next_funding_short_ts + 1.0:
+                        pos.last_settlement_short_ts = max(pos.last_settlement_short_ts,
+                                                           pos.next_funding_short_ts)
+                elif pos.last_settlement_short_ts <= 0:
+                    prev_s = new_ts_s - new_iv_s * 3600.0
+                    if pos.entry_ts - 1.0 <= prev_s <= now + 1.0:
+                        pos.last_settlement_short_ts = prev_s
                 pos.next_funding_short_ts = new_ts_s
-            new_iv_l = float(ll.funding_interval_h or old_iv_l or 8.0)
-            new_iv_s = float(sl.funding_interval_h or old_iv_s or 8.0)
             pos.funding_interval_long_h = new_iv_l
             pos.funding_interval_short_h = new_iv_s
             iv_changes: list[str] = []
@@ -314,25 +490,49 @@ class ArbEngine:
                 now=now,
             )
             pos.last_quote_ts = now
-            pos.low_apr_streak = pos.low_apr_streak + 1 if apr < self.policy.exit_min_apr else 0
             if pos.mode == "price":
-                if price_carry_gone(apr, gap, getattr(self.policy, "price_exit_min_apr", 0.0)):
+                pos.low_apr_streak = pos.low_apr_streak + 1 if apr < self.policy.exit_min_apr else 0
+                if price_carry_gone(apr, gap, getattr(self.policy, "price_exit_min_apr", 0.0),
+                                    entry_gap_8h_pct=pos.entry_gap_8h_pct,
+                                    neg_carry_worsen_pct=getattr(
+                                        self.policy, "price_neg_carry_worsen_exit_pct", 1.0)):
                     pos.price_low_funding_streak += 1
                 else:
                     pos.price_low_funding_streak = 0
+            else:
+                fwd_net = funding_forward_net_pct(
+                    pos, self.policy.horizon_h, self.policy.fee_bps, self.policy.slippage_bps)
+                pos.low_apr_streak = (
+                    pos.low_apr_streak + 1
+                    if funding_carry_gone(apr, gap, self.policy.exit_min_apr, fwd_net) else 0)
             price_gap = None
-            if ll.price and sl.price and ll.price > 0:
+            basis_pnl = None
+            if ll.price and sl.price and ll.price > 0 and sl.price > 0:
                 lp = ll.price / (ll.mult or 1.0)
                 sp = sl.price / (sl.mult or 1.0)
                 price_gap = (sp - lp) / lp * 100.0
                 pos.last_price_gap_pct = price_gap
                 pos.last_spread_profit_usd = (sp - lp) * pos.qty
+                base_l_pos = pos.qty_long_base or pos.qty or abs(pos.qty_long)
+                base_s_pos = pos.qty_short_base or pos.qty or abs(pos.qty_short)
+                if (pos.entry_price_long > 0 and pos.entry_price_short > 0
+                        and base_l_pos > 0 and base_s_pos > 0):
+                    basis_pnl = ((lp - pos.entry_price_long) * base_l_pos
+                                 + (pos.entry_price_short - sp) * base_s_pos)
+                    pos.last_basis_pnl_usd = basis_pnl
+            if basis_pnl is None and price_gap is not None:
+                entry_gap_pos = position_entry_price_gap_pct(pos)
+                if entry_gap_pos is not None:
+                    basis_pnl = basis_pnl_usd(entry_gap_pos, price_gap, pos.notional_usd)
+                    pos.last_basis_pnl_usd = basis_pnl
 
             if ll.price:
                 self._sync_mark(pos.long_exchange, pos.long_symbol, ll.price)
             if sl.price:
                 self._sync_mark(pos.short_exchange, pos.short_symbol, sl.price)
             gap_txt = "" if price_gap is None else f" | 盘口价差 {price_gap:+.3f}%"
+            basis_txt = ("" if basis_pnl is None
+                         else f" | 基差浮盈亏(相对入场) ${basis_pnl:+.3f}（未实现，不计入成本）")
             mode_txt = "价差" if pos.mode == "price" else "资费"
             spread_profit_txt = (f" | 价差剩余面值 ${pos.last_spread_profit_usd:+.2f}"
                                  if pos.mode == "price" and pos.last_spread_profit_usd is not None else "")
@@ -341,7 +541,7 @@ class ArbEngine:
                 f"多@{pos.long_exchange} {ll.price}（{ll.rate_8h_pct:+.4f}%/8h） "
                 f"空@{pos.short_exchange} {sl.price}（{sl.rate_8h_pct:+.4f}%/8h） | "
                 f"时薪 ${pos.funding_hourly_usd:+.4f}/h 下一笔资费 ${pos.next_funding_income_usd:+.4f}"
-                f"{spread_profit_txt} | 累计预估资费 ${pos.funding_est_usd:+.4f}"
+                f"{spread_profit_txt}{basis_txt} | 累计预估资费 ${pos.funding_est_usd:+.4f}"
             )
 
     # ------------------------------------------------------------------ 实时费率档
@@ -385,12 +585,17 @@ class ArbEngine:
     # ------------------------------------------------------------------ 开仓前检查
     def _preflight(self, cand: Opportunity, notional: float,
                    released_margin_usd: dict[str, float] | None = None) -> str:
-        """开仓前第一动作：接口连通 → 盘口价差 → 余额是否够保证金（不够=需划转）→ 设杠杆。
+        """开仓前实时复验（fail-closed）：黑名单 → 接口连通 → 盘口与实时跨腿价差/净期望 →
+        盘口深度/VWAP 冲击 → 余额是否够保证金（不够=需划转）→ 设杠杆。
 
         released_margin_usd 仅用于轮换前预检：预计平掉旧仓后各交易所会释放的保证金。
         返回空串=通过。
         """
+        if cand.coin.lower() in set(settings.ENTRY_BLACKLIST_COINS):
+            return f"{cand.coin} 在手动币种黑名单 ENTRY_BLACKLIST_COINS 中"
         legs = [(cand.long.exchange.lower(), cand.long.symbol), (cand.short.exchange.lower(), cand.short.symbol)]
+        if any(sym.lower() in settings.ENTRY_BLACKLIST_SYMBOLS for _ex, sym in legs):
+            return f"{cand.coin} 合约在手动黑名单 ENTRY_BLACKLIST_SYMBOLS 中"
         for ex, _sym in legs:
             client = self.clients.get(ex)
             if client is None:
@@ -401,22 +606,117 @@ class ArbEngine:
                 ok, msg = False, str(exc)
             if not ok:
                 return f"{ex} 接口不通：{msg}"
+
+        # ---------- 实时盘口（缺失时按 ENTRY_REQUIRE_BOOK fail-closed） ----------
+        books: dict[str, tuple[float, float]] = {}
+        for ex, sym in legs:
+            try:
+                ba = self.clients[ex].best_bid_ask(sym)
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"  ! {ex} {sym} 盘口查询异常：{exc}")
+                ba = None
+            bid, ask = (float(ba[0]), float(ba[1])) if ba else (0.0, 0.0)
+            if bid > 0 and ask > 0:
+                books[ex] = (bid, ask)
+            elif settings.ENTRY_REQUIRE_BOOK:
+                return f"{ex} {sym} 实时盘口不可用（fail-closed，拒绝开仓）"
+            else:
+                self._log(f"  ! {ex} {sym} 未取到盘口买卖价（ENTRY_REQUIRE_BOOK=false，跳过实时复验）")
+
         if settings.MAX_LEG_SPREAD_PCT > 0:
             for ex, sym in legs:
-                try:
-                    ba = self.clients[ex].best_bid_ask(sym)
-                except Exception as exc:  # noqa: BLE001
-                    self._log(f"  ! {ex} {sym} 盘口价差查询异常：{exc}（跳过价差检查）")
-                    ba = None
-                bid, ask = (float(ba[0]), float(ba[1])) if ba else (0.0, 0.0)
-                if bid > 0 and ask > 0:
-                    mid = (bid + ask) / 2.0
-                    sp = max(0.0, (ask - bid) / mid * 100.0) if mid > 0 else 0.0
-                    if sp > settings.MAX_LEG_SPREAD_PCT + 1e-9:
-                        return (f"{ex} {sym} 盘口价差 {sp:.3f}% > 上限 "
-                                f"{settings.MAX_LEG_SPREAD_PCT:g}%（盘口偏薄，拒绝开仓）")
-                else:
-                    self._log(f"  ! {ex} {sym} 未取到盘口买卖价，跳过价差检查")
+                if ex not in books:
+                    continue
+                bid, ask = books[ex]
+                mid = (bid + ask) / 2.0
+                sp = max(0.0, (ask - bid) / mid * 100.0) if mid > 0 else 0.0
+                if sp > settings.MAX_LEG_SPREAD_PCT + 1e-9:
+                    return (f"{ex} {sym} 盘口价差 {sp:.3f}% > 上限 "
+                            f"{settings.MAX_LEG_SPREAD_PCT:g}%（盘口偏薄，拒绝开仓）")
+
+        lx, sx = legs[0][0], legs[1][0]
+        if lx in books and sx in books:
+            pm_l = float(cand.long.mult or 1.0) or 1.0
+            pm_s = float(cand.short.mult or 1.0) or 1.0
+            ask_l_coin = books[lx][1] / pm_l
+            bid_s_coin = books[sx][0] / pm_s
+            live_spread = spread_pct(ask_l_coin, bid_s_coin)
+            drift_txt = "信号无价差"
+            if cand.price_gap_pct is not None:
+                drift = live_spread - float(cand.price_gap_pct)
+                drift_txt = f"信号 {cand.price_gap_pct:+.4f}% / 漂移 {drift:+.4f}%"
+            mode = cand.mode or "funding"
+            live_expected = self.policy.expected_net_pct_with_spread(cand, live_spread)
+            min_spread = None
+            if mode == "price":
+                min_spread = self.policy.min_entry_spread_pct(cand)
+                self._log(
+                    f"  实时复验 {cand.coin}：价差 {live_spread:+.4f}%（{drift_txt}） | "
+                    f"保本下限 {min_spread:+.4f}% | 实时净期望 {live_expected:+.4f}%"
+                )
+            else:
+                scen = basis_scenarios_usd(live_spread, notional)
+                self._log(
+                    f"  实时复验 {cand.coin}：价差 {live_spread:+.4f}%（{drift_txt}） | "
+                    f"基差不计入交易成本（不变 $0 / 收敛至0 ${scen['converge']:+.2f} / "
+                    f"顺向 ${scen['favorable']:+.2f}，未实现） | "
+                    f"实时净期望 {live_expected:+.4f}%（资费−往返交易成本，基差按不变记0）"
+                )
+            if (cand.price_gap_pct is not None
+                    and settings.ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT > 0
+                    and abs(live_spread - float(cand.price_gap_pct))
+                    > settings.ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT + 1e-9):
+                return (f"实时跨腿价差 {live_spread:+.4f}% 与信号价差 {cand.price_gap_pct:+.4f}% "
+                        f"漂移 {abs(live_spread - float(cand.price_gap_pct)):.4f}% > 上限 "
+                        f"{settings.ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT:g}%（信号过期/盘口变化，拒绝开仓）")
+            if mode == "price":
+                if live_spread <= 0:
+                    return f"价差模式要求实时多头入场价差 > 0（当前 {live_spread:+.4f}%），拒绝开仓"
+                if live_spread <= min_spread + 1e-9 or live_expected <= 0:
+                    return (f"实时跨腿价差 {live_spread:+.4f}% 未高于保本下限 {min_spread:+.4f}%"
+                            f"（实时净期望 {live_expected:+.4f}% ≤ 0，拒绝开仓）")
+            elif live_expected <= 0:
+                return (f"实时净期望 {live_expected:+.4f}% ≤ 0（{self.policy.horizon_h:g}h 资费收益"
+                        f"不足以覆盖往返交易成本；基差按中性不计入，拒绝开仓）")
+
+            # ---------- 盘口深度 / VWAP 冲击（按整笔目标名义额逐档吃单） ----------
+            if settings.ENTRY_DEPTH_CHECK:
+                limit = max(1, int(settings.ENTRY_DEPTH_LIMIT))
+                max_impact = float(settings.ENTRY_MAX_DEPTH_IMPACT_BPS)
+                for (ex, sym, leg), side in (((lx, cand.long.symbol, cand.long), BUY),
+                                             ((sx, cand.short.symbol, cand.short), SELL)):
+                    try:
+                        book = self.clients[ex].order_book(sym, limit=limit)
+                    except Exception as exc:  # noqa: BLE001
+                        return f"{ex} {sym} 盘口深度查询异常：{str(exc)[:120]}（fail-closed，拒绝开仓）"
+                    if not book or not book[0] or not book[1]:
+                        return f"{ex} {sym} 盘口深度不可用（fail-closed，拒绝开仓）"
+                    top = float(book[1][0][0]) if side == BUY else float(book[0][0][0])
+                    if top <= 0:
+                        return f"{ex} {sym} 盘口深度最优价无效（拒绝开仓）"
+                    # 与分批执行器同一口径换算成该腿「原生下单张数」
+                    pm = float(leg.mult or 1.0) or 1.0
+                    client = self.clients[ex]
+                    if getattr(client, "live", False):
+                        try:
+                            client.instrument(sym)
+                            qm = float(client.contract_mult(sym) or 1.0)
+                        except Exception:  # noqa: BLE001
+                            qm = 1.0
+                    else:
+                        qm = pm
+                    qm = qm if qm > 0 else 1.0
+                    target_native = notional * pm / (top * qm)
+                    enough, impact_bps, filled_qty, vwap = depth_vwap_impact_bps(book, side, target_native)
+                    if not enough:
+                        return (f"{ex} {sym} 盘口深度不足：需 {target_native:g} 张，"
+                                f"前 {limit} 档仅 {filled_qty:g} 张（拒绝开仓）")
+                    if impact_bps > max_impact + 1e-9:
+                        return (f"{ex} {sym} 盘口 VWAP 冲击 {impact_bps:.2f}bps > 上限 "
+                                f"{max_impact:g}bps（拒绝开仓）")
+                    self._log(f"  深度检查 {ex} {sym}：{side} {target_native:g} 张，"
+                              f"VWAP {vwap:.6g}，冲击 {impact_bps:.2f}bps ≤ {max_impact:g}bps")
+
         margin_need = notional / max(self.leverage, 1e-9)
         need = margin_need * (1.0 + settings.MARGIN_BUFFER_PCT / 100.0)
         extra_map = {str(k).lower(): float(v) for k, v in (released_margin_usd or {}).items()}
@@ -459,11 +759,18 @@ class ArbEngine:
         self._sync_mark(lx, cand.long.symbol, cand.long.price)
         self._sync_mark(sx, cand.short.symbol, cand.short.price)
         notional = settings.per_leg_notional_usd()
+        ann_pct = self.policy.annualized_net_pct(cand)
+        conv_txt = ""
+        if mode == "price" and cand.conv_checked and cand.conv_hours and cand.conv_speed_pct_h:
+            conv_txt = (f" | {settings.PRICE_CONV_WINDOW_H:g}h历史收敛：均速 {cand.conv_speed_pct_h:.3f}%/h、"
+                        f"缩小频率 {cand.conv_narrow_freq_pct or 0.0:.0f}%、预计 {cand.conv_hours:.1f}h 收敛")
         self._log(
             f"→ 开仓[{mode_txt}] {cand.coin}：多 {lx} {cand.long.symbol} @{cand.long.price}（{cand.long.rate_8h_pct:+.4f}%/8h） / "
             f"空 {sx} {cand.short.symbol} @{cand.short.price}（{cand.short.rate_8h_pct:+.4f}%/8h） | "
             f"费率差 {cand.gap_8h_pct:+.4f}%/8h APR {cand.apr_pct:,.0f}%"
             + (f" 盘口价差 {cand.price_gap_pct:+.3f}%" if cand.price_gap_pct is not None else "")
+            + conv_txt
+            + f" | 净期望 {self.policy.expected_net_pct(cand):+.3f}% 年化 {ann_pct:,.0f}%"
             + f" | 每腿 ${notional:g}（{self.leverage:g}x，保证金≈${notional / self.leverage:.2f}/边，"
             f"{settings.ENTRY_BATCHES} 批分批）"
         )
@@ -489,12 +796,16 @@ class ArbEngine:
             else:
                 qm = pm if pm > 0 else 1.0
             qty_mult[ex] = qm if qm > 0 else 1.0
+        # 资费仓基差不计入成本，不设绝对价差保本下限（仍保留执行器的相对滑点容忍底线）；
+        # 价差仓收敛收益依赖入场价差，继续使用绝对保本下限
+        min_spread = self.policy.min_entry_spread_pct(cand) if mode == "price" else None
         report = self.scaled.execute(
             cand.coin, lx, sx, notional,
             symbol_map={lx: cand.long.symbol, sx: cand.short.symbol},
             price_map={lx: cand.long.price, sx: cand.short.price},
             mult_map=qty_mult,
             price_mult_map=price_mult,
+            min_spread_pct=min_spread,
         )
         self._log("  " + report.summary().replace("\n", "\n  "))
 
@@ -513,6 +824,9 @@ class ArbEngine:
             fee_pct = oneway_fee_pct(lx, sx, self.fee_bps)
             entry_fee = filled_notional * fee_pct / 100.0
             entry_gap = report.avg_spread_pct if report.avg_spread_pct is not None else cand.price_gap_pct
+            entry_slip_pct = 2.0 * float(self.policy.slippage_bps) / 100.0
+            entry_cost_pct_val = fee_pct + entry_slip_pct
+            entry_scen = basis_scenarios_usd(entry_gap, filled_notional)
             next_income = next_funding_income_usd(
                 long_rate_8h_pct=cand.long.rate_8h_pct,
                 short_rate_8h_pct=cand.short.rate_8h_pct,
@@ -544,6 +858,8 @@ class ArbEngine:
                 entry_gap_8h_pct=cand.gap_8h_pct, entry_apr_pct=cand.apr_pct,
                 entry_price_gap_pct=entry_gap,
                 entry_fee_usd=entry_fee,
+                entry_cost_pct=entry_cost_pct_val,
+                cost_model=2,
                 leverage=self.leverage,
                 entry_batches=report.filled_batches,
                 last_gap_8h_pct=cand.gap_8h_pct, last_apr_pct=cand.apr_pct,
@@ -566,12 +882,24 @@ class ArbEngine:
             usd_s = report.filled_notional_short_usd or filled_notional
             self._log(f"  ✓ 已建仓 {pos.coin} 多 {base_l:g} 币(${usd_l:.2f}) / 空 {base_s:g} 币(${usd_s:.2f}) "
                       f"每腿名义≈${filled_notional:.2f} 均价价差 {entry_gap if entry_gap is not None else 0:+.4f}% "
-                      f"入场费≈${entry_fee:.3f}（预估）")
+                      f"入场费≈${entry_fee:.3f}（预估），开仓交易成本≈${filled_notional * entry_cost_pct_val / 100.0:.3f}"
+                      f"（{entry_cost_pct_val:.3f}%，仅两腿taker+滑点；基差不计入成本） | "
+                      f"基差情景（未实现）：不变 $0 / 收敛至0 ${entry_scen['converge']:+.2f} / "
+                      f"顺向 ${entry_scen['favorable']:+.2f}")
+            return report
+
+        if report.state == UNCERTAIN:
+            self.store.halt(f"开仓 {cand.coin} 下单结果不明（禁止自动重试，需人工对账）：{report.detail}")
+            self._log("  ❗下单结果不明，已停止后续批次且引擎停机，需人工核对交易所实际持仓/挂单后处理")
+            self._notify(f"开仓 {cand.coin} 下单结果不明，引擎停机", key=f"open-uncertain-{cand.coin}",
+                         level="CRITICAL")
             return report
 
         if report.state == NAKED:
             self.store.halt(f"开仓 {cand.coin} 出现裸仓：{report.detail}")
             self._log("  ❗出现裸仓，引擎停机，需人工处理")
+            self._notify(f"开仓 {cand.coin} 出现裸仓，引擎停机：{report.detail}",
+                         key=f"open-naked-{cand.coin}", level="CRITICAL")
             return report
 
         self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
@@ -600,6 +928,8 @@ class ArbEngine:
             pos.note = f"平仓残余 多 {report.residual_long:+g} / 空 {report.residual_short:+g}"
             self.store.halt(f"{pos.coin} 平仓未完成：{report.detail}")
             self._log("  ❗平仓未完成有残余仓位，引擎停机，需人工处理")
+            self._notify(f"平仓未完成 {pos.coin} 出现残余仓位，引擎停机：{report.detail}",
+                         key=f"close-naked-{pos.coin}", level="CRITICAL")
         else:
             self._log(f"  ✗ 平仓未执行（{report.state}）：{report.detail}")
         return report
@@ -650,6 +980,8 @@ class ArbEngine:
             "entry_apr_pct": round(pos.entry_apr_pct, 1),
             "live_apr_pct": round(pos.last_apr_pct, 1),
             "entry_price_gap_pct": (None if entry_gap is None else round(entry_gap, 5)),
+            "entry_cost_pct": round(float(pos.entry_cost_pct or 0.0), 5),
+            "cost_model": int(getattr(pos, "cost_model", 1)),
             "exit_price_gap_pct": (None if exit_gap is None else round(exit_gap, 5)),
             "entry_price_long": pos.entry_price_long,
             "exit_price_long": exit_l,
@@ -663,7 +995,7 @@ class ArbEngine:
         }
         self.store.record_trade(trade)
         self._log(
-            f"  $ 已实现（预估）{pos.coin}：价差 {price_pnl:+.4f} + 资费 {pos.funding_est_usd:+.4f} "
+            f"  $ 已实现（预估）{pos.coin}：基差/价差 {price_pnl:+.4f} + 资费 {pos.funding_est_usd:+.4f} "
             f"− 手续费 {fee_total:.4f} = {total:+.4f} USD | 持有 {(now - pos.entry_ts) / 60.0:.1f} 分钟"
         )
 
@@ -684,6 +1016,7 @@ class ArbEngine:
             if state not in TRANSFER_ACTIVE_STATES:
                 continue
             before = state
+            was_ambiguous = bool(task.get("ambiguous"))
             try:
                 did = self.funding.process_task(task, now, persist=self.store.save)
             except Exception as exc:  # noqa: BLE001
@@ -691,6 +1024,7 @@ class ArbEngine:
                 self._log(f"  ! 划转任务 {task.get('id')} 处理异常（不影响风控，下轮重试）：{exc}")
                 did = False
             after = task.get("state")
+            is_ambiguous = bool(task.get("ambiguous"))
             if did or after != before:
                 changed = True
                 amt = float(task.get("amount_usd") or 0.0)
@@ -701,6 +1035,20 @@ class ArbEngine:
                 if task.get("last_error"):
                     msg += f" | {task['last_error']}"
                 self._log("  " + msg)
+            tid = task.get("id")
+            route = f"{task.get('source_exchange')}→{task.get('dest_exchange')} ${float(task.get('amount_usd') or 0.0):.2f}"
+            if is_ambiguous and not was_ambiguous:
+                self._notify(
+                    f"划转结果不明 {tid}（{route}）：{task.get('last_error') or '提现结果无法确认'}；"
+                    f"禁止自动重试，需人工核对提现记录/余额",
+                    key=f"transfer-ambiguous-{tid}", level="CRITICAL",
+                )
+            elif after in (TRANSFER_FAILED, TRANSFER_SKIPPED) and after != before:
+                lvl = "CRITICAL" if after == TRANSFER_FAILED else "WARN"
+                self._notify(
+                    f"划转 {after} {tid}（{route}）：{task.get('last_error') or '未执行'}",
+                    key=f"transfer-{after}-{tid}", level=lvl,
+                )
         if changed:
             try:
                 self.store.save()
@@ -942,6 +1290,11 @@ class ArbEngine:
             f"空 {chk.liq_dist_short_pct if chk.liq_dist_short_pct is not None else float('nan'):.2f}%）"
             f" → 两腿同步 reduce-only 减仓 {settings.DELEVER_CLOSE_PCT:g}%（第 {step}/{settings.DELEVER_MAX_STEPS} 次）"
         )
+        self._notify(
+            f"分级减仓触发 {pos.coin}：{leg}强平缓冲消耗 {max_cons:.1f}%（第 {step}/"
+            f"{settings.DELEVER_MAX_STEPS} 次，两腿同步减 {settings.DELEVER_CLOSE_PCT:g}%）",
+            key=f"delever-{pos.coin}-{step}", level="CRITICAL",
+        )
         try:
             rep = self.executor.close_partial(
                 pos.coin, pos.long_exchange, pos.long_symbol, pos.short_exchange, pos.short_symbol,
@@ -981,6 +1334,12 @@ class ArbEngine:
             self._log(
                 f"  ❗分级减仓两腿成交不齐（多平 {rep.closed_base_long:g}/空平 {rep.closed_base_short:g} 币，"
                 f"剩余 多 {rep.remaining_base_long:g}/空 {rep.remaining_base_short:g} 币），立即全平残余"
+            )
+            self._notify(
+                f"分级减仓两腿成交不齐 {pos.coin}（多平 {rep.closed_base_long:g}/空平 "
+                f"{rep.closed_base_short:g} 币，剩余 多 {rep.remaining_base_long:g}/空 "
+                f"{rep.remaining_base_short:g} 币），立即全平残余",
+                key=f"delever-partial-naked-{pos.coin}-{step}", level="CRITICAL",
             )
             crep = self._emergency_close(
                 pos, now,
@@ -1116,6 +1475,8 @@ class ArbEngine:
                 f"  ✓ 分级减仓恢复完成（无需加仓）：{pos.coin} 剩余 多 {cur_base_l:g}/空 {cur_base_s:g} 币，"
                 f"每腿名义≈${cur_notional:.2f} 已达原目标 ${orig_notional:.2f}；强平基线已重置"
             )
+            self._notify(f"分级减仓恢复完成 {pos.coin}：剩余名义 ${cur_notional:.2f} 已达原目标，"
+                         f"无需加仓，持仓恢复正常", key=f"restore-done-{pos.coin}", level="INFO")
             return None
         budget = min(cap_notional, cap_avail)
         if budget < settings.DELEVER_RESTORE_MIN_USD or budget <= 0:
@@ -1161,9 +1522,17 @@ class ArbEngine:
             return None
         self._log("  " + report.summary().replace("\n", "\n  "))
 
+        if report.state == UNCERTAIN:
+            self.store.halt(f"分级减仓恢复 {pos.coin} 下单结果不明（禁止自动重试，需人工对账）：{report.detail}")
+            self._log("  ❗恢复加仓下单结果不明，已停止后续批次且引擎停机，需人工核对实际持仓/挂单")
+            self._notify(f"分级减仓恢复 {pos.coin} 下单结果不明，引擎停机：{report.detail}",
+                         key=f"restore-uncertain-{pos.coin}", level="CRITICAL")
+            return report
         if report.state == NAKED:
             self.store.halt(f"分级减仓恢复 {pos.coin} 出现裸仓：{report.detail}")
             self._log("  ❗恢复加仓出现裸仓，引擎停机，需人工处理")
+            self._notify(f"分级减仓恢复 {pos.coin} 出现裸仓，引擎停机：{report.detail}",
+                         key=f"restore-naked-{pos.coin}", level="CRITICAL")
             return report
         if not report.ok:
             self._log(
@@ -1206,6 +1575,9 @@ class ArbEngine:
             pos.entry_price_gap_pct = (
                 (pos.entry_price_short - pos.entry_price_long) / pos.entry_price_long * 100.0
             )
+            # 恢复加仓后按加权入场重算开仓成本：只含两腿 taker + 滑点，基差单列
+            pos.entry_cost_pct = trade_cost_pct(lx, sx, self.fee_bps, self.policy.slippage_bps)
+            pos.cost_model = 2
         pos.delever_active = False
         pos.delever_steps = 0
         pos.last_delever_restore_ts = now
@@ -1228,6 +1600,11 @@ class ArbEngine:
             f"新增入场费≈${add_fee:.4f}；强平基线已重置 多 {pos.init_liq_dist_long_pct:.2f}%/"
             f"空 {pos.init_liq_dist_short_pct:.2f}%"
         )
+        self._notify(
+            f"分级减仓恢复完成 {pos.coin}：多 {new_base_l:g}/空 {new_base_s:g} 币，"
+            f"每腿名义≈${pos.notional_usd:.2f}，持仓恢复正常",
+            key=f"restore-done-{pos.coin}", level="INFO",
+        )
         return report
 
     # ------------------------------------------------------------------ 仓位维护 / 紧急风控
@@ -1247,6 +1624,8 @@ class ArbEngine:
             if self._data_stale_paused:
                 self._data_stale_paused = False
                 self._log("  ✓ 当前无持仓，解除数据暂停")
+                self._notify("仓位数据暂停已解除：当前无持仓，恢复交易决策", key="data-stale-recovered",
+                             level="INFO")
             return {"ts": now, "halted": False, "checked": 0, "results": [], "closed": [],
                     "stale_paused": False}
 
@@ -1263,6 +1642,14 @@ class ArbEngine:
                 pos.last_price_gap_pct = chk.current_gap_pct
             if chk.price_pnl_usd is not None:
                 pos.last_basis_pnl_usd = chk.price_pnl_usd
+            if chk.basis_risk_warn:
+                until = now + max(30.0, 2.0 * float(settings.MONITOR_INTERVAL_S))
+                if pos.basis_warn_until < until:
+                    pos.basis_warn_until = until
+                    any_state_changed = True
+            elif chk.data_ok and pos.basis_warn_until > 0:
+                pos.basis_warn_until = 0.0
+                any_state_changed = True
 
             if chk.level == LEVEL_EMERGENCY:
                 reason = "；".join(chk.issues)
@@ -1280,6 +1667,8 @@ class ArbEngine:
                 self.store.halt(f"仓位巡检异常（{pos.coin}）：{reason}")
                 self._guard_log[pos.id] = (LEVEL_HALT, now, reason)
                 self.store.save()
+                self._notify(f"仓位巡检异常 {pos.coin}，引擎停机：{reason}",
+                             key=f"guard-halt-{pos.coin}", level="CRITICAL")
                 any_state_changed = True
                 break
 
@@ -1341,6 +1730,8 @@ class ArbEngine:
                 if self._data_stale_paused:
                     self._data_stale_paused = False
                     self._log("  ✓ 仓位数据恢复完整，解除数据暂停（未停机），下一轮自动继续交易决策")
+                    self._notify("仓位数据暂停已解除：持仓/标记价恢复完整，下一轮自动继续交易决策",
+                                 key="data-stale-recovered", level="INFO")
             else:
                 self._guard_stale_cycles += 1
                 n = self._guard_stale_cycles
@@ -1354,6 +1745,11 @@ class ArbEngine:
                     self._log(
                         f"  ! 仓位巡检连续 {n} 轮无法确认持仓/标记价（API/网络异常），"
                         f"自动暂停交易决策（不盲目平仓、不永久停机；数据恢复后自动继续）"
+                    )
+                    self._notify(
+                        f"仓位数据连续 {n} 轮拉取失败（API/网络异常），已自动暂停交易决策"
+                        f"（不盲目平仓、不永久停机；数据恢复后自动继续）",
+                        key="data-stale-pause", level="CRITICAL",
                     )
 
         if any_state_changed and not self.store.halted:
@@ -1377,6 +1773,8 @@ class ArbEngine:
     def _emergency_close(self, pos: Position, now: float, reason: str,
                          check: HedgeCheck | None = None) -> CloseReport:
         self._log(f"❗紧急风控触发 {pos.coin}：{reason}")
+        self._notify(f"紧急风控触发 {pos.coin}，立即双腿市价平仓：{reason}",
+                     key=f"emergency-{pos.coin}", level="CRITICAL")
         if check is not None and check.summary():
             self._log(f"  巡检快照：{check.summary()}")
         rep = self._close(pos, now, f"紧急风控：{reason}")
@@ -1443,6 +1841,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--state", default="", help="状态文件路径（默认 data/state.json）")
     ap.add_argument("--reset-state", action="store_true", help="启动前清空状态文件（仅纸面用）")
     ap.add_argument("--clear-halt", action="store_true", help="清除停机标志后启动")
+    ap.add_argument("--reconcile", action="store_true",
+                    help="仅执行启动对账并退出：核对账本与交易所实际持仓（不自动改账本/仓位）")
     ap.add_argument("--no-log-file", action="store_true", help="不写 logs/engine_*.log")
     return ap.parse_args(argv)
 
@@ -1464,9 +1864,29 @@ def main(argv: list[str] | None = None) -> int:
     executor = AtomicHedgeExecutor(clients)
     policy = RotationPolicy(fee_bps=listener.fee_bps, max_positions=args.max_positions,
                             exit_min_apr=args.exit_min_apr)
+    price_history = SpreadHistoryProvider() if settings.PRICE_CONV_ENABLED else None
     log_file = None if args.no_log_file else settings.LOG_DIR / f"engine_{datetime.now():%Y%m%d}.log"
     engine = ArbEngine(listener, executor, clients, store, policy,
-                       log_fn=print, log_file=log_file, pages=args.pages)
+                       log_fn=print, log_file=log_file, pages=args.pages,
+                       price_history=price_history)
+
+    # 启动强制对账：纸面跳过；实盘/模拟盘不一致、孤立持仓或查询失败 → fail-closed 停机
+    rec = reconcile_state_on_startup(store, clients, log_fn=engine._log)
+    if args.reconcile:
+        for issue in rec.issues:
+            engine._log(f"  - {issue}")
+        if not rec.ok:
+            engine._log("对账未通过：未自动修改账本或交易所仓位；请人工核对后修正 state 文件/手动处理"
+                        "孤立持仓，再运行 --reconcile 复检")
+        engine.alerts.close(timeout=2.0)
+        return 0 if rec.ok else 2
+    if not rec.ok:
+        msg = "启动对账失败（fail-closed，未自动改账本/仓位）：" + "；".join(rec.issues)
+        if not store.halted:
+            store.halt(msg)
+            store.save()
+        engine._notify(msg + "；请人工核对后处理，再运行 --clear-halt", key="startup-reconcile-failed",
+                       level="CRITICAL", force=True)
 
     live = any(c.live for c in clients.values())
     if live and settings.SANDBOX:
@@ -1485,14 +1905,26 @@ def main(argv: list[str] | None = None) -> int:
         entry_extras.append("拒1h付/8h收")
     if listener.price_require_positive_funding:
         entry_extras.append("价差仓仅正资费")
+    else:
+        entry_extras.append("价差仓负资费计入成本按年化比较")
+    entry_extras.append("资费仓基差不计入成本")
     entry_extras.append(f"价差收敛按{listener.price_spread_haircut:g}折算")
+    if price_history is not None:
+        entry_extras.append(
+            f"价差前{engine.price_conv_top_n}名做{settings.PRICE_CONV_WINDOW_H:g}h/5m收敛校验"
+            f"(样本≥{settings.PRICE_CONV_MIN_SAMPLES} 缩小频率≥{settings.PRICE_CONV_MIN_FREQ_PCT:g}% "
+            f"均速>{settings.PRICE_CONV_MIN_SPEED_PCT_H:g}%/h，失败放弃)")
     entry_extras.append(f"价差疑似>{listener.price_suspect_gap_pct:g}%")
     entry_suffix = (" " + " ".join(entry_extras)) if entry_extras else ""
     print(f"入场：APR≥{listener.min_apr:.0f}% 成交额≥${listener.min_vol_usd:,.0f} "
           f"费率差≥{listener.min_gap_8h:g}%/8h{entry_suffix}")
-    print(f"退出：资费仓APR<{policy.exit_min_apr:g}%×{policy.exit_confirm_cycles}轮确认；"
-          f"价差仓资费转负×{policy.price_exit_confirm_cycles}轮确认 | "
-          f"轮换：两腿结算后比较平均时薪/价差剩余+下一笔资费，{policy.horizon_h:g}h 摊销成本 | "
+    print(f"退出：资费仓 gap≤0 或 APR<{policy.exit_min_apr:g}% 或未来{policy.horizon_h:g}h"
+          f"扣平仓成本净收益≤0 ×{policy.exit_confirm_cycles}轮确认；"
+          f"价差仓资费转负×{policy.price_exit_confirm_cycles}轮确认"
+          f"（负资费入场需再恶化>{policy.price_neg_carry_worsen_exit_pct:g}%/8h） | "
+          f"轮换：按年化净收益比较（资费仓两腿结算后比{policy.horizon_h:g}h共同窗口增量净收益，"
+          f"需≥max(${policy.rotate_min_advantage_usd:g}, {policy.rotate_min_advantage_pct:g}%名义)；"
+          f"价差仓剩余价差+下一笔资费比套利） | "
           f"最短持有 {policy.min_hold_min:g}min | 最多持仓 {policy.max_positions} | "
           f"单日开仓上限 {policy.max_opens_per_day}")
     spread_guard = (f" | 单腿盘口价差≤{settings.MAX_LEG_SPREAD_PCT:g}%"
@@ -1502,9 +1934,15 @@ def main(argv: list[str] | None = None) -> int:
           f"分批 {settings.ENTRY_BATCHES} 批，单批让价≤{settings.ENTRY_BATCH_TOL_BPS:g}bps，"
           f"合并价差最多让 {settings.ENTRY_SLIP_TOL_PCT:g}%{spread_guard}")
     settle_scope = "开仓+普通离场" if settings.ENTRY_SETTLE_GUARD else "普通离场"
+    basis_risk_txt = (
+        f"；基差告警(浮亏≤-{settings.HEDGE_BASIS_WARN_PCT:g}% 或 "
+        f"{settings.HEDGE_BASIS_EXPANSION_WINDOW_S:g}s 内不利扩大速度>"
+        f"{settings.HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN:g}%/min)期间禁止新开/轮换"
+        if settings.HEDGE_BASIS_RISK_ENABLED else "")
     print(f"维护：每 {settings.MONITOR_INTERVAL_S:g}s 巡检真实持仓 | "
           f"单腿缺失/净敞口≥{settings.HEDGE_DELTA_CLOSE_PCT:g}%/价差浮亏≤-{settings.HEDGE_BASIS_STOP_LOSS_PCT:g}%/"
-          f"价差极端变动≥{settings.HEDGE_GAP_EXTREME_PCT:g}%/强平距离≤{settings.HEDGE_LIQ_DIST_CLOSE_PCT:g}% → 立即市价平仓 | "
+          f"价差极端变动≥{settings.HEDGE_GAP_EXTREME_PCT:g}%/强平距离≤{settings.HEDGE_LIQ_DIST_CLOSE_PCT:g}% → 立即市价平仓"
+          f"{basis_risk_txt} | "
           f"结算前 {settings.EXIT_SETTLE_PRE_S:g}s / 后 {settings.EXIT_SETTLE_POST_S:g}s 保护{settle_scope} | "
           f"数据连续失败≥{settings.MONITOR_STALE_PAUSE_CYCLES}轮自动暂停决策（恢复后自动继续）")
     if settings.DELEVER_ENABLED:
@@ -1518,6 +1956,11 @@ def main(argv: list[str] | None = None) -> int:
               f"{xfer} | {restore_txt}")
     else:
         print("强平预防：分级减仓已关闭（保留原有强平距离告警/紧急全平）")
+    print(f"复验：成交前实时盘口{f'（缺失即拒绝）' if settings.ENTRY_REQUIRE_BOOK else ''}、"
+          f"价差漂移≤{settings.ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT:g}%、实时净期望>0（"
+          f"资费仓无价差保本下限、基差不计入成本；价差仓需高于保本下限） | "
+          f"深度VWAP冲击≤{settings.ENTRY_MAX_DEPTH_IMPACT_BPS:g}bps（{'开' if settings.ENTRY_DEPTH_CHECK else '关'}） | "
+          f"收益腿TTF保护 {settings.PROFIT_LEG_TTF_GUARD_S:g}s | {engine.alerts.describe()}")
     print(f"状态文件 {store.path} | 间隔 {args.interval:g}s")
     print("=" * 100)
     if store.halted:
@@ -1529,6 +1972,7 @@ def main(argv: list[str] | None = None) -> int:
         engine._log("收到 Ctrl+C，保存状态退出")
     finally:
         store.save()
+        engine.alerts.close(timeout=2.0)
     return 0
 
 
