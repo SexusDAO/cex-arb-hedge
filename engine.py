@@ -39,9 +39,9 @@ from core.basis_history import (BasisHistoryProvider, BasisHistoryService, Basis
 from core.cashflow import (apply_actual_income, format_cashflow_line, match_income_record,
                            record_settlement, schedule_income_sync, simulate_candidate_cashflow,
                            simulate_position_cashflow, summarize_settlements)
-from core.data_quality import (check_contract_specs, check_feed_status, check_funding_freshness,
-                               check_quote_freshness, check_quote_meta_present,
-                               validate_top_of_book)
+from core.data_quality import (check_contract_specs, check_contract_type, check_feed_status,
+                               check_funding_freshness, check_quote_freshness,
+                               check_quote_meta_present, validate_top_of_book)
 from core.funding import (FundingRouter, TRANSFER_ACTIVE_STATES, TRANSFER_COMPLETED,
                           TRANSFER_FAILED, TRANSFER_SKIPPED)
 from core.ledger import AuditLedger
@@ -1302,6 +1302,8 @@ class ArbEngine:
                 continue
             if self.store.in_cooldown(o.coin, now):
                 continue
+            if self.store.candidate_in_cooldown(o.coin, o.long.exchange, o.short.exchange, now):
+                continue
             pool.append(o)
         if not pool:
             return 0
@@ -2304,6 +2306,10 @@ class ArbEngine:
                     if self.store.in_cooldown(cand.coin, now):
                         skips.append(f"{cand.coin} 冷却中")
                         continue
+                    if self.store.candidate_in_cooldown(cand.coin, cand.long.exchange,
+                                                        cand.short.exchange, now):
+                        skips.append(f"{cand.coin} 组合 {cand.long.exchange}/{cand.short.exchange} 冷却中")
+                        continue
                     if self.store.opens_today(now) >= self.policy.max_opens_per_day:
                         skips.append(f"单日开仓已达上限 {self.policy.max_opens_per_day}")
                         break
@@ -2382,7 +2388,9 @@ class ArbEngine:
                             released_margin_usd=self._rotation_release_estimate(pos),
                         )
                         if why_rot:
-                            self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
+                            self.store.set_candidate_cooldown(
+                                cand.coin, cand.long.exchange, cand.short.exchange,
+                                settings.OPEN_FAIL_COOLDOWN_MIN, now)
                             failures.append(f"{cand.coin} 预检失败（{why_rot}）")
                             continue
                         chosen = cand
@@ -2582,6 +2590,8 @@ class ArbEngine:
             if o.long.symbol.lower() in black_syms or o.short.symbol.lower() in black_syms:
                 continue
             if self.store.in_cooldown(o.coin, now):
+                continue
+            if self.store.candidate_in_cooldown(o.coin, o.long.exchange, o.short.exchange, now):
                 continue
             if getattr(self.policy, "price_require_positive_funding", False) and o.gap_8h_pct <= 0:
                 continue
@@ -3467,6 +3477,9 @@ class ArbEngine:
         contract_why = check_contract_specs(cand, self.clients)
         if contract_why:
             return contract_why
+        type_why = check_contract_type(cand, self.clients)
+        if type_why:
+            return type_why
 
         if settings.MAX_LEG_SPREAD_PCT > 0:
             for ex, sym in legs:
@@ -3683,6 +3696,42 @@ class ArbEngine:
             "error": r.error, "ts": r.ts,
         }
 
+    @staticmethod
+    def _leg_exec_brief(r) -> str:
+        if r is None:
+            return "未发出"
+        oid = f" order_id={r.order_id}" if r.order_id else ""
+        cid = f" client_id={r.client_order_id}" if r.client_order_id else ""
+        if r.ok:
+            return (f"{r.exchange}:{r.side} OK filled={r.filled_qty:g} "
+                    f"avg={r.avg_price:g}{oid}{cid}")
+        tag = " UNCERTAIN" if r.uncertain else ""
+        return f"{r.exchange}:{r.side} FAIL{tag} error={r.error or '-'}{oid}{cid}"
+
+    def _open_batches_audit(self, report) -> list[dict]:
+        return [
+            {
+                "index": b.index, "state": b.state, "target_usd": b.target_usd,
+                "qty_base": b.qty_base, "filled_base": b.filled_base,
+                "filled_base_long": b.filled_base_long, "filled_base_short": b.filled_base_short,
+                "avg_price_long": b.avg_price_long, "avg_price_short": b.avg_price_short,
+                "spread_pct": b.spread_pct,
+                "long": self._order_dict(b.long_result),
+                "short": self._order_dict(b.short_result),
+                "unwind": [self._order_dict(x) for x in (b.unwind or [])],
+                "detail": b.detail,
+            }
+            for b in (getattr(report, "batches", None) or [])
+        ]
+
+    def _log_open_batches(self, report) -> None:
+        for b in (getattr(report, "batches", None) or []):
+            self._log(
+                f"    批{b.index} [{b.state}] 多 {self._leg_exec_brief(b.long_result)} | "
+                f"空 {self._leg_exec_brief(b.short_result)}"
+                + (f" | {b.detail}" if b.detail else "")
+            )
+
     def _maybe_leave_emergency(self, now: float, reason: str) -> bool:
         """风险处置完成且无减仓/划转残留时退出 EMERGENCY；停机/仍有风险时保持。"""
         if self.store.halted or self._runtime_state() != rs.EMERGENCY:
@@ -3734,11 +3783,18 @@ class ArbEngine:
         self._pending_leverages.pop(cand.coin, None)
         why = self._preflight(cand, notional)
         if why:
-            self._log(f"  ✗ 开仓前检查未通过：{why}")
-            self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
+            cd_min = float(settings.OPEN_FAIL_COOLDOWN_MIN)
+            self.store.set_candidate_cooldown(cand.coin, lx, sx, cd_min, now)
+            self._log(
+                f"  ✗ 开仓前检查未通过（仅冷却 {cand.coin} {lx}/{sx} 组合 {cd_min:g} 分钟，"
+                f"同币其他组合不受影响）：{why}"
+            )
             self._audit_event("OPEN_REJECTED", {
                 "coin": cand.coin, "mode": mode, "stage": "preflight", "reason": why,
                 "notional_usd": notional, "candidate": self._audit_opp(cand),
+                "long_exchange": lx, "short_exchange": sx,
+                "cooldown_scope": "candidate", "cooldown_min": cd_min,
+                "retry_not_before_ts": now + cd_min * 60.0,
             }, trade_id="")
             return ScaleInReport(state="REJECTED", symbol=cand.coin, long_exchange=lx, short_exchange=sx,
                                  target_notional_usd=notional, detail=why)
@@ -4005,10 +4061,13 @@ class ArbEngine:
             self._log("  ❗下单结果不明，已停止后续批次且引擎停机，需人工核对交易所实际持仓/挂单后处理")
             self._notify(f"开仓 {cand.coin} 下单结果不明，引擎停机", key=f"open-uncertain-{cand.coin}",
                          level="CRITICAL")
+            self._log_open_batches(report)
             self._audit_event("OPEN_UNCERTAIN", {
                 "coin": cand.coin, "mode": mode, "state": report.state,
                 "detail": report.detail, "notional_usd": notional,
                 "candidate": self._audit_opp(cand),
+                "cooldown_scope": "none",
+                "batches": self._open_batches_audit(report),
             })
             self._qq_open_fail_notice(
                 cand, report, mode, notional, now, title="开仓结果不明（UNCERTAIN）",
@@ -4020,10 +4079,13 @@ class ArbEngine:
             self._log("  ❗出现裸仓，引擎停机，需人工处理")
             self._notify(f"开仓 {cand.coin} 出现裸仓，引擎停机：{report.detail}",
                          key=f"open-naked-{cand.coin}", level="CRITICAL")
+            self._log_open_batches(report)
             self._audit_event("OPEN_NAKED", {
                 "coin": cand.coin, "mode": mode, "state": report.state,
                 "detail": report.detail, "notional_usd": notional,
                 "candidate": self._audit_opp(cand),
+                "cooldown_scope": "none",
+                "batches": self._open_batches_audit(report),
             })
             self._qq_open_fail_notice(
                 cand, report, mode, notional, now, title="开仓出现裸仓（单腿成交）",
@@ -4036,11 +4098,14 @@ class ArbEngine:
             f"  ✗ 未建仓（{report.state}），{cand.coin} 冷却 {settings.OPEN_FAIL_COOLDOWN_MIN:g} 分钟；"
             f"空仓继续扫描其它机会，冷却到期后按最新盘口重新评估"
         )
+        self._log_open_batches(report)
         self._audit_event("OPEN_FAILED", {
             "coin": cand.coin, "mode": mode, "state": report.state, "detail": report.detail,
             "notional_usd": notional, "candidate": self._audit_opp(cand),
+            "cooldown_scope": "coin",
             "cooldown_min": float(settings.OPEN_FAIL_COOLDOWN_MIN),
             "retry_not_before_ts": retry_not_before,
+            "batches": self._open_batches_audit(report),
         })
         self._qq_open_fail_notice(
             cand, report, mode, notional, now, title="开仓失败",

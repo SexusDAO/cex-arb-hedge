@@ -170,6 +170,12 @@ class InstrumentRules:
     min_qty: float = 0.0
     min_notional: float = 0.0
     price_tick: float = 0.0
+    # 合约类型元数据（用于拒绝股票/商品/外汇等非加密合约；fake/旧客户端留空=通过）
+    contract_type: str = ""
+    symbol_type: str = ""
+    underlying_type: str = ""
+    underlying_subtypes: tuple[str, ...] = ()
+    market_region: str = ""
 
     def round_qty(self, qty: float) -> float:
         """向下取整到 step 的整数倍。"""

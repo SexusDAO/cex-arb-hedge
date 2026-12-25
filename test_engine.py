@@ -573,7 +573,9 @@ def scenario_preflight(results: list[bool]) -> None:
         expect(results, "余额不足时不发任何单、不建仓、该币冷却、日志提示划转",
                rep is not None and rep.state == "REJECTED"
                and len(store.positions) == 0 and is_flat(clients) and total_calls(clients) == 0
-               and store.in_cooldown("A", clock.now()) and any("划转" in l for l in logs),
+               and store.candidate_in_cooldown("A", "binance", "bybit", clock.now())
+               and not store.in_cooldown("A", clock.now())
+               and any("划转" in l for l in logs),
                f"state={rep.state if rep else None} calls={total_calls(clients)} detail={rep.detail if rep else ''}")
 
 
@@ -917,10 +919,11 @@ def scenario_rotate_preflight_guard(results: list[bool]) -> None:
                and abs(clients["binance"].position_qty("AUSDT")) > 0
                and abs(clients["bybit"].position_qty("AUSDT")) > 0
                and total_calls(clients) == calls0 and len(store.trades) == 0
-               and store.in_cooldown("B", clock.now())
+               and store.candidate_in_cooldown("B", "gate", "bybit", clock.now())
+               and not store.in_cooldown("B", clock.now())
                and any("轮换取消" in l and "保留原仓 A" in l for l in logs),
                f"pos={pos_a.coin if pos_a else None} calls={total_calls(clients)-calls0} "
-               f"cooldownB={store.in_cooldown('B', clock.now())}")
+               f"cooldownB={store.candidate_in_cooldown('B', 'gate', 'bybit', clock.now())}")
 
         # 补足余额并等 B 的开仓失败冷却过期 → 再次比较仍更优，才平 A 开 B
         clients["gate"].balance = 1000.0
@@ -977,11 +980,12 @@ def scenario_rotate_fallback_candidate(results: list[bool]) -> None:
                        + clients["bybit"].position_qty("CUSDT")) < 1e-9
                and clients["binance"].position_qty("CUSDT") > 0
                and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
-               and store.in_cooldown("B", clock.now())
+               and store.candidate_in_cooldown("B", "gate", "bybit", clock.now())
+               and not store.in_cooldown("B", clock.now())
                and len(store.trades) == 1 and trade_a.get("coin") == "A"
                and any("轮换备选" in l and "改选 C" in l for l in logs),
                f"new={new_pos.coin if new_pos else None} trades={len(store.trades)} "
-               f"cooldownB={store.in_cooldown('B', clock.now())}")
+               f"cooldownB={store.candidate_in_cooldown('B', 'gate', 'bybit', clock.now())}")
 
         # C 当前净时薪=2.0%/8h→$0.625/h；D 最高但 gate 不可开；E 扣成本后时薪低于 C → 不作为备选
         clock.advance(20 * 60)
@@ -1004,7 +1008,8 @@ def scenario_rotate_fallback_candidate(results: list[bool]) -> None:
                and abs(clients["binance"].position_qty("CUSDT")) > 0
                and abs(clients["binance"].position_qty("EUSDT")) < 1e-9
                and total_calls(clients) == calls0 and len(store.trades) == 1
-               and store.in_cooldown("D", clock.now())
+               and store.candidate_in_cooldown("D", "gate", "bybit", clock.now())
+               and not store.in_cooldown("D", clock.now())
                and any("轮换取消" in l and "保留原仓 C" in l for l in logs),
                f"cand={act.candidate.coin if act.candidate else None} "
                f"fallback={[c.coin for c in act.fallback_candidates]} "
@@ -1675,13 +1680,14 @@ def scenario_open_fallback_candidates(results: list[bool]) -> None:
                and store.positions[0].short_exchange == "bybit"
                and clients["binance"].position_qty("CUSDT") > 0
                and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
-               and store.in_cooldown("B", clock.now())
+               and store.candidate_in_cooldown("B", "gate", "bybit", clock.now())
+               and not store.in_cooldown("B", clock.now())
                and not store.in_cooldown("C", clock.now())
                and any("开仓备选：首选 B(gate/bybit) 不可执行" in l
                        and "改选 C(binance/bybit) 尝试开仓" in l for l in logs),
                f"reports={[(r.state, r.symbol, r.detail[:40]) for r in reps]} "
                f"pos={[(p.coin, p.long_exchange, p.short_exchange) for p in store.positions]} "
-               f"cdB={store.in_cooldown('B', clock.now())}")
+               f"cdB={store.candidate_in_cooldown('B', 'gate', 'bybit', clock.now())}")
 
     # 2) 全部候选预检 REJECTED → 无仓、无单、均冷却、汇总日志
     with tempfile.TemporaryDirectory() as tmp:
@@ -1697,15 +1703,26 @@ def scenario_open_fallback_candidates(results: list[bool]) -> None:
             "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
             "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
         }
+        events_w2: list[tuple[str, dict]] = []
+        eng._audit_event = lambda et, data, **kw: events_w2.append((et, data))
         out = eng.run_once()
         reps = out["reports"]
-        expect(results, "首选与备选预检均失败：均 REJECTED、无仓位/无下单、两币冷却并输出汇总日志",
+        rej_events = [d for et, d in events_w2 if et == "OPEN_REJECTED"]
+        expect(results, "首选与备选预检均失败：均 REJECTED、无仓位/无下单、两候选组合冷却（币种不冷却）并输出汇总日志",
                len(reps) == 2 and all(r.state == "REJECTED" for r in reps)
                and len(store.positions) == 0 and total_calls(clients) == 0 and is_flat(clients)
-               and store.in_cooldown("B", clock.now()) and store.in_cooldown("C", clock.now())
+               and store.candidate_in_cooldown("B", "gate", "bybit", clock.now())
+               and store.candidate_in_cooldown("C", "binance", "bybit", clock.now())
+               and not store.in_cooldown("B", clock.now()) and not store.in_cooldown("C", clock.now())
                and any("空仓开仓未执行：本轮候选均不可执行" in l for l in logs),
                f"reports={[r.state for r in reps]} calls={total_calls(clients)} "
                f"cd={store.cooldowns}")
+        expect(results, "预检失败审计标注 cooldown_scope=candidate 与组合/重试时间",
+               len(rej_events) == 2
+               and all(e.get("cooldown_scope") == "candidate" and e.get("stage") == "preflight"
+                       and e.get("long_exchange") and e.get("short_exchange")
+                       and e.get("retry_not_before_ts", 0) > clock.now() for e in rej_events),
+               f"events={[(e.get('stage'), e.get('cooldown_scope')) for e in rej_events]}")
 
     # 3) 首选 NO_FILL 不切换备选（避免不确定成交下重复尝试其它币）
     with tempfile.TemporaryDirectory() as tmp:
@@ -1723,6 +1740,8 @@ def scenario_open_fallback_candidates(results: list[bool]) -> None:
             "B": [make_quote("B", [("binance", -2.0, 1.0), ("bybit", 0.0, 1.0)])],
             "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.0, 1.0)])],
         }
+        events_w3: list[tuple[str, dict]] = []
+        eng._audit_event = lambda et, data, **kw: events_w3.append((et, data))
         with settings_override(OPEN_FAIL_COOLDOWN_MIN=5.0):
             out = eng.run_once()
         act = out["actions"][0] if out["actions"] else None
@@ -1738,6 +1757,18 @@ def scenario_open_fallback_candidates(results: list[bool]) -> None:
                and not any("开仓备选" in l for l in logs),
                f"reports={[r.state for r in reps]} calls={total_calls(clients)} "
                f"cd={store.cooldowns}")
+        fail_ev = [d for et, d in events_w3 if et == "OPEN_FAILED"]
+        batches_ev = fail_ev[0].get("batches") if fail_ev else None
+        expect(results, "OPEN_FAILED 审计含两腿批次明细（order_id/error）且日志输出每腿结果",
+               len(fail_ev) == 1 and fail_ev[0].get("cooldown_scope") == "coin"
+               and isinstance(batches_ev, list) and len(batches_ev) == 1
+               and isinstance(batches_ev[0].get("long"), dict)
+               and isinstance(batches_ev[0].get("short"), dict)
+               and "order_id" in batches_ev[0]["long"] and "error" in batches_ev[0]["long"]
+               and "order_id" in batches_ev[0]["short"] and "error" in batches_ev[0]["short"]
+               and any("批1" in l and "多 " in l and "空 " in l for l in logs),
+               f"audit={[(d.get('cooldown_scope'), len(d.get('batches') or [])) for d in fail_ev]} "
+               f"batch_logs={[l for l in logs if '批1' in l][:1]}")
 
     # 4) 全部候选处于入场保护窗口：逐个跳过、不冷却；窗口结束后正常开首选
     with tempfile.TemporaryDirectory() as tmp:
@@ -1771,6 +1802,46 @@ def scenario_open_fallback_candidates(results: list[bool]) -> None:
         expect(results, "入场保护窗口结束后正常开启首选 B",
                len(store.positions) == 1 and store.positions[0].coin == "B",
                f"pos={[p.coin for p in store.positions]}")
+
+
+    # 5) 同币不同交易所组合：首选失败只冷却该组合，同轮改选同币另一组合成功
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        clients["gate"].balance = 10.0
+        src.opps = [
+            make_opp("B", "gate", -2.0, "bybit", 0.5, price=1.0, price_gap=-0.1),
+            make_opp("B", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=-0.1),
+        ]
+        src.quotes = {
+            "B": [make_quote("B", [("gate", -2.0, 1.0), ("binance", -1.5, 1.0),
+                                   ("bybit", 0.5, 1.0)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0] if out["actions"] else None
+        reps = out["reports"]
+        pos_b = store.positions[0] if store.positions else None
+        expect(results, "同币首选 B(gate/bybit) 预检失败 → 备选含同币 B(binance/bybit) 且同轮建仓",
+               act is not None and act.type == "OPEN" and act.candidate is not None
+               and act.candidate.long.exchange == "gate"
+               and [(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates]
+               == [("B", "binance", "bybit")]
+               and len(reps) == 2 and reps[0].state == "REJECTED" and reps[1].ok
+               and pos_b is not None and pos_b.coin == "B"
+               and pos_b.long_exchange == "binance" and pos_b.short_exchange == "bybit"
+               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
+               and clients["binance"].position_qty("BUSDT") > 0
+               and store.candidate_in_cooldown("B", "gate", "bybit", clock.now())
+               and not store.in_cooldown("B", clock.now()),
+               f"cand={act.candidate.long.exchange if act and act.candidate else None} "
+               f"fallback={[(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates] if act else None} "
+               f"pos={((pos_b.long_exchange, pos_b.short_exchange) if pos_b else None)} "
+               f"cd={store.cooldowns}")
+        # 冷却到期后同组合可重新进入候选（不再永久冻结币种/组合）
+        clock.advance(float(settings.OPEN_FAIL_COOLDOWN_MIN) * 60.0 + 5.0)
+        expect(results, "候选级冷却到期后恢复（不残留币种冷却）",
+               not store.candidate_in_cooldown("B", "gate", "bybit", clock.now())
+               and not store.in_cooldown("B", clock.now()))
 
 
 # ====================================================================== 场景 X

@@ -256,6 +256,19 @@ class StateStore:
         until = self.cooldowns.get(coin.upper())
         return until is not None and until > now
 
+    @staticmethod
+    def candidate_key(coin: str, long_exchange: str, short_exchange: str) -> str:
+        return f"CAND|{str(coin).upper()}|{str(long_exchange).lower()}|{str(short_exchange).lower()}"
+
+    def set_candidate_cooldown(self, coin: str, long_exchange: str, short_exchange: str,
+                               minutes: float, now: float) -> None:
+        """候选级冷却：仅冷却该币的指定交易所组合，不影响同币其他组合。"""
+        self.cooldowns[self.candidate_key(coin, long_exchange, short_exchange)] = now + minutes * 60.0
+
+    def candidate_in_cooldown(self, coin: str, long_exchange: str, short_exchange: str, now: float) -> bool:
+        until = self.cooldowns.get(self.candidate_key(coin, long_exchange, short_exchange))
+        return until is not None and until > now
+
     def risk_paused(self, now: float) -> bool:
         return self.risk_pause_until > now
 

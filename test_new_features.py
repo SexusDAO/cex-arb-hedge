@@ -41,7 +41,7 @@ from core.ledger import AuditLedger, EVENTS_FILE, LEDGER_FILE
 from core.qq_notify import QQNotifier
 from core.state import Position, StateStore
 from executor.clients import build_clients, describe
-from executor.clients.base import (HttpGetRetryable, is_retryable_get_error,
+from executor.clients.base import (HttpGetRetryable, InstrumentRules, is_retryable_get_error,
                                    request_get_with_retry, retry_after_seconds)
 from executor.clients.binance import BinanceClient
 from executor.clients.bitget import BitgetClient
@@ -903,6 +903,68 @@ def scenario_5_data_quality(results: list[bool]) -> None:
         w = dq.check_contract_specs(bad3, {"binance": _Live(), "bybit": _Live()})
         expect(results, "信号乘数 NaN → 拒绝", "多腿合约乘数必须为正数" in w, w)
 
+    # ---- 8) 合约类型硬门槛：仅允许加密永续 ----
+    cand_t = make_opp("A", "binance", -1.0, "bybit", 0.0)
+
+    class _RulesLive:
+        live = True
+
+        def __init__(self, rules=None, err: Exception | None = None) -> None:
+            self.rules = rules or InstrumentRules(symbol="AUSDT")
+            self.err = err
+
+        def instrument(self, symbol):
+            if self.err is not None:
+                raise self.err
+            return self.rules
+
+    ok_binance = _RulesLive(InstrumentRules(
+        symbol="BTCUSDT", contract_type="PERPETUAL", underlying_type="COIN",
+        underlying_subtypes=("PoW",)))
+    ok_bybit = _RulesLive(InstrumentRules(
+        symbol="BTCUSDT", contract_type="LinearPerpetual", symbol_type="", market_region=""))
+    expect(results, "加密永续（Binance PERPETUAL/COIN + Bybit 空 symbolType/Region）→ 通过",
+           dq.check_contract_type(cand_t, {"binance": ok_binance, "bybit": ok_bybit}) == "")
+    expect(results, "纸面客户端 / 缺少客户端跳过类型检查 → 通过",
+           dq.check_contract_type(cand_t, paper) == ""
+           and dq.check_contract_type(cand_t, {"binance": ok_binance}) == "")
+
+    binance_tradfi = _RulesLive(InstrumentRules(
+        symbol="SAMSUNGUSDT", contract_type="TRADIFI_PERPETUAL",
+        underlying_type="KR_EQUITY", underlying_subtypes=("TradFi",)))
+    w = dq.check_contract_type(cand_t, {"binance": binance_tradfi, "bybit": ok_bybit})
+    expect(results, "Binance TradFi 永续（TRADIFI_PERPETUAL/KR_EQUITY/TradFi）→ 拒绝",
+           "非加密合约" in w and "TRADIFI_PERPETUAL" in w and "KR_EQUITY" in w
+           and "拒绝开仓" in w, w)
+
+    bt_stock = _RulesLive(InstrumentRules(
+        symbol="SAMSUNGUSDT", contract_type="LinearPerpetual",
+        symbol_type="stock", market_region="KR"))
+    w = dq.check_contract_type(cand_t, {"binance": ok_binance, "bybit": bt_stock})
+    expect(results, "Bybit 股票合约（symbolType=stock / marketRegion=KR）→ 拒绝",
+           "非加密合约" in w and "symbolType=stock" in w and "marketRegion=KR" in w
+           and "拒绝开仓" in w, w)
+
+    bt_commodity = _RulesLive(InstrumentRules(symbol="XAUUSDT", symbol_type="commodity"))
+    w = dq.check_contract_type(cand_t, {"binance": ok_binance, "bybit": bt_commodity})
+    expect(results, "Bybit 商品合约（symbolType=commodity）→ 拒绝",
+           "非加密合约" in w and "commodity" in w, w)
+
+    bad_underlying = _RulesLive(InstrumentRules(
+        symbol="X", contract_type="PERPETUAL", underlying_type="EQUITY"))
+    w = dq.check_contract_type(cand_t, {"binance": bad_underlying, "bybit": ok_bybit})
+    expect(results, "underlyingType 非 COIN（EQUITY）→ 拒绝",
+           "非加密合约" in w and "underlyingType=EQUITY" in w, w)
+
+    bad_region = _RulesLive(InstrumentRules(symbol="X", market_region="US"))
+    w = dq.check_contract_type(cand_t, {"binance": ok_binance, "bybit": bad_region})
+    expect(results, "marketRegion 非空（US）→ 拒绝", "非加密合约" in w and "marketRegion=US" in w, w)
+
+    w = dq.check_contract_type(cand_t, {"binance": _RulesLive(err=RuntimeError("meta down")),
+                                        "bybit": ok_bybit})
+    expect(results, "合约类型查询异常 → 拒绝（fail-closed）",
+           "合约类型查询失败" in w and "meta down" in w and "拒绝开仓" in w, w)
+
     # ---- 预检集成：每一项单独失败都拒绝开仓 ----
     def preflight(name: str, patch=None, extra: dict | None = None) -> str:
         kw = dict(ENTRY_DEFAULTS, MAX_FUNDING_AGE_S=180.0, MAX_CONTRACT_MULT_DIFF_PCT=1.0)
@@ -927,6 +989,25 @@ def scenario_5_data_quality(results: list[bool]) -> None:
             c._record_quote_meta(symbol, t, t, "paper")
             return 1.0, 1.0
         c.best_bid_ask = ba
+
+    def _p_tradfi(eng, clients, cand):
+        class _TradFiPaper(PaperClient):
+            live = True
+
+            def instrument(self, symbol):
+                r = PaperClient.instrument(self, symbol)
+                return InstrumentRules(
+                    symbol=r.symbol, qty_step=r.qty_step, min_qty=r.min_qty,
+                    min_notional=r.min_notional, price_tick=r.price_tick,
+                    contract_type="TRADIFI_PERPETUAL", underlying_type="KR_EQUITY",
+                    underlying_subtypes=("TradFi",))
+            def contract_mult(self, symbol):
+                return 1.0
+        eng.clients["binance"] = _TradFiPaper("binance", latency_ms=1.0)
+
+    why = preflight("tradfi", _p_tradfi)
+    expect(results, "预检：非加密/TradFi 合约 → 拒绝",
+           "非加密合约" in why and "TRADIFI_PERPETUAL" in why and "拒绝开仓" in why, why)
 
     why = preflight("stale", _p_stale)
     expect(results, "预检：盘口过期 → 拒绝", "盘口数据过期" in why and "拒绝开仓" in why, why)

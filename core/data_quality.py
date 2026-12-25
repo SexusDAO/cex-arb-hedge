@@ -8,6 +8,7 @@
   5. 盘口深度 / VWAP 冲击（在引擎 _preflight 中独立检查）
   6. 资金费率更新时间 → MAX_FUNDING_AGE_S
   7. 合约规格与乘数一致性 → MAX_CONTRACT_MULT_DIFF_PCT
+  8. 合约类型硬门槛：仅允许加密永续，拒绝股票/商品/外汇/TradFi 等非加密合约
 """
 from __future__ import annotations
 
@@ -172,4 +173,46 @@ def check_contract_specs(cand, clients: dict) -> str:
         if diff_pct > tol_pct + 1e-9:
             return (f"{ex} {sym} 合约乘数不一致：信号 {mult:g} vs 交易所 {live_mult:g}"
                     f"（偏差 {diff_pct:.3f}% > 上限 {tol_pct:g}%，拒绝开仓）")
+    return ""
+
+
+_NON_CRYPTO_TYPES = {"STOCK", "COMMODITY", "FOREX", "ETF", "EQUITY", "INDEX", "BOND"}
+
+
+def check_contract_type(cand, clients: dict) -> str:
+    """合约类型硬门槛：仅允许加密永续，拒绝 TradFi/股票/商品/外汇等合约。"""
+    for label, leg in (("多腿", cand.long), ("空腿", cand.short)):
+        ex = leg.exchange.lower()
+        sym = leg.symbol
+        client = clients.get(ex)
+        if client is None or not getattr(client, "live", False):
+            continue
+        try:
+            rules = client.instrument(sym)
+        except Exception as exc:  # noqa: BLE001
+            return f"{ex} {sym} {label}合约类型查询失败：{str(exc)[:120]}（拒绝开仓）"
+        ct = str(getattr(rules, "contract_type", "") or "").strip()
+        st = str(getattr(rules, "symbol_type", "") or "").strip()
+        ut = str(getattr(rules, "underlying_type", "") or "").strip()
+        mr = str(getattr(rules, "market_region", "") or "").strip()
+        subs = tuple(str(x) for x in (getattr(rules, "underlying_subtypes", ()) or ()))
+        ct_u = ct.upper()
+        st_l = st.lower()
+        ut_u = ut.upper()
+        bad = False
+        if "TRADFI" in ct_u or "TRADIFI" in ct_u or ct_u in _NON_CRYPTO_TYPES:
+            bad = True
+        if ut_u and ut_u != "COIN":
+            bad = True
+        if any(("TRADFI" in x.upper() or "TRADIFI" in x.upper() or "TRADITIONAL" in x.upper()
+                or x.upper() in _NON_CRYPTO_TYPES) for x in subs):
+            bad = True
+        if st_l and st_l not in ("crypto", "coin", "cryptocurrency", "perpetual"):
+            bad = True
+        if mr:
+            bad = True
+        if bad:
+            return (f"{ex} {sym} {label}非加密合约（contractType={ct or '-'}, underlyingType={ut or '-'}, "
+                    f"underlyingSubType={list(subs) or '-'}, symbolType={st or '-'}, marketRegion={mr or '-'}；"
+                    f"仅支持加密永续，拒绝开仓）")
     return ""

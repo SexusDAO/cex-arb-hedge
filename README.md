@@ -291,7 +291,8 @@ reduce-only **市价兜底**补齐，仍有残余 → `CLOSE_NAKED`（引擎随�
      - 交易所时间戳年龄 `now − exchange_ts > MAX_BOOK_AGE_MS + MAX_CROSS_EXCHANGE_SKEW_MS`（默认 3000ms）→ 拒绝（「交易所盘口时间戳过期」）
      - 两腿 `exchange_ts` 时间偏差 `> MAX_CROSS_EXCHANGE_SKEW_MS`（默认 1000ms）→ 拒绝（「两腿盘口时间偏差…数据不同步」）
      - 两项配置任一设 `0` 即关闭对应检查；缺少元数据时跳过（兼容测试桩/不支持时间戳的客户端）
-   - 单腿盘口价差 `MAX_LEG_SPREAD_PCT`（默认 0.35%）：超过视为盘口偏薄/断层拒绝开仓
+   - **合约类型（仅加密永续）**：实盘客户端读取交易所合约元数据（Binance `contractType/underlyingType/underlyingSubType`，Bybit `symbolType/marketRegion`）；股票/商品/外汇/ETF/TradFi 等非加密合约直接拒绝开仓（如 SAMSUNG TradFi 永续），查询异常 fail-closed
+  - 单腿盘口价差 `MAX_LEG_SPREAD_PCT`（默认 0.35%）：超过视为盘口偏薄/断层拒绝开仓
    - 粗 tick 检查 `MAX_TICK_RATIO_BPS`（默认 10bps）：`price_tick / 买一价 × 10000` 超过上限即拒绝（GALA 形态拦截，正常山寨约 0.5–2bps）；两腿取查到的最小跳动，查询异常跳过该腿
    - **漂移**：信号带 `price_gap_pct` 且 `ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT > 0`（默认 1%）时，
      `|实时价差 − 信号价差|` 超上限 → 拒绝（信号过期/盘口变化）；设为 0 可关闭
@@ -312,7 +313,7 @@ reduce-only **市价兜底**补齐，仍有残余 → `CLOSE_NAKED`（引擎随�
 5. **余额**：两边 `available_usd()` 需覆盖「保证金 × (1+MARGIN_BUFFER_PCT/100) + 开仓 taker 手续费预留」；
    余额略不足时**保持每腿名义不变**，自动提高两腿交易所杠杆到满足要求的最小整数倍（上限 `MAX_LEVERAGE`，默认 10x，
    例如 50U 可用开 250U/腿：5x 需 50U 保证金 + 约 0.14U 手续费 → 自动用 6x，保证金约 41.67U）。
-   超过上限仍不足 → 拦截并提示「需划转」（不发出任何订单，该币冷却；自动余额调拨未接入，分级减仓后的盈利腿直连划转补保证金见下文）
+   超过上限仍不足 → 拦截并提示「需划转」（不发出任何订单，仅冷却该候选组合 5 分钟，不冻结同币其他交易所组合；自动余额调拨未接入，分级减仓后的盈利腿直连划转补保证金见下文）
 6. **杠杆**：两腿统一 `set_leverage(symbol, 实际执行杠杆)`（默认 `LEVERAGE`=5x；余额略不足时自动上调），
    仓位 `Position.leverage`、开仓日志与 `open_data.leverage` 均记录实际执行杠杆；分级减仓恢复按仓位记录的实际杠杆执行
 
@@ -364,7 +365,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
   `scheduled_funding_income_usd` 统计共同窗口内实际落袋的完整结算。未满足条件（缺 `next_ts`/窗口外/未覆盖摩擦）严格退化旧
   `annualized_net_pct` 排序，旧字段 `expected_net_pct`/`net_horizon_pct`/`annualized_net_pct` 数值保持不变；`FUNDING_CASHFLOW_RANK_ENABLED=false` 可整体关闭。**已有持仓的轮换**（资费仓正常轮换/硬退出、价差仓收敛后换套利）统一按同一未来窗口 `ROTATE_HORIZON_H` 的**共同窗口增量 USD** `rotate_advantage_usd = 切换候选窗口净收益 − 继续持有窗口净收益` 降序选首选与备选，年化仅展示；增量须超过最小优势才换。`PRICE_REQUIRE_POSITIVE_FUNDING=false`（默认）下负资费不直接拒绝，仅在净收益/年化不占优时自然落选；设为 `true` 才恢复旧正资费硬门槛。
 - **价差估值**：价差收敛按 `PRICE_SPREAD_HAIRCUT`（默认 0.5，0~1 可调，1=按面值）保守折算，入场排序、持有和切换比较使用同一口径；收敛后仍按「剩余价差×折算 + 下一笔资费」对比市场最优资费套利净期望 USD。
-- **轮换备选**：首选候选在执行前预检（接口/盘口/深度/余额/杠杆/入场结算窗口）不可执行时，按与首选同一口径（共同窗口增量 USD 降序）自动尝试后续候选；备选也必须超过同一最小优势（资费仓：共同窗口增量 USD 达标；价差仓：净期望 USD 超过继续持有价值且达最小优势）。全部不可行则保留原仓、绝不先平旧仓；预检失败的候选进入 5 分钟冷却。
+- **轮换备选**：首选候选在执行前预检（接口/盘口/深度/余额/杠杆/入场结算窗口）不可执行时，按与首选同一口径（共同窗口增量 USD 降序）自动尝试后续候选；备选也必须超过同一最小优势（资费仓：共同窗口增量 USD 达标；价差仓：净期望 USD 超过继续持有价值且达最小优势）。全部不可行则保留原仓、绝不先平旧仓；**预检失败仅冷却该候选组合 5 分钟（不冻结同币）**，同币其他交易所组合仍可作备选；真实执行失败（NO_FILL/NAKED/UNCERTAIN 等）仍按币种冷却。
 - **成本与基差分开核算**：
   - **交易成本** `entry_cost_pct` = 两腿 taker + 滑点（`roundtrip_cost_pct` = 开+平 4 笔 taker/滑点）；基差（入场跨腿价差）**不计入交易成本**，不作为开仓即亏损或已实现成本扣减。
   - **资费仓净期望** `net_horizon_pct` = 资费收益 − 往返交易成本，基差按「不变」情景记 0。负价差资费机会（如 BTW/DIA）不再因负基差被扣成本或被保本价差下限拦住，只按资费净期望/年化参与比较；信号价差漂移、盘口深度、余额、执行器相对让价容忍等风控仍保留。
@@ -375,7 +376,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
     - `HEDGE_GAP_EXTREME_PCT`（默认 8%）：价差相对入场极端变动 → EMERGENCY 强平；
     - `HEDGE_BASIS_RISK_ENABLED`（默认开启）+ `HEDGE_BASIS_EXPANSION_WINDOW_S=300` + `HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN=0.5`：窗口内不利扩大速度超阈值 → WARN 并禁新开/轮换，窗口回落/浮亏恢复后自动解除，紧急强平保留。
   - **旧状态迁移**：`cost_model < 2` 或 `entry_cost_pct ≤ 0` 的旧仓位（如旧 GALA）首次刷新时自动把 `entry_cost_pct` 重算为仅两腿 taker+滑点并置 `cost_model=2`，基差改为单列浮盈亏，日志记录迁移前后数值。
-- **候选资格与同币约束**：通过 listener 过滤链；非「疑似同名不同标的」；不在冷却期；`expected_net_pct > 0`。候选按**组合身份**（币种+多腿交易所/合约+空腿交易所/合约）排除当前持仓同组合，**同币不同组合可作替换候选**（先比较、预检可执行且达最小优势才先平旧后开新）；`coin_blocked` 禁止本轮已占用币种、禁止其他未平仓位持有同币，空仓循环同样用 `open_coins` 防同币并开；任何时刻同币最多 1 个仓位。
+- **候选资格与同币约束**：通过 listener 过滤链；非「疑似同名不同标的」；不在币种冷却期且该候选组合（币种+多/空交易所）不在候选级冷却期；`expected_net_pct > 0`。空仓 OPEN 备选池包含同币其他交易所组合（首选组合预检失败时同轮可改选同币另一组合）。候选按**组合身份**（币种+多腿交易所/合约+空腿交易所/合约）排除当前持仓同组合，**同币不同组合可作替换候选**（先比较、预检可执行且达最小优势才先平旧后开新）；`coin_blocked` 禁止本轮已占用币种、禁止其他未平仓位持有同币，空仓循环同样用 `open_coins` 防同币并开；任何时刻同币最多 1 个仓位。
 
 ### 强平预防：分级减仓 + 直连白名单划转 + 恢复
 
@@ -494,7 +495,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 ### 风控闸
 - **最少持有期** `MIN_HOLD_MIN`：期内不因「更优机会」轮换，但仍响应「优势消失」
 - **数据异常不永久停机**：仓位巡检连续取不到完整数据达 `MONITOR_STALE_PAUSE_CYCLES` 轮 → 自动暂停交易决策（不盲目平仓、不置 `halted`）；数据恢复后自动继续。真正 `HALT` 只留给裸仓/两腿归零等账本异常
-- **平仓冷却** `COOLDOWN_MIN`（默认 30min）：同币平仓后不会立刻被接回；开仓失败冷却 `OPEN_FAIL_COOLDOWN_MIN`（5min）
+- **冷却**：平仓冷却 `COOLDOWN_MIN`（默认 30min）按币种；`OPEN_FAIL_COOLDOWN_MIN`（默认 5min）分两级——**预检失败仅冷却候选组合**（`CAND|币种|多腿所|空腿所`，同币其他组合不受影响），**真实执行失败**（NO_FILL/RECOVERED/NAKED/UNCERTAIN 等）仍冷却币种
 - **单日开仓上限** `MAX_OPENS_PER_DAY`（默认 12，轮换开新仓也计数）
 - **裸仓/结果不明即停机**：开仓出现 `NAKED` 或 `UNCERTAIN`、平仓出现 `CLOSE_NAKED` → `state.halted=true` 落盘，
   引擎拒绝任何后续交易并发送 CRITICAL 告警，人工处理后先核对/修正账本（实盘再跑 `--reconcile` 复核），
@@ -691,7 +692,8 @@ TRANSFER_FEE_USDT_BINANCE_ARBITRUM=0.2
   5. 买一卖一完整性：缺失/非有限/非正/倒挂 → 拒绝；
   6. 盘口深度/VWAP 冲击：深度不足或冲击超 `ENTRY_MAX_DEPTH_IMPACT_BPS` → 拒绝；
   7. 资金费率更新时间：信号/两腿费率时间超过 `MAX_FUNDING_AGE_S` 或缺失 → 拒绝；
-  8. 合约规格/乘数一致性：乘数非正或实盘实时乘数与信号偏差 `> MAX_CONTRACT_MULT_DIFF_PCT%` 或规格查询失败 → 拒绝。
+  8. 合约规格/乘数一致性：乘数非正或实盘实时乘数与信号偏差 `> MAX_CONTRACT_MULT_DIFF_PCT%` 或规格查询失败 → 拒绝；
+  9. 合约类型：仅允许加密永续；股票/商品/外汇/ETF/TradFi 等非加密合约（Binance `TRADIFI_*`/`underlyingType≠COIN`、Bybit `symbolType` 非加密或 `marketRegion` 非空）或类型查询失败 → 拒绝。
 - 未接入真实 WebSocket 客户端的 REST/纸面路径 `feed_status` 检查跳过，由盘口时间戳兜底。
 
 ### 6) 独立交易审计账本（`core/ledger.py`）
@@ -756,6 +758,7 @@ TRANSFER_FEE_USDT_BINANCE_ARBITRUM=0.2
 - 双腿平仓成功 **延迟 60 秒**：平仓价与价差变化、已实现净盈亏（含持有分钟与名义占比）、构成（价差+资费−手续费）、
   已实现磨损（开仓费+平仓费+实际滑点）、剩余本金、平仓原因；
 - 开仓失败 **即时**：单腿成交/两腿均未成交/UNCERTAIN/NAKED、两腿成交金额、原因、处置建议、冷却时间；预检拒绝只记审计不推；
+  - 审计与日志：`OPEN_REJECTED` 标注 `cooldown_scope=candidate`、组合与 `retry_not_before_ts`；`OPEN_FAILED`/`OPEN_UNCERTAIN`/`OPEN_NAKED` 含 `batches` 逐批两腿明细（`order_id`/`client_order_id`/`error`/`uncertain`/成交量价/`unwind`）并在日志逐批输出两腿结果；`OPEN_FAILED` 标注 `cooldown_scope=coin`；
 - 平仓失败/残余仓位 **即时**（CRITICAL）；
 - 既有 `_notify` 告警同步转发到 QQ（独立于 webhook 通道，未配置 webhook 也照发）；
 - **8h 战报**（按 `QQ_REPORT_HOURS=8,16,24`、北京时间 `QQ_REPORT_TZ_OFFSET_H=8`，到点后首拍发出）：

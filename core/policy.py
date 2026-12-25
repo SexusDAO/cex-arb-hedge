@@ -1190,6 +1190,8 @@ class RotationPolicy:
                 continue
             if store.in_cooldown(o.coin, now):
                 continue
+            if store.candidate_in_cooldown(o.coin, o.long.exchange, o.short.exchange, now):
+                continue
             if o.mode == "price":
                 if o.price_gap_pct is None or o.price_gap_pct <= 0:
                     continue
@@ -1730,10 +1732,13 @@ class RotationPolicy:
                 used_coins.add(cand.coin.upper())
                 slots -= 1
                 selected.append(cand)
-            if selected:
-                excluded = set(used_coins) | open_coins
+            fallback_pools: dict[str, list[Opportunity]] = {}
+            for sel in selected:
+                # 备选池允许同币的其他交易所组合（预检失败只冷却当前组合时，同币另一组合仍可尝试）；
+                # 仅排除已持仓币与其他已选中币
+                excluded = set(open_coins) | (set(used_coins) - {sel.coin.upper()})
                 seen_ids = {opportunity_identity(c) for c in selected}
-                fallback_pool: list[Opportunity] = []
+                pool: list[Opportunity] = []
                 for cand in cands:
                     if cand.coin.upper() in excluded:
                         continue
@@ -1741,7 +1746,8 @@ class RotationPolicy:
                     if cid in seen_ids:
                         continue
                     seen_ids.add(cid)
-                    fallback_pool.append(cand)
+                    pool.append(cand)
+                fallback_pools[sel.coin.upper()] = pool
             for cand in selected:
                 mode_txt = "价差" if cand.mode == "price" else "资费"
                 open_notional = float(settings.per_leg_notional_usd())
@@ -1776,7 +1782,7 @@ class RotationPolicy:
                     period_txt = f"{self.horizon_h:g}h 净期望 {self.expected_net_pct(cand):+.3f}%"
                 actions.append(Action(
                     "OPEN", coin=cand.coin, candidate=cand,
-                    fallback_candidates=list(fallback_pool),
+                    fallback_candidates=list(fallback_pools.get(cand.coin.upper(), [])),
                     basis_meta=self.basis_action_meta(None, now=now, opp=cand),
                     **cf_fields,
                     reason=(f"仓位空余，开最优候选[{mode_txt}]（费率差 {cand.gap_8h_pct:+.4f}%/8h，"

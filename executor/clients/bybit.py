@@ -135,6 +135,9 @@ class BybitClient(TradingClient):
                 min_qty=float(lot.get("minOrderQty") or 0),
                 min_notional=float(lot.get("minNotionalValue") or 0),
                 price_tick=float((item.get("priceFilter") or {}).get("tickSize") or 0),
+                contract_type=str(item.get("contractType") or ""),
+                symbol_type=str(item.get("symbolType") or ""),
+                market_region=str(item.get("marketRegion") or ""),
             )
         if symbol not in self._rules:
             raise LiveClientUnavailable(f"bybit: 找不到合约 {symbol}")

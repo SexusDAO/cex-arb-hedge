@@ -584,11 +584,12 @@ def scenario_entry_spread_guard(results: list[bool]) -> None:
             return (0.98, 1.02)
         clients["binance"].best_bid_ask = _thin_book
         out = eng.run_once()
-        expect(results, "单腿盘口价差超过上限 → 开仓前检查拒绝，不下单、进入短冷却",
+        expect(results, "单腿盘口价差超过上限 → 开仓前检查拒绝，不下单、该组合进入短冷却（不冻结币种）",
                len(store.positions) == 0 and total_calls(clients) == 0
-               and "A" in store.cooldowns and store.cooldowns["A"] > clock.now()
+               and store.candidate_in_cooldown("A", "binance", "bybit", clock.now())
+               and not store.in_cooldown("A", clock.now())
                and any("盘口价差" in l for l in logs),
-               f"positions={len(store.positions)} calls={total_calls(clients)}")
+               f"positions={len(store.positions)} calls={total_calls(clients)} cd={store.cooldowns}")
 
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()

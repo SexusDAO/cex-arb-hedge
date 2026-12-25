@@ -131,6 +131,9 @@ class BinanceClient(TradingClient):
                     min_qty=float(lot.get("minQty") or 0) or 0.0,
                     min_notional=float(notional.get("notional") or 0) or 0.0,
                     price_tick=float(filters.get("PRICE_FILTER", {}).get("tickSize") or 0) or 0.0,
+                    contract_type=str(s.get("contractType") or ""),
+                    underlying_type=str(s.get("underlyingType") or ""),
+                    underlying_subtypes=tuple(str(x) for x in (s.get("underlyingSubType") or ())),
                 )
                 self._rules[s["symbol"]] = rules
             self._rules_loaded = True
