@@ -8,6 +8,9 @@ import secrets
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from config import settings
 
 BUY = "BUY"
 SELL = "SELL"
@@ -40,6 +43,85 @@ def normalize_exchange_ts(value) -> float:
     elif ts > 1e11:
         ts /= 1000.0
     return ts
+
+
+class HttpGetRetryable(RuntimeError):
+    """只读 GET 的可重试失败（网络异常 / 429 / 5xx / 限流业务码）。"""
+
+    def __init__(self, message: str, retry_after_s: float = 0.0):
+        super().__init__(message)
+        self.retry_after_s = max(0.0, float(retry_after_s or 0.0))
+
+
+def retry_after_seconds(resp_or_exc: Any) -> float:
+    headers = getattr(resp_or_exc, "headers", None)
+    if headers is None:
+        headers = getattr(getattr(resp_or_exc, "response", None), "headers", None)
+    if headers is None:
+        return 0.0
+    try:
+        raw = headers.get("Retry-After")
+        if raw is None:
+            raw = headers.get("retry-after")
+        if raw in (None, ""):
+            return 0.0
+        return max(0.0, float(raw))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def is_retryable_get_error(exc: BaseException) -> tuple[bool, float]:
+    if isinstance(exc, HttpGetRetryable):
+        return True, float(exc.retry_after_s or 0.0)
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True, 0.0
+    try:
+        import requests
+        if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                            requests.exceptions.SSLError, requests.exceptions.ProxyError,
+                            requests.exceptions.ChunkedEncodingError,
+                            requests.exceptions.ContentDecodingError)):
+            return True, retry_after_seconds(exc)
+    except Exception:  # noqa: BLE001
+        pass
+    resp = getattr(exc, "response", None)
+    try:
+        status = int(getattr(resp, "status_code", 0) or 0)
+    except Exception:  # noqa: BLE001
+        status = 0
+    if status == 429 or 500 <= status <= 599:
+        return True, retry_after_seconds(exc)
+    return False, 0.0
+
+
+def request_get_with_retry(send: Callable[[], Any], *, attempts: int | None = None,
+                           backoff_s: float | None = None, max_backoff_s: float | None = None,
+                           sleep: Callable[[float], None] | None = None,
+                           label: str = "GET") -> Any:
+    """仅用于只读 GET 的有限重试；每次重试重新调用 send() 以重算时间戳与签名。"""
+    n = max(1, int(settings.HTTP_GET_ATTEMPTS if attempts is None else attempts))
+    base = max(0.0, float(settings.HTTP_GET_BACKOFF_S if backoff_s is None else backoff_s))
+    cap = max(0.0, float(settings.HTTP_GET_MAX_BACKOFF_S if max_backoff_s is None else max_backoff_s))
+    wait = time.sleep if sleep is None else sleep
+    last: BaseException | None = None
+    for i in range(n):
+        try:
+            return send()
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            retryable, retry_after = is_retryable_get_error(exc)
+            if not retryable or i + 1 >= n:
+                raise
+            delay = base * (2 ** i)
+            if retry_after > 0:
+                delay = max(delay, retry_after)
+            if cap > 0:
+                delay = min(cap, delay)
+            if delay > 0 and wait is not None:
+                wait(delay)
+    if last is not None:
+        raise last
+    raise RuntimeError(f"{label} 请求失败")
 
 
 def is_uncertain_error(exc: BaseException) -> bool:
@@ -328,6 +410,10 @@ class TradingClient(ABC):
     def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
         """盘口最优买卖价；取不到返回 None。"""
         return None
+
+    def execution_best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        """执行侧盘口（用于计算 IOC 限价）：默认与行情盘口一致，模拟盘客户端覆盖为 demo/testnet 盘口。"""
+        return self.best_bid_ask(symbol)
 
     def _record_quote_meta(self, symbol: str, exchange_ts, received_ts: float | None = None,
                            source: str = "") -> dict:

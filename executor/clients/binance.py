@@ -12,9 +12,10 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
-                                   OrderState, TradingClient, is_uncertain_error,
-                                   make_client_order_id)
+from executor.clients.base import (BUY, HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
+                                   OrderResult, OrderState, TradingClient, is_uncertain_error,
+                                   make_client_order_id, request_get_with_retry,
+                                   retry_after_seconds)
 
 
 class BinanceClient(TradingClient):
@@ -42,6 +43,7 @@ class BinanceClient(TradingClient):
         self.session = requests.Session()
         self.session.headers.update({"X-MBX-APIKEY": api_key})
         self._rules: dict[str, InstrumentRules] = {}
+        self._rules_loaded = False
         self._offset = 0.0
         self._sync_time()
 
@@ -54,53 +56,69 @@ class BinanceClient(TradingClient):
             self._offset = 0.0
 
     def _request(self, method: str, path: str, params: dict, signed: bool,
-                 timeout: float | None = None) -> dict:
+                 timeout: float | None = None, use_market_data: bool = True) -> dict:
         params = dict(params)
+        method_u = method.upper()
         # 沙盒混合行情：只读盘口/深度走主网公开接口，不带模拟盘 API Key、不签名
-        public = (not signed and bool(self.market_data_base)
+        public = (not signed and use_market_data and bool(self.market_data_base)
                   and path in self.PUBLIC_MARKET_PATHS)
-        base = self.market_data_base if public else self.base
-        if signed:
-            params["timestamp"] = int((time.time() + self._offset) * 1000)
-            params["recvWindow"] = self.recv_window
-            qs = urlencode(params)
-            sig = hmac.new(self.api_secret, qs.encode(), hashlib.sha256).hexdigest()
-            qs = f"{qs}&signature={sig}"
-            url = f"{base}{path}?{qs}"
-            data = None
-        else:
-            url = f"{base}{path}"
-            data = params
-        resp = self.session.request(method, url, data=data if signed else None,
-                                    params=None if signed else params,
-                                    headers={"X-MBX-APIKEY": ""} if public else None,
-                                    proxies=self.proxies, timeout=self.timeout if timeout is None else timeout)
-        try:
-            payload = resp.json()
-        except ValueError:
-            raise LiveClientUnavailable(f"binance {path} 非 JSON 响应: {resp.text[:120]}") from None
-        if resp.status_code >= 400:
-            raise LiveClientUnavailable(f"binance {path} HTTP {resp.status_code}: {payload.get('msg', payload)}")
-        return payload
+
+        def send() -> dict:
+            base = self.market_data_base if public else self.base
+            if signed:
+                p = dict(params)
+                p["timestamp"] = int((time.time() + self._offset) * 1000)
+                p["recvWindow"] = self.recv_window
+                qs = urlencode(p)
+                sig = hmac.new(self.api_secret, qs.encode(), hashlib.sha256).hexdigest()
+                qs = f"{qs}&signature={sig}"
+                url = f"{base}{path}?{qs}"
+                body = None
+                query = None
+            else:
+                p = dict(params)
+                url = f"{base}{path}"
+                body = None
+                query = p
+            resp = self.session.request(method, url, data=body, params=query,
+                                        headers={"X-MBX-APIKEY": ""} if public else None,
+                                        proxies=self.proxies,
+                                        timeout=self.timeout if timeout is None else timeout)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if method_u == "GET" and (status == 429 or 500 <= status <= 599):
+                raise HttpGetRetryable(f"binance {path} HTTP {status}", retry_after_seconds(resp))
+            try:
+                payload = resp.json()
+            except ValueError:
+                raise LiveClientUnavailable(f"binance {path} 非 JSON 响应: {resp.text[:120]}") from None
+            if status >= 400:
+                raise LiveClientUnavailable(f"binance {path} HTTP {status}: {payload.get('msg', payload)}")
+            return payload
+
+        if method_u == "GET":
+            return request_get_with_retry(send, label=f"binance {path}")
+        return send()
 
     # ---------------- 接口 ----------------
     def instrument(self, symbol: str) -> InstrumentRules:
         if symbol in self._rules:
             return self._rules[symbol]
-        data = self._request("GET", "/fapi/v1/exchangeInfo", {}, signed=False)
-        for s in data.get("symbols", []):
-            filters = {f["filterType"]: f for f in s.get("filters", [])}
-            lot = filters.get("LOT_SIZE", {})
-            market_lot = filters.get("MARKET_LOT_SIZE", {})
-            notional = filters.get("MIN_NOTIONAL", {})
-            rules = InstrumentRules(
-                symbol=s["symbol"],
-                qty_step=float(market_lot.get("stepSize") or lot.get("stepSize") or 0) or 0.0,
-                min_qty=float(lot.get("minQty") or 0) or 0.0,
-                min_notional=float(notional.get("notional") or 0) or 0.0,
-                price_tick=float(filters.get("PRICE_FILTER", {}).get("tickSize") or 0) or 0.0,
-            )
-            self._rules[s["symbol"]] = rules
+        if not self._rules_loaded:
+            data = self._request("GET", "/fapi/v1/exchangeInfo", {}, signed=False)
+            for s in data.get("symbols", []):
+                filters = {f["filterType"]: f for f in s.get("filters", [])}
+                lot = filters.get("LOT_SIZE", {})
+                market_lot = filters.get("MARKET_LOT_SIZE", {})
+                notional = filters.get("MIN_NOTIONAL", {})
+                rules = InstrumentRules(
+                    symbol=s["symbol"],
+                    qty_step=float(market_lot.get("stepSize") or lot.get("stepSize") or 0) or 0.0,
+                    min_qty=float(lot.get("minQty") or 0) or 0.0,
+                    min_notional=float(notional.get("notional") or 0) or 0.0,
+                    price_tick=float(filters.get("PRICE_FILTER", {}).get("tickSize") or 0) or 0.0,
+                )
+                self._rules[s["symbol"]] = rules
+            self._rules_loaded = True
         if symbol not in self._rules:
             raise LiveClientUnavailable(f"binance: 找不到合约 {symbol}")
         return self._rules[symbol]
@@ -290,6 +308,20 @@ class BinanceClient(TradingClient):
             bid, ask = float(d.get("bidPrice") or 0), float(d.get("askPrice") or 0)
             if bid > 0 and ask > 0:
                 self._record_quote_meta(symbol, d.get("time"), received, "bookTicker")
+                return (bid, ask)
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def execution_best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        """执行侧盘口：固定走模拟盘端点（demo/testnet），用于计算 IOC 限价；不写主网 quote_meta。"""
+        try:
+            d = self._request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol},
+                              signed=False, use_market_data=False)
+            if not isinstance(d, dict):
+                return None
+            bid, ask = float(d.get("bidPrice") or 0), float(d.get("askPrice") or 0)
+            if bid > 0 and ask > 0:
                 return (bid, ask)
             return None
         except Exception:  # noqa: BLE001

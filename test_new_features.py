@@ -23,6 +23,8 @@ import sys
 import tempfile
 import time
 from contextlib import redirect_stdout
+
+import requests
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,6 +40,8 @@ from core.cashflow import (DEFAULT_HORIZONS_H, format_cashflow_line, leg_settlem
 from core.ledger import AuditLedger, EVENTS_FILE, LEDGER_FILE
 from core.state import Position, StateStore
 from executor.clients import build_clients, describe
+from executor.clients.base import (HttpGetRetryable, is_retryable_get_error,
+                                   request_get_with_retry, retry_after_seconds)
 from executor.clients.binance import BinanceClient
 from executor.clients.bitget import BitgetClient
 from executor.clients.bybit import BybitClient
@@ -49,7 +53,8 @@ from research.backtest import (BacktestConfig, BacktestEngine, STRATEGIES,
                                format_comparison, load_snapshots, run_backtest)
 from signals.funding_history import (LEVEL_RANK, FundingHistoryProvider,
                                      analyze_funding_history)
-from signals.spread_history import ConvergenceEstimate, analyze_spread_series
+from signals.spread_history import (ConvergenceEstimate, SpreadHistoryProvider,
+                                    analyze_spread_series)
 from test_engine import (BASE_T, Clock, FakeHistory, _sym, build_engine, expect, is_flat,
                          make_opp, make_price_opp, make_quote, total_calls)
 from test_maintenance import _open_a
@@ -2629,6 +2634,300 @@ def scenario_9_sandbox_market(results: list[bool]) -> None:
         BybitClient._sync_time = old_y_sync
 
 
+# ====================================================================== 10 只读 GET 重试与执行侧盘口
+class _RespHeaders(_FakeResp):
+    def __init__(self, payload, status_code: int = 200, headers: dict | None = None):
+        super().__init__(payload, status_code)
+        self.headers = dict(headers or {})
+
+
+def scenario_10_read_retry_execution(results: list[bool]) -> None:
+    print("\n项 10：只读 GET 安全重试/退避 + 执行侧 demo/testnet 盘口（不覆盖主网 quote_meta）")
+    now_ms = int(time.time() * 1000)
+    now_s = time.time()
+
+    # 1) 重试分类与退避 helper：仅网络/429/5xx/HttpGetRetryable 重试，普通 RuntimeError 不重试
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise HttpGetRetryable("429", 0.7)
+        return "ok"
+
+    got = request_get_with_retry(flaky, attempts=3, backoff_s=0.1, max_backoff_s=1.0,
+                                 sleep=sleeps.append)
+    expect(results, "helper：HttpGetRetryable 指数退避且尊重 Retry-After，重试后成功",
+           got == "ok" and calls["n"] == 3 and sleeps == [0.7, 0.7],
+           f"got={got} calls={calls['n']} sleeps={sleeps}")
+    calls["n"] = 0
+
+    def plain_boom():
+        calls["n"] += 1
+        raise RuntimeError("plain error")
+
+    raised_plain = False
+    try:
+        request_get_with_retry(plain_boom, attempts=3, backoff_s=0.0, sleep=lambda _x: None)
+    except RuntimeError:
+        raised_plain = True
+    expect(results, "helper：普通 RuntimeError 不重试（仅 1 次）",
+           raised_plain and calls["n"] == 1, f"raised={raised_plain} calls={calls['n']}")
+    cls_ok = (is_retryable_get_error(HttpGetRetryable("x", 1.5)) == (True, 1.5)
+              and is_retryable_get_error(TimeoutError("t"))[0]
+              and is_retryable_get_error(ConnectionError("c"))[0]
+              and is_retryable_get_error(requests.exceptions.ConnectionError("x"))[0]
+              and is_retryable_get_error(requests.exceptions.Timeout("x"))[0]
+              and is_retryable_get_error(RuntimeError("x")) == (False, 0.0))
+    expect(results, "helper：异常分类正确（超时/断连/限流可重试，普通异常不可重试）",
+           cls_ok, str([is_retryable_get_error(e) for e in (
+               HttpGetRetryable("x", 1.5), TimeoutError("t"), RuntimeError("x"))]))
+    expect(results, "retry_after_seconds：支持 Retry-After，且兼容无 headers 的响应对象",
+           retry_after_seconds(_RespHeaders({}, 429, {"Retry-After": "1.25"})) == 1.25
+           and retry_after_seconds(_FakeResp({}, 429)) == 0.0,
+           f"with={retry_after_seconds(_RespHeaders({}, 429, {'Retry-After': '1.25'}))} "
+           f"without={retry_after_seconds(_FakeResp({}, 429))}")
+
+    def sbx_url(ex: str, cls) -> str:
+        return settings.sandbox_base(ex) or cls.BASE
+
+    spec_list = [
+        dict(ex="binance", cls=BinanceClient, build_cls=_NoNetBinance, symbol="BTCUSDT",
+             demo=False, src="bookTicker",
+             ok={"symbol": "BTCUSDT", "bidPrice": "1.0", "askPrice": "1.1", "time": now_ms},
+             fail=_FakeResp({"msg": "down"}, 503),
+             exec_payload={"symbol": "BTCUSDT", "bidPrice": "0.90", "askPrice": "0.95"}),
+        dict(ex="bybit", cls=BybitClient, build_cls=_NoNetBybit, symbol="BTCUSDT",
+             demo=False, src="tickers",
+             ok={"retCode": 0, "retMsg": "OK", "time": now_ms,
+                 "result": {"list": [{"symbol": "BTCUSDT", "bid1Price": "1.0",
+                                       "ask1Price": "1.1"}]}},
+             fail=_FakeResp({"retCode": 10006, "retMsg": "Too many visits"}, 200),
+             exec_payload={"retCode": 0, "retMsg": "OK", "time": now_ms,
+                           "result": {"list": [{"symbol": "BTCUSDT", "bid1Price": "0.90",
+                                                 "ask1Price": "0.95"}]}}),
+        dict(ex="gate", cls=GateClient, build_cls=GateClient, symbol="BTC_USDT",
+             demo=False, src="order_book",
+             ok={"bids": [["1.0", 10]], "asks": [["1.1", 10]], "current": now_s},
+             fail=_FakeResp({"label": "down"}, 502),
+             exec_payload={"bids": [["0.90", 1]], "asks": [["0.95", 1]], "current": now_s}),
+        dict(ex="bitget", cls=BitgetClient, build_cls=BitgetClient, symbol="BTCUSDT",
+             demo=True, src="tickers",
+             ok={"code": "00000", "msg": "success",
+                 "data": [{"symbol": "BTCUSDT", "bid1Price": "1.0",
+                           "ask1Price": "1.1", "ts": str(now_ms)}]},
+             fail=_FakeResp({"code": "42910", "msg": "rate limit"}, 200),
+             exec_payload={"code": "00000", "msg": "success",
+                           "data": [{"symbol": "BTCUSDT", "bid1Price": "0.90",
+                                     "ask1Price": "0.95", "ts": str(now_ms)}]}),
+        dict(ex="okx", cls=OkxClient, build_cls=OkxClient, symbol="BTC-USDT-SWAP",
+             demo=True, src="ticker",
+             ok={"code": "0", "msg": "", "data": [{
+                 "instId": "BTC-USDT-SWAP", "bidPx": "1.0", "askPx": "1.1", "ts": str(now_ms)}]},
+             fail=_FakeResp({"code": "50011", "msg": "rate limit"}, 200),
+             exec_payload={"code": "0", "msg": "", "data": [{
+                 "instId": "BTC-USDT-SWAP", "bidPx": "0.90", "askPx": "0.95", "ts": str(now_ms)}]}),
+    ]
+
+    def new_client(sp: dict, responder) -> object:
+        kwargs: dict = {"base_url": sbx_url(sp["ex"], sp["cls"]), "timeout": 2.0,
+                        "market_data_base": sp["cls"].BASE}
+        if sp["demo"]:
+            kwargs["demo"] = True
+            kwargs["passphrase"] = "sbx-pass"
+        c = sp["build_cls"]("sbx-key", "sbx-secret", **kwargs)
+        sess_headers = {"X-MBX-APIKEY": "sbx-key"} if sp["ex"] == "binance" else {}
+        c.session = _HybridSession(responder, headers=sess_headers)
+        return c
+
+    # 2) 五家 GET 瞬时失败（HTTP 5xx / 429 / Bybit 10006 / Bitget 42910 / OKX 50011）自动重试一次成功
+    with settings_override(HTTP_GET_ATTEMPTS=3, HTTP_GET_BACKOFF_S=0.0,
+                           HTTP_GET_MAX_BACKOFF_S=0.0, PRICE_CONV_STALE_FALLBACK_S=900.0):
+        for sp in spec_list:
+            ex = sp["ex"]
+            calls["n"] = 0
+
+            def responder(_call, sp=sp):
+                calls["n"] += 1
+                return sp["fail"] if calls["n"] == 1 else _FakeResp(sp["ok"])
+
+            c = new_client(sp, responder)
+            q = c.best_bid_ask(sp["symbol"])
+            call_list = c.session.calls
+            expect(results,
+                   f"{ex} GET 瞬时失败（{'503' if ex == 'binance' else sp['fail'].status_code if False else '限流/5xx'}）→ 退避重试后成功（恰好 2 次，仍走主网行情）",
+                   q == (1.0, 1.1) and len(call_list) == 2
+                   and all(x["url"].startswith(sp["cls"].BASE + "/") for x in call_list),
+                   f"q={q} calls={len(call_list)} urls={[x['url'] for x in call_list]}")
+
+            # 网络异常同样可重试；普通 RuntimeError 不重试
+            calls["n"] = 0
+
+            def net_responder(_call, sp=sp):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise requests.exceptions.ConnectionError("connection reset")
+                return _FakeResp(sp["ok"])
+
+            c_net = new_client(sp, net_responder)
+            q_net = c_net.best_bid_ask(sp["symbol"])
+            expect(results, f"{ex} GET 网络异常 → 重试后成功（2 次）",
+                   q_net == (1.0, 1.1) and len(c_net.session.calls) == 2,
+                   f"q={q_net} calls={len(c_net.session.calls)}")
+
+        # 3) 写请求（POST/DELETE）即使 5xx 也绝不重试
+        write_checks = [
+            ("binance", lambda c: c._request("POST", "/fapi/v1/order", {"symbol": "X"}, signed=True)),
+            ("binance-DELETE", lambda c: c._request("DELETE", "/fapi/v1/order", {"symbol": "X"}, signed=True)),
+            ("bybit", lambda c: c._call("POST", "/v5/order/create", {"category": "linear"})),
+            ("gate", lambda c: c._request("POST", "/api/v4/futures/usdt/orders",
+                                          body={"contract": "X"}, signed=True)),
+            ("gate-DELETE", lambda c: c._request("DELETE", "/api/v4/futures/usdt/orders/1", signed=True)),
+            ("bitget", lambda c: c._request("POST", "/api/v3/trade/place-order",
+                                            body={"symbol": "X"}, signed=True)),
+            ("okx", lambda c: c._request("POST", "/api/v5/trade/order",
+                                         body={"instId": "X"}, signed=True)),
+        ]
+        sp_by_ex = {sp["ex"]: sp for sp in spec_list}
+        for name, fn in write_checks:
+            ex = name.split("-")[0]
+            sp = sp_by_ex[ex]
+            c = new_client(sp, lambda _call: _FakeResp({"msg": "down", "retCode": -1,
+                                                        "code": "40001"}, 503))
+            raised = False
+            try:
+                fn(c)
+            except Exception:  # noqa: BLE001
+                raised = True
+            expect(results, f"{name} 写请求 503 → 直接失败且不重试（恰好 1 次）",
+                   raised and len(c.session.calls) == 1,
+                   f"raised={raised} calls={len(c.session.calls)}")
+
+        # 4) 执行侧盘口：固定走 demo/testnet，不覆盖已记录的主网 quote_meta
+        for sp in spec_list:
+            ex, sym = sp["ex"], sp["symbol"]
+            mainnet_url = sp["cls"].BASE
+            sandbox_url = sbx_url(ex, sp["cls"])
+            c = new_client(sp, lambda _call, p=sp["ok"]: _FakeResp(p))
+            q_main = c.best_bid_ask(sym)
+            meta_before = copy.deepcopy(c.quote_meta(sym) or {})
+            c.session = _HybridSession(lambda _call, p=sp["exec_payload"]: _FakeResp(p))
+            q_exec = c.execution_best_bid_ask(sym)
+            call = c.session.calls[-1] if c.session.calls else {}
+            meta_after = c.quote_meta(sym) or {}
+            h = call.get("headers") or {}
+            url = call.get("url", "")
+            url_ok = url.startswith(sandbox_url + "/")
+            demo_hdr_ok = ((ex != "bitget" or h.get("paptrading") == "1")
+                           and (ex != "okx" or h.get("x-simulated-trading") == "1"))
+            signed_ok = (ex != "bybit" or h.get("X-BAPI-API-KEY") == "sbx-key")
+            expect(results,
+                   f"{ex} execution_best_bid_ask 走模拟盘端点/头（demo 盘口 0.90/0.95），不覆盖主网 quote_meta",
+                   q_main == (1.0, 1.1) and q_exec == (0.90, 0.95)
+                   and url_ok and demo_hdr_ok and signed_ok
+                   and meta_before.get("market_source") == "mainnet_public"
+                   and meta_before.get("source") == sp["src"]
+                   and meta_after == meta_before,
+                   f"main={q_main} exec={q_exec} url={url} headers={h} meta_after={meta_after}")
+
+        # 执行侧盘口失败返回 None，不写 meta
+        sp = spec_list[3]
+        c = new_client(sp, lambda _call, p=sp["ok"]: _FakeResp(p))
+        c.best_bid_ask(sp["symbol"])
+        meta_before = copy.deepcopy(c.quote_meta(sp["symbol"]) or {})
+        c.session = _HybridSession(lambda _call: (_ for _ in ()).throw(RuntimeError("exec down")))
+        q_bad = c.execution_best_bid_ask(sp["symbol"])
+        expect(results, "execution_best_bid_ask 失败 → None（fail-safe 回退参考价），不污染 quote_meta",
+               q_bad is None and c.quote_meta(sp["symbol"]) == meta_before)
+
+        # 5) Binance instrument 负缓存：存在不支持标的时 exchangeInfo 只加载一次
+        bn = _NoNetBinance("sbx-key", "sbx-secret", base_url=sbx_url("binance", BinanceClient),
+                           timeout=2.0)
+        bn.session = _HybridSession(lambda _call: _FakeResp({"symbols": [{
+            "symbol": "BTCUSDT",
+            "filters": [{"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                        {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.01"}]}]}))
+        bad1 = bad2 = False
+        try:
+            bn.instrument("NVDUSDT")
+        except Exception as exc:  # noqa: BLE001
+            bad1 = "找不到合约" in str(exc)
+        try:
+            bn.instrument("NVDUSDT")
+        except Exception as exc:  # noqa: BLE001
+            bad2 = "找不到合约" in str(exc)
+        rules = bn.instrument("BTCUSDT")
+        expect(results, "Binance instrument：不支持标的显式报错且负缓存（exchangeInfo 仅 1 次），已加载标的不再请求",
+               bad1 and bad2 and rules.symbol == "BTCUSDT" and len(bn.session.calls) == 1,
+               f"bad1={bad1} bad2={bad2} calls={len(bn.session.calls)}")
+
+
+    # 6) 价差历史 K 线：Bybit retCode=10006 退避重试；"0" 字符串兼容；缓存过期拉取失败时按年龄降级
+    class _SeqHTTP:
+        def __init__(self, responder):
+            self.responder = responder
+            self.calls: list[tuple[str, dict]] = []
+            self.headers = {}
+
+        def get(self, url, params=None, proxies=None, timeout=None):
+            self.calls.append((url, dict(params or {})))
+            r = self.responder(len(self.calls), url, params)
+            if isinstance(r, BaseException):
+                raise r
+            return r
+
+    bybit_row = [now_ms, 0, 0, 0, "2.0", 0]
+
+    def bybit_ok():
+        return _FakeResp({"retCode": "0", "retMsg": "OK",
+                          "result": {"list": [bybit_row]}})
+
+    with settings_override(HTTP_GET_ATTEMPTS=3, HTTP_GET_BACKOFF_S=0.0,
+                           HTTP_GET_MAX_BACKOFF_S=0.0, PRICE_CONV_CACHE_S=300.0,
+                           PRICE_CONV_STALE_FALLBACK_S=900.0):
+        sess = _SeqHTTP(lambda n, _u, _p: (
+            _FakeResp({"retCode": 10006, "retMsg": "Too many visits"}) if n <= 2 else bybit_ok()))
+        prov = SpreadHistoryProvider(session=sess, timeout=1.0)
+        closes = prov._closes("bybit", "AUSDT", 1.0, BASE_T)
+        expect(results, "SpreadHistoryProvider：Bybit K 线 retCode=10006 退避重试 2 次后成功；字符串 retCode='0' 视为成功",
+               closes.get(now_ms) == 2.0 and len(sess.calls) == 3,
+               f"closes={closes} calls={len(sess.calls)}")
+
+        sess2 = _SeqHTTP(lambda n, _u, _p: (
+            _FakeResp({"err": "down"}, 500) if n == 1 else bybit_ok()))
+        prov2 = SpreadHistoryProvider(session=sess2, timeout=1.0)
+        closes2 = prov2._closes("bybit", "AUSDT", 1.0, BASE_T)
+        expect(results, "SpreadHistoryProvider：GET 500（无 headers 响应对象）重试后成功",
+               closes2.get(now_ms) == 2.0 and len(sess2.calls) == 2,
+               f"closes={closes2} calls={len(sess2.calls)}")
+
+        # 缓存有效期内直接用缓存；过期后拉取失败按 stale 窗口降级；超龄 fail-closed
+        state = {"mode": "ok"}
+        sess3 = _SeqHTTP(lambda _n, _u, _p: (
+            bybit_ok() if state["mode"] == "ok" else _FakeResp({"err": "down"}, 503)))
+        prov3 = SpreadHistoryProvider(session=sess3, timeout=1.0)
+        first = prov3._closes("bybit", "AUSDT", 1.0, BASE_T)
+        n_after_first = len(sess3.calls)
+        state["mode"] = "fail"
+        fresh = prov3._closes("bybit", "AUSDT", 1.0, BASE_T + 100.0)
+        fresh_calls = len(sess3.calls) - n_after_first
+        stale = prov3._closes("bybit", "AUSDT", 1.0, BASE_T + 301.0)
+        n_after_stale = len(sess3.calls)
+        stale_ok = stale == first and prov3._stale_hits == 1 and n_after_stale > n_after_first + fresh_calls
+        expired_raised = False
+        try:
+            prov3._closes("bybit", "AUSDT", 1.0, BASE_T + 901.0)
+        except RuntimeError:
+            expired_raised = True
+        expect(results, "SpreadHistoryProvider：TTL 内命中缓存；过期拉取失败按 PRICE_CONV_STALE_FALLBACK_S 降级旧 K 线",
+               fresh == first and fresh_calls == 0 and stale_ok,
+               f"fresh={fresh} fresh_calls={fresh_calls} stale_ok={stale_ok} hits={prov3._stale_hits}")
+        expect(results, "SpreadHistoryProvider：缓存年龄超过 stale 上限仍失败 → fail-closed 抛错",
+               expired_raised, f"raised={expired_raised}")
+
+
 SCENARIOS = [
     ("1", "价差 4h 窗口内部统计", scenario_1_spread_stats),
     ("2", "资金费逐笔现金流模拟与预测 vs 实收", scenario_2_cashflow),
@@ -2638,6 +2937,7 @@ SCENARIOS = [
     ("7", "五态运行状态机", scenario_7_runtime_state),
     ("8", "离线回测与收益归因", scenario_8_backtest),
     ("9", "沙盒主网公开行情混合模式", scenario_9_sandbox_market),
+    ("10", "只读 GET 安全重试与执行侧盘口", scenario_10_read_retry_execution),
 ]
 
 

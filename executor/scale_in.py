@@ -163,7 +163,9 @@ class ScaledHedgeExecutor:
     # ------------------------------------------------------------------ 盘口
     def _top(self, client: TradingClient, symbol: str, fallback: float) -> tuple[float, float]:
         try:
-            ba = client.best_bid_ask(symbol)
+            # 限价必须按实际下单端点的盘口计算：模拟盘模式下即 demo/testnet 盘口，而非主网行情盘口
+            fn = getattr(client, "execution_best_bid_ask", None)
+            ba = fn(symbol) if callable(fn) else client.best_bid_ask(symbol)
         except Exception:  # noqa: BLE001
             ba = None
         if ba and ba[0] > 0 and ba[1] > 0:

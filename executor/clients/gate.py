@@ -13,9 +13,10 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
-                                   OrderState, RiskInfo, TradingClient, is_uncertain_error,
-                                   make_client_order_id)
+from executor.clients.base import (BUY, HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
+                                   OrderResult, OrderState, RiskInfo, TradingClient,
+                                   is_uncertain_error, make_client_order_id,
+                                   request_get_with_retry, retry_after_seconds)
 
 
 class GateClient(TradingClient):
@@ -47,30 +48,41 @@ class GateClient(TradingClient):
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
                  body: dict | None = None, signed: bool = False,
-                 timeout: float | None = None) -> dict:
+                 timeout: float | None = None, use_market_data: bool = True) -> dict:
         qs = urlencode(query or {})
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
-        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        method_u = method.upper()
         # 沙盒混合行情：只读盘口/深度走主网公开接口（无需 Key、不签名）
-        public = (not signed and method.upper() == "GET" and bool(self.market_data_base)
+        public = (not signed and method_u == "GET" and use_market_data and bool(self.market_data_base)
                   and path == f"/api/v4/futures/{self.SETTLE}/order_book")
-        if signed:
-            ts = str(int(time.time()))
-            payload = f"{method.upper()}\n{path}\n{qs}\n{hashlib.sha512(body_str.encode()).hexdigest()}\n{ts}"
-            sign = hmac.new(self.api_secret, payload.encode(), hashlib.sha512).hexdigest()
-            headers.update({"KEY": self.api_key, "Timestamp": ts, "SIGN": sign})
-        base = self.market_data_base if public else self.base
-        url = f"{base}{path}" + (f"?{qs}" if qs else "")
-        resp = self.session.request(method, url, data=body_str if body is not None else None,
-                                    headers=headers, proxies=self.proxies,
-                                    timeout=self.timeout if timeout is None else timeout)
-        try:
-            payload = resp.json()
-        except ValueError:
-            raise LiveClientUnavailable(f"gate {path} 非 JSON 响应: {resp.text[:120]}") from None
-        if resp.status_code >= 400:
-            raise LiveClientUnavailable(f"gate {path} HTTP {resp.status_code}: {payload}")
-        return payload
+
+        def send() -> dict:
+            headers = {"Accept": "application/json", "Content-Type": "application/json"}
+            if signed:
+                ts = str(int(time.time()))
+                payload = (f"{method_u}\n{path}\n{qs}\n"
+                           f"{hashlib.sha512(body_str.encode()).hexdigest()}\n{ts}")
+                sign = hmac.new(self.api_secret, payload.encode(), hashlib.sha512).hexdigest()
+                headers.update({"KEY": self.api_key, "Timestamp": ts, "SIGN": sign})
+            base = self.market_data_base if public else self.base
+            url = f"{base}{path}" + (f"?{qs}" if qs else "")
+            resp = self.session.request(method, url, data=body_str if body is not None else None,
+                                        headers=headers, proxies=self.proxies,
+                                        timeout=self.timeout if timeout is None else timeout)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if method_u == "GET" and (status == 429 or 500 <= status <= 599):
+                raise HttpGetRetryable(f"gate {path} HTTP {status}", retry_after_seconds(resp))
+            try:
+                payload = resp.json()
+            except ValueError:
+                raise LiveClientUnavailable(f"gate {path} 非 JSON 响应: {resp.text[:120]}") from None
+            if status >= 400:
+                raise LiveClientUnavailable(f"gate {path} HTTP {status}: {payload}")
+            return payload
+
+        if method_u == "GET":
+            return request_get_with_retry(send, label=f"gate {path}")
+        return send()
 
     # ---------------- 接口 ----------------
     def instrument(self, symbol: str) -> InstrumentRules:
@@ -263,6 +275,28 @@ class GateClient(TradingClient):
             if bid > 0 and ask > 0:
                 self._record_quote_meta(symbol, d.get("current") or d.get("update"),
                                         received, "order_book")
+                return (bid, ask)
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def execution_best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        """执行侧盘口：固定走模拟盘端点，用于计算 IOC 限价；不写主网 quote_meta。"""
+        try:
+            d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/order_book",
+                              query={"contract": symbol, "limit": "1"},
+                              use_market_data=False)
+            bids, asks = (d or {}).get("bids") or [], (d or {}).get("asks") or []
+            if not bids or not asks:
+                return None
+
+            def _price(row) -> float:
+                if isinstance(row, dict):
+                    return float(row.get("p") or row.get("price") or 0)
+                return float(row[0])
+
+            bid, ask = _price(bids[0]), _price(asks[0])
+            if bid > 0 and ask > 0:
                 return (bid, ask)
             return None
         except Exception:  # noqa: BLE001

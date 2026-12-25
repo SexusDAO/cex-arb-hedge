@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from config import settings
@@ -32,6 +33,7 @@ from engine import ArbEngine
 from executor.atomic_order import CLOSE_NAKED, CLOSED, AtomicHedgeExecutor
 from executor.clients.base import BUY, SELL
 from executor.clients.paper import PaperClient
+from executor.scale_in import ScaledHedgeExecutor
 from signals.listener import SignalListener
 from signals.models import Leg, Opportunity, PairQuote
 from signals.sources.base import SignalSource, SourceUnavailable
@@ -40,6 +42,17 @@ from signals.spread_history import (ConvergenceEstimate, SpreadHistoryProvider,
 
 BASE_T = 1_800_000_000.0   # 假时钟起点（未来时间，保证 age_s 恒为 0）
 
+
+@contextmanager
+def settings_override(**kw):
+    old = {k: getattr(settings, k) for k in kw}
+    try:
+        for k, v in kw.items():
+            setattr(settings, k, v)
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(settings, k, v)
 
 class Clock:
     def __init__(self, t: float = BASE_T) -> None:
@@ -1626,6 +1639,283 @@ def scenario_combo_identity_and_window_rank(results: list[bool]) -> None:
                f"adv={act.advantage_usd}")
 
 
+
+# ====================================================================== 场景 W
+def scenario_open_fallback_candidates(results: list[bool]) -> None:
+    print("\n场景 W：空仓 OPEN 预检失败同轮切换备选；NO_FILL/入场保护不误切")
+    # 1) 首选预检失败 → 备选建仓
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        clients["gate"].balance = 10.0
+        src.opps = [
+            make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.1),
+            make_opp("C", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=-0.1),
+        ]
+        src.quotes = {
+            "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
+            "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0] if out["actions"] else None
+        reps = out["reports"]
+        expect(results, "策略 OPEN 首选 B 并携带排序后备选 C",
+               act is not None and act.type == "OPEN" and act.candidate is not None
+               and act.candidate.coin == "B"
+               and [c.coin for c in act.fallback_candidates] == ["C"],
+               f"cand={act.candidate.coin if act and act.candidate else None} "
+               f"fallback={[c.coin for c in act.fallback_candidates] if act else None}")
+        expect(results, "首选 B 预检失败 → 当轮自动改选 C 建仓（B 冷却、不碰 gate 下单）",
+               len(reps) == 2 and reps[0].state == "REJECTED" and reps[1].ok
+               and len(store.positions) == 1 and store.positions[0].coin == "C"
+               and store.positions[0].long_exchange == "binance"
+               and store.positions[0].short_exchange == "bybit"
+               and clients["binance"].position_qty("CUSDT") > 0
+               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
+               and store.in_cooldown("B", clock.now())
+               and not store.in_cooldown("C", clock.now())
+               and any("开仓备选：首选 B(gate/bybit) 不可执行" in l
+                       and "改选 C(binance/bybit) 尝试开仓" in l for l in logs),
+               f"reports={[(r.state, r.symbol, r.detail[:40]) for r in reps]} "
+               f"pos={[(p.coin, p.long_exchange, p.short_exchange) for p in store.positions]} "
+               f"cdB={store.in_cooldown('B', clock.now())}")
+
+    # 2) 全部候选预检 REJECTED → 无仓、无单、均冷却、汇总日志
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        clients["gate"].balance = 10.0
+        clients["binance"].balance = 10.0
+        src.opps = [
+            make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.1),
+            make_opp("C", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=-0.1),
+        ]
+        src.quotes = {
+            "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
+            "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
+        }
+        out = eng.run_once()
+        reps = out["reports"]
+        expect(results, "首选与备选预检均失败：均 REJECTED、无仓位/无下单、两币冷却并输出汇总日志",
+               len(reps) == 2 and all(r.state == "REJECTED" for r in reps)
+               and len(store.positions) == 0 and total_calls(clients) == 0 and is_flat(clients)
+               and store.in_cooldown("B", clock.now()) and store.in_cooldown("C", clock.now())
+               and any("空仓开仓未执行：本轮候选均不可执行" in l for l in logs),
+               f"reports={[r.state for r in reps]} calls={total_calls(clients)} "
+               f"cd={store.cooldowns}")
+
+    # 3) 首选 NO_FILL 不切换备选（避免不确定成交下重复尝试其它币）
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        eng.scaled = ScaledHedgeExecutor(clients, batches=1, retries=0, pause_s=0.0,
+                                         no_fill_wait_s=0.0, logger=lambda *_: None)
+        for c in clients.values():
+            c.fail_limit = True
+        src.opps = [
+            make_opp("B", "binance", -2.0, "bybit", 0.0, price=1.0, price_gap=-0.1),
+            make_opp("C", "binance", -1.5, "bybit", 0.0, price=1.0, price_gap=-0.1),
+        ]
+        src.quotes = {
+            "B": [make_quote("B", [("binance", -2.0, 1.0), ("bybit", 0.0, 1.0)])],
+            "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.0, 1.0)])],
+        }
+        with settings_override(OPEN_FAIL_COOLDOWN_MIN=5.0):
+            out = eng.run_once()
+        act = out["actions"][0] if out["actions"] else None
+        reps = out["reports"]
+        expect(results, "首选 B 已存在备选 C，但 B 为 NO_FILL → 不切换备选、只尝试 B 两腿",
+               act is not None and act.candidate is not None and act.candidate.coin == "B"
+               and [c.coin for c in act.fallback_candidates] == ["C"]
+               and len(reps) == 1 and reps[0].state == "NO_FILL"
+               and len(store.positions) == 0
+               and total_calls(clients) == 2
+               and store.in_cooldown("B", clock.now())
+               and not store.in_cooldown("C", clock.now())
+               and not any("开仓备选" in l for l in logs),
+               f"reports={[r.state for r in reps]} calls={total_calls(clients)} "
+               f"cd={store.cooldowns}")
+
+    # 4) 全部候选处于入场保护窗口：逐个跳过、不冷却；窗口结束后正常开首选
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        opp_b = make_opp("B", "binance", -2.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
+        opp_c = make_opp("C", "gate", -1.5, "bybit", 0.0, price=1.0, price_gap=-0.1)
+        for o in (opp_b, opp_c):
+            o.long.next_funding_ts = BASE_T + 30
+            o.short.next_funding_ts = BASE_T + 30
+        src.opps = [opp_b, opp_c]
+        src.quotes = {
+            "B": [make_quote("B", [("binance", -2.0, 1.0), ("bybit", 0.0, 1.0)])],
+            "C": [make_quote("C", [("gate", -1.5, 1.0), ("bybit", 0.0, 1.0)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0] if out["actions"] else None
+        expect(results, "全部候选入场保护：逐个记录跳过、不下单、不冷却、无 reports",
+               act is not None and act.candidate is not None and act.candidate.coin == "B"
+               and [c.coin for c in act.fallback_candidates] == ["C"]
+               and len(out["reports"]) == 0 and len(store.positions) == 0
+               and total_calls(clients) == 0 and store.cooldowns == {}
+               and any("入场保护：B" in l for l in logs)
+               and any("入场保护：C" in l for l in logs),
+               f"reports={len(out['reports'])} calls={total_calls(clients)} cd={store.cooldowns}")
+        clock.advance(210)
+        out = eng.run_once()
+        expect(results, "入场保护窗口结束后正常开启首选 B",
+               len(store.positions) == 1 and store.positions[0].coin == "B",
+               f"pos={[p.coin for p in store.positions]}")
+
+
+# ====================================================================== 场景 X
+def scenario_sandbox_tradability_filter(results: list[bool]) -> None:
+    print("\n场景 X：模拟盘可交易性过滤（正/负缓存、瞬时错误不缓存不冷却、持仓保留、审计）")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        for c in clients.values():
+            c.live = True
+        inst_calls: dict[tuple[str, str], int] = {}
+        inst_errors: dict[tuple[str, str], str | None] = {}
+        for ex, client in clients.items():
+            orig = client.instrument
+
+            def make_wrap(name: str, orig_fn):
+                def wrapped(symbol: str):
+                    key = (name, str(symbol))
+                    inst_calls[key] = inst_calls.get(key, 0) + 1
+                    err = inst_errors.get(key)
+                    if err:
+                        raise RuntimeError(err)
+                    return orig_fn(symbol)
+                return wrapped
+            client.instrument = make_wrap(ex, orig)
+        events: list[tuple[str, dict]] = []
+        eng._audit_event = lambda et, data, **kw: events.append((et, data))
+
+        def opp(coin: str, long_ex: str = "binance", short_ex: str = "bybit"):
+            return make_opp(coin, long_ex, -1.0, short_ex, 0.0, price=1.0, price_gap=-0.1)
+
+        opps = [opp("A"), opp("B", "gate"), opp("C")]
+        inst_errors[("gate", "B_USDT")] = "gate: CONTRACT_NOT_FOUND"
+        inst_errors[("binance", "CUSDT")] = "binance: read timed out"
+        with settings_override(SANDBOX=True, SANDBOX_TRADABLE_CACHE_S=30.0,
+                               SANDBOX_UNTRADABLE_CACHE_S=30.0):
+            kept = eng._filter_sandbox_tradable(opps, clock.now())
+            expect(results, "按两腿 instrument 过滤：确定性不支持 B 与瞬时失败 C 均剔除，保留 A",
+                   [o.coin for o in kept] == ["A"]
+                   and eng._sandbox_tradability_cache[("gate", "B_USDT")][0] is False
+                   and eng._sandbox_tradability_cache[("gate", "B_USDT")][2] is True
+                   and ("binance", "CUSDT") not in eng._sandbox_tradability_cache
+                   and eng._sandbox_tradability_cache[("binance", "AUSDT")][0] is True
+                   and inst_calls.get(("gate", "B_USDT")) == 1
+                   and inst_calls.get(("binance", "CUSDT")) == 1
+                   and inst_calls.get(("bybit", "BUSDT")) == 1,
+                   f"kept={[o.coin for o in kept]} cache={eng._sandbox_tradability_cache} calls={inst_calls}")
+            expect(results, "输出 SANDBOX_TRADABILITY_FILTER 审计与日志，瞬时错误不写冷却",
+                   len(events) == 1 and events[0][0] == "SANDBOX_TRADABILITY_FILTER"
+                   and events[0][1].get("removed_coins") == ["B", "C"]
+                   and any("模拟盘可交易性过滤" in l and "不缓存、不冷却" in l for l in logs)
+                   and store.cooldowns == {},
+                   f"events={len(events)} data={events[0][1].get('removed_coins') if events else None}")
+
+            # 同一时刻+10s：A/B 走缓存；C 瞬时错误必须重试且不重复刷日志
+            clock.advance(10)
+            logs_before = len([l for l in logs if "模拟盘可交易性过滤" in l])
+            events_before = len(events)
+            kept2 = eng._filter_sandbox_tradable(opps, clock.now())
+            expect(results, "缓存命中：正缓存 A/B 不重查，瞬时失败 C 下轮重试；相同结果不重复审计/日志",
+                   [o.coin for o in kept2] == ["A"]
+                   and inst_calls.get(("gate", "B_USDT")) == 1
+                   and inst_calls.get(("binance", "AUSDT")) == 1
+                   and inst_calls.get(("bybit", "BUSDT")) == 1
+                   and inst_calls.get(("binance", "CUSDT")) == 2
+                   and len(events) == events_before
+                   and len([l for l in logs if "模拟盘可交易性过滤" in l]) == logs_before,
+                   f"calls={inst_calls} events={len(events)}")
+
+            # C 恢复：成功写入正缓存，仅 B 被剔除（签名变化触发日志/审计）
+            clock.advance(10)
+            inst_errors[("binance", "CUSDT")] = None
+            events_before = len(events)
+            logs_before = len([l for l in logs if "模拟盘可交易性过滤" in l])
+            kept3 = eng._filter_sandbox_tradable(opps, clock.now())
+            kept4 = eng._filter_sandbox_tradable(opps, clock.now())
+            expect(results, "瞬时错误恢复后 C 正缓存并可开；B 负缓存仍剔除；缓存有效期内不重查",
+                   [o.coin for o in kept3] == ["A", "C"] and [o.coin for o in kept4] == ["A", "C"]
+                   and inst_calls.get(("binance", "CUSDT")) == 3
+                   and inst_calls.get(("gate", "B_USDT")) == 1
+                   and eng._sandbox_tradability_cache[("binance", "CUSDT")][0] is True
+                   and len(events) == events_before + 1
+                   and len([l for l in logs if "模拟盘可交易性过滤" in l]) == logs_before + 1,
+                   f"kept3={[o.coin for o in kept3]} calls={inst_calls} events={len(events)}")
+
+            # 超过 30s 缓存过期：B 负缓存到期后重查并恢复；过滤解除写审计
+            clock.advance(11)
+            inst_errors[("gate", "B_USDT")] = None
+            kept5 = eng._filter_sandbox_tradable(opps, clock.now())
+            expect(results, "缓存过期后重查：B 支持的标的恢复可交易，过滤解除并审计",
+                   [o.coin for o in kept5] == ["A", "B", "C"]
+                   and inst_calls.get(("gate", "B_USDT")) == 2
+                   and len(events) == events_before + 2
+                   and events[-1][1].get("cleared") is True
+                   and any("过滤解除" in l for l in logs),
+                   f"kept5={[o.coin for o in kept5]} calls={inst_calls} cleared={events[-1][1].get('cleared')}")
+
+            # 已持仓币种始终保留，不查 instrument、不冷却
+            store.add_position(Position(
+                id="pos-H", coin="H", long_exchange="gate", long_symbol="H_USDT",
+                short_exchange="bybit", short_symbol="HUSDT", qty=1.0, notional_usd=100.0,
+                entry_ts=clock.now(), entry_price_long=1.0, entry_price_short=1.0,
+                entry_gap_8h_pct=1.0, entry_apr_pct=100.0))
+            inst_errors[("gate", "H_USDT")] = "gate: CONTRACT_NOT_FOUND"
+            kept6 = eng._filter_sandbox_tradable([opp("H", "gate")], clock.now())
+            expect(results, "已持仓币种保留：不做可交易性剔除、不调用 instrument",
+                   [o.coin for o in kept6] == ["H"]
+                   and inst_calls.get(("gate", "H_USDT"), 0) == 0
+                   and store.cooldowns == {},
+                   f"kept={[o.coin for o in kept6]} calls={inst_calls.get(('gate', 'H_USDT'), 0)}")
+
+    # 集成：模拟盘 run_once 先过滤再决策，不支持的高分候选不阻塞可交易候选开仓
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        for c in clients.values():
+            c.live = True
+        events: list[tuple[str, dict]] = []
+        eng._audit_event = lambda et, data, **kw: events.append((et, data))
+
+        def wrap_bad(ex: str, symbol: str, msg: str):
+            orig = clients[ex].instrument
+
+            def wrapped(sym: str):
+                if str(sym) == symbol:
+                    raise RuntimeError(msg)
+                return orig(sym)
+            clients[ex].instrument = wrapped
+
+        wrap_bad("gate", "B_USDT", "gate: CONTRACT_NOT_FOUND")
+        src.opps = [
+            make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.1),
+            make_opp("A", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=-0.1),
+        ]
+        src.quotes = {
+            "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
+            "A": [make_quote("A", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
+        }
+        with settings_override(SANDBOX=True, SANDBOX_TRADABLE_CACHE_S=1800.0,
+                               SANDBOX_UNTRADABLE_CACHE_S=1800.0):
+            out = eng.run_once()
+        filt_events = [e for e in events if e[0] == "SANDBOX_TRADABILITY_FILTER"]
+        expect(results, "模拟盘 run_once：先过滤不可交易候选 B → 直接开可交易的 A（B 不冷却/不下单）",
+               len(store.positions) == 1 and store.positions[0].coin == "A"
+               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
+               and "B" not in store.cooldowns
+               and any("模拟盘可交易性过滤：剔除 1/2 个候选" in l for l in logs)
+               and filt_events and filt_events[0][1].get("removed_coins") == ["B"],
+               f"pos={[p.coin for p in store.positions]} cd={store.cooldowns} "
+               f"filt={filt_events[0][1].get('removed_coins') if filt_events else None}")
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -1639,7 +1929,9 @@ def main() -> int:
                scenario_price_convergence_annualized, scenario_negative_carry_price_not_immediate_exit,
                scenario_funding_rotates_to_price_convergence, scenario_basis_neutral_funding,
                scenario_funding_hard_exit_and_rotate_window,
-               scenario_combo_identity_and_window_rank):
+               scenario_combo_identity_and_window_rank,
+               scenario_open_fallback_candidates,
+               scenario_sandbox_tradability_filter):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

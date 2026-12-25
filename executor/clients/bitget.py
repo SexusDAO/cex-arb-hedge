@@ -15,9 +15,10 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, InstrumentRules, LiveClientUnavailable, OrderResult,
-                                   OrderState, RiskInfo, TradingClient, is_uncertain_error,
-                                   make_client_order_id)
+from executor.clients.base import (BUY, HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
+                                   OrderResult, OrderState, RiskInfo, TradingClient,
+                                   is_uncertain_error, make_client_order_id,
+                                   request_get_with_retry, retry_after_seconds)
 
 
 class BitgetClient(TradingClient):
@@ -56,35 +57,54 @@ class BitgetClient(TradingClient):
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
                  body: dict | None = None, signed: bool = False,
-                 timeout: float | None = None):
+                 timeout: float | None = None, use_market_data: bool = True):
         qs = urlencode(query or {})
         body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
-        request_path = path + (f"?{qs}" if qs and method.upper() == "GET" else "")
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        method_u = method.upper()
+        request_path = path + (f"?{qs}" if qs and method_u == "GET" else "")
         # 沙盒混合行情：只读盘口/深度走主网公开接口，不带模拟盘 paptrading 头与 API Key
-        public = (not signed and method.upper() == "GET" and bool(self.market_data_base)
-                  and path in self.PUBLIC_MARKET_PATHS)
-        if self.demo and not public:
-            # 模拟盘网关的公开行情/合约列表同样要带 paptrading: 1，否则会拿到主站标的（模拟盘并不支持）
-            headers["paptrading"] = "1"
-        if signed:
-            ts = str(int(time.time() * 1000))
-            payload = f"{ts}{method.upper()}{request_path}{body_str}"
-            sign = base64.b64encode(hmac.new(self.api_secret, payload.encode(), hashlib.sha256).digest()).decode()
-            headers.update({"ACCESS-KEY": self.api_key, "ACCESS-SIGN": sign,
-                            "ACCESS-TIMESTAMP": ts, "ACCESS-PASSPHRASE": self.passphrase})
-        base = self.market_data_base if public else self.base
-        url = f"{base}{path}" + (f"?{qs}" if qs else "")
-        resp = self.session.request(method, url, data=body_str if body is not None else None,
-                                    headers=headers, proxies=self.proxies,
-                                    timeout=self.timeout if timeout is None else timeout)
-        try:
-            payload = resp.json()
-        except ValueError:
-            raise LiveClientUnavailable(f"bitget {path} 非 JSON 响应: {resp.text[:120]}") from None
-        if resp.status_code >= 400 or str(payload.get("code", "00000")) not in ("00000", "0"):
-            raise LiveClientUnavailable(f"bitget {path} HTTP {resp.status_code} code={payload.get('code')}: {payload.get('msg')}")
-        return payload.get("data")
+        public = (not signed and method_u == "GET" and use_market_data
+                  and bool(self.market_data_base) and path in self.PUBLIC_MARKET_PATHS)
+
+        def send():
+            headers = {"Content-Type": "application/json", "Accept": "application/json"}
+            if self.demo and not public:
+                # 模拟盘网关的公开行情/合约列表同样要带 paptrading: 1，否则会拿到主站标的（模拟盘并不支持）
+                headers["paptrading"] = "1"
+            if signed:
+                ts = str(int(time.time() * 1000))
+                payload = f"{ts}{method_u}{request_path}{body_str}"
+                sign = base64.b64encode(
+                    hmac.new(self.api_secret, payload.encode(), hashlib.sha256).digest()).decode()
+                headers.update({"ACCESS-KEY": self.api_key, "ACCESS-SIGN": sign,
+                                "ACCESS-TIMESTAMP": ts, "ACCESS-PASSPHRASE": self.passphrase})
+            base = self.market_data_base if public else self.base
+            url = f"{base}{path}" + (f"?{qs}" if qs else "")
+            resp = self.session.request(method, url, data=body_str if body is not None else None,
+                                        headers=headers, proxies=self.proxies,
+                                        timeout=self.timeout if timeout is None else timeout)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if method_u == "GET" and (status == 429 or 500 <= status <= 599):
+                raise HttpGetRetryable(f"bitget {path} HTTP {status}", retry_after_seconds(resp))
+            try:
+                payload = resp.json()
+            except ValueError:
+                raise LiveClientUnavailable(f"bitget {path} 非 JSON 响应: {resp.text[:120]}") from None
+            if not isinstance(payload, dict):
+                payload = {}
+            code = str(payload.get("code", "00000"))
+            if status >= 400 or code not in ("00000", "0"):
+                if method_u == "GET" and code in ("42910", "429"):
+                    raise HttpGetRetryable(
+                        f"bitget {path} HTTP {status} code={code} 限流: {payload.get('msg')}",
+                        retry_after_seconds(resp))
+                raise LiveClientUnavailable(
+                    f"bitget {path} HTTP {status} code={payload.get('code')}: {payload.get('msg')}")
+            return payload.get("data")
+
+        if method_u == "GET":
+            return request_get_with_retry(send, label=f"bitget {path}")
+        return send()
 
     # ---------------- 接口 ----------------
     def instrument(self, symbol: str) -> InstrumentRules:
@@ -346,6 +366,23 @@ class BitgetClient(TradingClient):
             if bid > 0 and ask > 0:
                 self._record_quote_meta(symbol, d.get("ts") or d.get("timestamp"),
                                         received, "tickers")
+                return (bid, ask)
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def execution_best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        """执行侧盘口：固定走模拟盘端点（带 demo 头），用于计算 IOC 限价；不写主网 quote_meta。"""
+        try:
+            data = self._request("GET", "/api/v3/market/tickers",
+                                 query={"category": self.CATEGORY, "symbol": symbol},
+                                 use_market_data=False)
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            d = data if isinstance(data, dict) else {}
+            bid = float(d.get("bid1Price") or d.get("bidPr") or 0)
+            ask = float(d.get("ask1Price") or d.get("askPr") or 0)
+            if bid > 0 and ask > 0:
                 return (bid, ask)
             return None
         except Exception:  # noqa: BLE001

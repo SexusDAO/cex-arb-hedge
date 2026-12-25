@@ -20,6 +20,7 @@ from typing import Any
 import requests
 
 from config import settings
+from executor.clients.base import HttpGetRetryable, request_get_with_retry, retry_after_seconds
 from signals.models import Opportunity
 
 BAR_MS = 300_000
@@ -188,23 +189,26 @@ class SpreadHistoryProvider:
         self.session = session or requests.Session()
         self.session.headers.update(_UA)
         self._cache: dict[tuple[str, str, float], tuple[float, dict[int, float]]] = {}
+        self._stale_hits = 0
         self._lock = threading.Lock()
 
     # ---------------- HTTP / 解析 ----------------
     def _get(self, url: str, params: dict, label: str) -> Any:
-        last: Exception | None = None
-        for attempt in range(2):
-            try:
-                resp = self.session.get(url, params=params, proxies=self.proxies,
-                                        timeout=self.timeout)
-                if resp.status_code != 200:
-                    raise RuntimeError(f"{label} HTTP {resp.status_code}: {resp.text[:100]}")
-                return resp.json()
-            except Exception as exc:  # noqa: BLE001
-                last = exc
-                if attempt == 0:
-                    time.sleep(0.25)
-        raise RuntimeError(f"{label} 请求失败: {last}")
+        def send() -> Any:
+            resp = self.session.get(url, params=params, proxies=self.proxies,
+                                    timeout=self.timeout)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 429 or 500 <= status <= 599:
+                raise HttpGetRetryable(f"{label} HTTP {status}: {resp.text[:100]}",
+                                       retry_after_seconds(resp))
+            if status != 200:
+                raise RuntimeError(f"{label} HTTP {status}: {resp.text[:100]}")
+            return resp.json()
+
+        try:
+            return request_get_with_retry(send, label=label)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"{label} 请求失败: {exc}") from exc
 
     @staticmethod
     def _put(out: dict[int, float], ts: Any, close: Any, mult: float) -> None:
@@ -228,11 +232,29 @@ class SpreadHistoryProvider:
         return out
 
     def _fetch_bybit(self, symbol: str, mult: float, limit: int, _cutoff_ms: int) -> dict[int, float]:
-        data = self._get("https://api.bybit.com/v5/market/kline",
-                         {"category": "linear", "symbol": symbol, "interval": "5", "limit": limit},
-                         "bybit")
-        if isinstance(data, dict) and data.get("retCode") not in (0, None):
-            raise RuntimeError(f"bybit retCode={data.get('retCode')}: {data.get('retMsg')}")
+        attempts = max(1, int(getattr(settings, "HTTP_GET_ATTEMPTS", 3)))
+        base = max(0.0, float(getattr(settings, "HTTP_GET_BACKOFF_S", 0.25)))
+        cap = max(0.0, float(getattr(settings, "HTTP_GET_MAX_BACKOFF_S", 2.0)))
+        data: Any = None
+        for i in range(attempts):
+            data = self._get("https://api.bybit.com/v5/market/kline",
+                             {"category": "linear", "symbol": symbol, "interval": "5", "limit": limit},
+                             "bybit")
+            ret_code = data.get("retCode") if isinstance(data, dict) else None
+            if str(ret_code) != "10006":
+                break
+            if i + 1 >= attempts:
+                raise RuntimeError(
+                    f"bybit retCode={ret_code}: {data.get('retMsg')}（限流重试 {attempts} 次仍失败）")
+            delay = base * (2 ** i)
+            if cap > 0:
+                delay = min(cap, delay)
+            if delay > 0:
+                time.sleep(delay)
+        if isinstance(data, dict):
+            ret_code = data.get("retCode")
+            if ret_code is not None and str(ret_code) not in ("0", ""):
+                raise RuntimeError(f"bybit retCode={ret_code}: {data.get('retMsg')}")
         rows = ((data.get("result") or {}) if isinstance(data, dict) else {}).get("list") or []
         out: dict[int, float] = {}
         for row in rows:
@@ -319,9 +341,18 @@ class SpreadHistoryProvider:
         need_bars = int(math.ceil(window_ms / BAR_MS)) + step_bars + 4
         limit = min(1000, max(60, need_bars))
         cutoff_ms = int(now_ts * 1000) - window_ms - 2 * BAR_MS
-        closes = fetcher(self, symbol, mult, limit, cutoff_ms)
-        if not closes:
-            raise RuntimeError(f"{ex} {symbol} K线为空")
+        try:
+            closes = fetcher(self, symbol, mult, limit, cutoff_ms)
+            if not closes:
+                raise RuntimeError(f"{ex} {symbol} K线为空")
+        except Exception:  # noqa: BLE001
+            stale_age = max(0.0, float(getattr(settings, "PRICE_CONV_STALE_FALLBACK_S", 0.0)))
+            if (cached is not None and cached[1] and stale_age > 0
+                    and now_ts - cached[0] <= stale_age):
+                with self._lock:
+                    self._stale_hits += 1
+                return cached[1]
+            raise
         with self._lock:
             self._cache[key] = (now_ts, closes)
         return closes

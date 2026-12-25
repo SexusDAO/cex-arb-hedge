@@ -9,8 +9,10 @@ import time
 
 import requests
 
-from executor.clients.base import (InstrumentRules, LiveClientUnavailable, OrderResult, OrderState,
-                                   TradingClient, is_uncertain_error, make_client_order_id)
+from executor.clients.base import (HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
+                                   OrderResult, OrderState, TradingClient, is_uncertain_error,
+                                   make_client_order_id, request_get_with_retry,
+                                   retry_after_seconds)
 
 
 class BybitClient(TradingClient):
@@ -52,43 +54,59 @@ class BybitClient(TradingClient):
         return hmac.new(self.api_secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
 
     def _call(self, method: str, path: str, params: dict | None = None,
-              timeout: float | None = None) -> dict:
+              timeout: float | None = None, use_market_data: bool = True) -> dict:
         params = params or {}
-        is_get = method.upper() == "GET"
+        method_u = method.upper()
+        is_get = method_u == "GET"
         qs = "&".join(f"{k}={v}" for k, v in params.items()) if is_get else ""
         # 沙盒混合行情：只读盘口/深度走主网公开接口，不签名、不带模拟盘 API Key
-        public = is_get and bool(self.market_data_base) and path in self.PUBLIC_MARKET_PATHS
-        if public:
-            url = f"{self.market_data_base}{path}" + (f"?{qs}" if qs else "")
-            body = None
-            headers = {"Content-Type": "application/json"}
-        else:
-            ts = str(int((time.time() + self._offset) * 1000))
-            if is_get:
-                sign = self._sign(ts, qs)
-                url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+        public = is_get and use_market_data and bool(self.market_data_base) and path in self.PUBLIC_MARKET_PATHS
+
+        def send() -> dict:
+            if public:
+                url = f"{self.market_data_base}{path}" + (f"?{qs}" if qs else "")
                 body = None
+                headers = {"Content-Type": "application/json"}
             else:
-                body = json.dumps(params, separators=(",", ":"))
-                sign = self._sign(ts, body)
-                url = f"{self.base}{path}"
-            headers = {
-                "X-BAPI-API-KEY": self.api_key,
-                "X-BAPI-TIMESTAMP": ts,
-                "X-BAPI-RECV-WINDOW": self.RECV_WINDOW,
-                "X-BAPI-SIGN": sign,
-                "Content-Type": "application/json",
-            }
-        resp = self.session.request(method, url, data=body, headers=headers,
-                                    proxies=self.proxies, timeout=self.timeout if timeout is None else timeout)
-        try:
-            payload = resp.json()
-        except ValueError:
-            raise LiveClientUnavailable(f"bybit {path} 非 JSON 响应: {resp.text[:120]}") from None
-        if str(payload.get("retCode")) != "0":
-            raise LiveClientUnavailable(f"bybit {path} retCode={payload.get('retCode')} {payload.get('retMsg')}")
-        self._last_server_ts = payload.get("time") or ""
-        return payload.get("result") or {}
+                ts = str(int((time.time() + self._offset) * 1000))
+                if is_get:
+                    sign = self._sign(ts, qs)
+                    url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+                    body = None
+                else:
+                    body = json.dumps(params, separators=(",", ":"))
+                    sign = self._sign(ts, body)
+                    url = f"{self.base}{path}"
+                headers = {
+                    "X-BAPI-API-KEY": self.api_key,
+                    "X-BAPI-TIMESTAMP": ts,
+                    "X-BAPI-RECV-WINDOW": self.RECV_WINDOW,
+                    "X-BAPI-SIGN": sign,
+                    "Content-Type": "application/json",
+                }
+            resp = self.session.request(method, url, data=body, headers=headers,
+                                        proxies=self.proxies,
+                                        timeout=self.timeout if timeout is None else timeout)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if is_get and (status == 429 or 500 <= status <= 599):
+                raise HttpGetRetryable(f"bybit {path} HTTP {status}", retry_after_seconds(resp))
+            try:
+                payload = resp.json()
+            except ValueError:
+                raise LiveClientUnavailable(f"bybit {path} 非 JSON 响应: {resp.text[:120]}") from None
+            ret_code = payload.get("retCode")
+            if str(ret_code) != "0":
+                if is_get and str(ret_code) == "10006":
+                    raise HttpGetRetryable(
+                        f"bybit {path} retCode=10006 限流: {payload.get('retMsg')}",
+                        retry_after_seconds(resp))
+                raise LiveClientUnavailable(f"bybit {path} retCode={ret_code} {payload.get('retMsg')}")
+            self._last_server_ts = payload.get("time") or ""
+            return payload.get("result") or {}
+
+        if is_get:
+            return request_get_with_retry(send, label=f"bybit {path}")
+        return send()
 
     # ---------------- 接口 ----------------
     def instrument(self, symbol: str) -> InstrumentRules:
@@ -331,6 +349,23 @@ class BybitClient(TradingClient):
                 self._record_quote_meta(
                     symbol, row.get("time") or res.get("time") or getattr(self, "_last_server_ts", ""),
                     received, "tickers")
+                return (bid, ask)
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def execution_best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        """执行侧盘口：固定走模拟盘端点签名只读查询，用于计算 IOC 限价；不写主网 quote_meta。"""
+        try:
+            res = self._call("GET", "/v5/market/tickers",
+                             {"category": "linear", "symbol": symbol},
+                             use_market_data=False)
+            rows = res.get("list") or []
+            if not rows:
+                return None
+            row = rows[0]
+            bid, ask = float(row.get("bid1Price") or 0), float(row.get("ask1Price") or 0)
+            if bid > 0 and ask > 0:
                 return (bid, ask)
             return None
         except Exception:  # noqa: BLE001

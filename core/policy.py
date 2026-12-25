@@ -1424,6 +1424,7 @@ class RotationPolicy:
             actions.append(Action("NONE", reason="基差风险告警期间禁止新开仓，等待风险恢复"))
         else:
             open_coins = {p.coin.upper() for p in positions if p.id not in closing}
+            selected: list[Opportunity] = []
             for cand in cands:
                 if slots <= 0:
                     break
@@ -1434,6 +1435,20 @@ class RotationPolicy:
                     break
                 used_coins.add(cand.coin.upper())
                 slots -= 1
+                selected.append(cand)
+            if selected:
+                excluded = set(used_coins) | open_coins
+                seen_ids = {opportunity_identity(c) for c in selected}
+                fallback_pool: list[Opportunity] = []
+                for cand in cands:
+                    if cand.coin.upper() in excluded:
+                        continue
+                    cid = opportunity_identity(cand)
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    fallback_pool.append(cand)
+            for cand in selected:
                 mode_txt = "价差" if cand.mode == "price" else "资费"
                 if cand.mode == "price" and self.price_convergence_enabled:
                     spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%×折算 {self.price_spread_haircut:g}，"
@@ -1457,6 +1472,7 @@ class RotationPolicy:
                     period_txt = f"{self.horizon_h:g}h 净期望 {self.expected_net_pct(cand):+.3f}%"
                 actions.append(Action(
                     "OPEN", coin=cand.coin, candidate=cand,
+                    fallback_candidates=list(fallback_pool),
                     basis_meta=self.basis_action_meta(None, now=now, opp=cand),
                     reason=(f"仓位空余，开最优候选[{mode_txt}]（费率差 {cand.gap_8h_pct:+.4f}%/8h，"
                             f"APR {cand.apr_pct:,.0f}%{spread_txt}，{period_txt}）"),

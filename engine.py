@@ -64,6 +64,19 @@ from signals.models import (Opportunity, match_pair_quote, opportunity_identity,
 from signals.spread_history import SpreadHistoryProvider
 
 
+
+_UNSUPPORTED_SYMBOL_HINTS = (
+    "找不到合约", "contract_not_found", "invalid symbol", "-1121",
+    "instrument id does not exist", "symbol not found", "symbol does not exist",
+    "symbol not exist", "contract does not exist", "unknown symbol", "51001",
+)
+
+
+def _is_symbol_unsupported_error(msg: object) -> bool:
+    """确定性「该交易所模拟盘/合约不存在该标的」错误；瞬时网络/限流错误不匹配。"""
+    text = str(msg or "").lower()
+    return any(hint in text for hint in _UNSUPPORTED_SYMBOL_HINTS)
+
 def depth_vwap_impact_bps(
     book: tuple[list[tuple[float, float]], list[tuple[float, float]]],
     side: str,
@@ -180,6 +193,9 @@ class ArbEngine:
         self._hb_last_error = ""
         self._hb_last_error_ts = 0.0
         self._stop_position_warned = False
+        # 模拟盘可交易性过滤缓存：(exchange, symbol) -> (是否可交易, 过期时间, 是否确定性, 原因)
+        self._sandbox_tradability_cache: dict[tuple[str, str], tuple[bool, float, bool, str]] = {}
+        self._sandbox_filter_sig: Any = None
 
     # ------------------------------------------------------------------ 日志
     def _log(self, msg: str = "") -> None:
@@ -1787,6 +1803,7 @@ class ArbEngine:
         self._log(f"信号：{res.summary()}")
         for err in res.errors:
             self._log(f"  ! {err}")
+        res.opportunities[:] = self._filter_sandbox_tradable(res.opportunities, now)
         if res.opportunities:
             self._log(format_opportunities(res.opportunities[: min(5, len(res.opportunities))], self.listener.fee_bps))
 
@@ -1841,15 +1858,72 @@ class ArbEngine:
                         )
                         continue
             if act.type == "OPEN" and act.candidate is not None:
-                if settings.ENTRY_SETTLE_GUARD:
-                    deferred, why, until = entry_settlement_guard(act.candidate, now)
-                    if deferred:
-                        self._log(
-                            f"入场保护：{act.candidate.coin} {why}；本轮暂不开仓，"
-                            f"待 {datetime.fromtimestamp(until):%H:%M:%S} 后再评估（不冷却）"
-                        )
+                cands = [act.candidate]
+                seen_ids = {opportunity_identity(act.candidate)}
+                for c in (act.fallback_candidates or []):
+                    key = opportunity_identity(c)
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        cands.append(c)
+                primary = act.candidate
+                attempted_any = False
+                final_report = None
+                failures: list[str] = []
+                guards: list[tuple[str, str, float]] = []
+                skips: list[str] = []
+                for cand in cands:
+                    if self.store.halted:
+                        break
+                    open_positions = [p for p in self.store.positions if p.status == "OPEN"]
+                    if len(open_positions) >= int(self.policy.max_positions):
+                        skips.append(f"持仓已达上限 {self.policy.max_positions}")
+                        break
+                    if any(p.coin.upper() == cand.coin.upper() for p in open_positions):
+                        skips.append(f"{cand.coin} 已持仓")
                         continue
-                reports.append(self._open(act.candidate, now))
+                    if self.store.in_cooldown(cand.coin, now):
+                        skips.append(f"{cand.coin} 冷却中")
+                        continue
+                    if self.store.opens_today(now) >= self.policy.max_opens_per_day:
+                        skips.append(f"单日开仓已达上限 {self.policy.max_opens_per_day}")
+                        break
+                    if settings.ENTRY_SETTLE_GUARD:
+                        deferred, why, until = entry_settlement_guard(cand, now)
+                        if deferred:
+                            guards.append((cand.coin, why, until))
+                            continue
+                    if cand is not primary or attempted_any:
+                        prior = (failures
+                                 + [f"{c} 入场保护（{w}）" for c, w, _ in guards]
+                                 + skips)
+                        self._log(
+                            f"开仓备选：首选 {primary.coin}"
+                            f"({primary.long.exchange}/{primary.short.exchange}) 不可执行"
+                            f"（{'；'.join(prior)}）；改选 {cand.coin}"
+                            f"({cand.long.exchange}/{cand.short.exchange}) 尝试开仓"
+                        )
+                    attempted_any = True
+                    rep = self._open(cand, now)
+                    reports.append(rep)
+                    if rep.ok or rep.state != "REJECTED":
+                        final_report = rep
+                        break
+                    failures.append(f"{cand.coin} 预检失败（{rep.detail or rep.state}）")
+                if final_report is None:
+                    if failures and (len(cands) > 1 or guards or skips):
+                        all_txt = (failures
+                                   + [f"{c} 入场保护（{w}）" for c, w, _ in guards]
+                                   + skips)
+                        self._log(
+                            f"空仓开仓未执行：本轮候选均不可执行（{'；'.join(all_txt)}）；"
+                            f"继续扫描其它机会"
+                        )
+                    elif guards and not attempted_any:
+                        for coin, why, until in guards:
+                            self._log(
+                                f"入场保护：{coin} {why}；本轮暂不开仓，"
+                                f"待 {datetime.fromtimestamp(until):%H:%M:%S} 后再评估（不冷却）"
+                            )
             elif act.type == "CLOSE":
                 pos = self.store.get_position(act.position_id)
                 if pos is not None:
@@ -1949,6 +2023,113 @@ class ArbEngine:
         return {"ts": now, "halted": self.store.halted, "actions": actions,
                 "reports": reports, "kept": res.kept, "guard": guard,
                 "state": self._runtime_state()}
+
+    # ------------------------------------------------------------------ 模拟盘可交易性过滤
+    def _filter_sandbox_tradable(self, opps: list[Opportunity], now: float) -> list[Opportunity]:
+        """模拟盘下验证两腿在 demo/testnet 的 instrument() 可交易性，剔除不支持的候选。
+
+        - 成功结果正缓存 SANDBOX_TRADABLE_CACHE_S；确定性不支持负缓存 SANDBOX_UNTRADABLE_CACHE_S；
+        - 网络/限流等瞬时错误仅本轮跳过，不写缓存、不冷却；
+        - 已持仓币种始终保留（由持仓维护/平仓流程处理）；
+        - 仅模拟盘且存在实时（live）客户端时生效。
+        """
+        if not settings.SANDBOX or not any(getattr(c, "live", False) for c in self.clients.values()):
+            return list(opps)
+        if not opps:
+            return list(opps)
+        held = {p.coin.upper() for p in self.store.positions if p.status == "OPEN"}
+        tr_cache_s = max(0.0, float(getattr(settings, "SANDBOX_TRADABLE_CACHE_S", 1800.0)))
+        un_cache_s = max(0.0, float(getattr(settings, "SANDBOX_UNTRADABLE_CACHE_S", 1800.0)))
+        kept: list[Opportunity] = []
+        removed: list[dict[str, Any]] = []
+        for o in opps:
+            if o.coin.upper() in held:
+                kept.append(o)
+                continue
+            failures: list[dict[str, str]] = []
+            for ex, sym in ((o.long.exchange.lower(), o.long.symbol),
+                            (o.short.exchange.lower(), o.short.symbol)):
+                key = (ex, str(sym))
+                cached = self._sandbox_tradability_cache.get(key)
+                if cached is not None and cached[1] > now:
+                    ok, _exp, _det, reason = cached
+                    if not ok:
+                        failures.append({"exchange": ex, "symbol": str(sym),
+                                         "kind": "unsupported", "reason": reason})
+                    continue
+                if cached is not None:
+                    self._sandbox_tradability_cache.pop(key, None)
+                client = self.clients.get(ex)
+                if client is None:
+                    failures.append({"exchange": ex, "symbol": str(sym),
+                                     "kind": "transient", "reason": "无该交易所客户端"})
+                    continue
+                try:
+                    client.instrument(str(sym))
+                except Exception as exc:  # noqa: BLE001
+                    reason = str(exc) or type(exc).__name__
+                    if _is_symbol_unsupported_error(reason):
+                        self._sandbox_tradability_cache[key] = (
+                            False, now + un_cache_s, True, reason[:300])
+                        failures.append({"exchange": ex, "symbol": str(sym),
+                                         "kind": "unsupported", "reason": reason[:300]})
+                    else:
+                        # 瞬时错误不写缓存、不冷却，仅本轮跳过
+                        failures.append({"exchange": ex, "symbol": str(sym),
+                                         "kind": "transient", "reason": reason[:300]})
+                else:
+                    self._sandbox_tradability_cache[key] = (True, now + tr_cache_s, True, "")
+            if failures:
+                first = failures[0]
+                kind = ("unsupported" if any(f["kind"] == "unsupported" for f in failures)
+                        else "transient")
+                removed.append({
+                    "coin": o.coin, "mode": o.mode,
+                    "long_exchange": o.long.exchange, "long_symbol": o.long.symbol,
+                    "short_exchange": o.short.exchange, "short_symbol": o.short.symbol,
+                    "leg_exchange": first["exchange"], "leg_symbol": first["symbol"],
+                    "kind": kind, "reason": first["reason"], "failures": failures,
+                })
+            else:
+                kept.append(o)
+
+        if removed:
+            sig = tuple(sorted(
+                (r["coin"], f["exchange"], f["symbol"], f["kind"], f["reason"])
+                for r in removed for f in r["failures"]
+            ))
+            if sig != self._sandbox_filter_sig:
+                det = [r for r in removed if r["kind"] == "unsupported"]
+                tr = [r for r in removed if r["kind"] == "transient"]
+                parts: list[str] = []
+                if det:
+                    parts.append("模拟盘不支持：" + "、".join(
+                        f"{r['coin']}({f['exchange']} {f['symbol']}: {f['reason']})"
+                        for r in det for f in r["failures"] if f["kind"] == "unsupported"))
+                if tr:
+                    parts.append("瞬时校验失败（本轮跳过、不缓存、不冷却）：" + "、".join(
+                        f"{r['coin']}({f['exchange']} {f['symbol']}: {f['reason']})"
+                        for r in tr for f in r["failures"]))
+                self._log(
+                    f"模拟盘可交易性过滤：剔除 {len(removed)}/{len(opps)} 个候选；"
+                    + "；".join(parts)
+                )
+                self._audit_event("SANDBOX_TRADABILITY_FILTER", {
+                    "total": len(opps), "kept": len(kept), "removed": removed,
+                    "removed_coins": sorted({r["coin"] for r in removed}),
+                    "cache_entries": len(self._sandbox_tradability_cache),
+                })
+            self._sandbox_filter_sig = sig
+        else:
+            if self._sandbox_filter_sig:
+                self._log("模拟盘可交易性过滤：本轮无可交易性问题，过滤解除")
+                self._audit_event("SANDBOX_TRADABILITY_FILTER", {
+                    "total": len(opps), "kept": len(kept), "removed": [],
+                    "removed_coins": [], "cleared": True,
+                    "cache_entries": len(self._sandbox_tradability_cache),
+                })
+            self._sandbox_filter_sig = ()
+        return kept
 
     # ------------------------------------------------------------------ 价差收敛估计
     def _estimate_price_convergence(self, opps: list[Opportunity], now: float) -> None:

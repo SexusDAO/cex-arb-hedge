@@ -46,6 +46,10 @@ HTTP_TIMEOUT = _f("HTTP_TIMEOUT", 20.0)
 # 下单与查询分离超时：下单超时短（不确定结果时禁止盲目重试），查询/对账超时稍长
 ORDER_TIMEOUT_S = _f("ORDER_TIMEOUT_S", 5.0)
 QUERY_TIMEOUT_S = _f("QUERY_TIMEOUT_S", 10.0)
+# 只读 GET 安全重试：网络异常 / HTTP 429 / 5xx / 交易所限流，指数退避；写请求（下单/撤单）绝不重试
+HTTP_GET_ATTEMPTS = _i("HTTP_GET_ATTEMPTS", 3)
+HTTP_GET_BACKOFF_S = _f("HTTP_GET_BACKOFF_S", 0.25)
+HTTP_GET_MAX_BACKOFF_S = _f("HTTP_GET_MAX_BACKOFF_S", 2.0)
 
 # ---------------- 时钟校准（进程内，不修改系统时钟） ----------------
 CLOCK_SYNC_ENABLED = _b("CLOCK_SYNC_ENABLED", True)
@@ -127,6 +131,7 @@ PRICE_CONV_LEVEL_FLOOR_PCT = _f("PRICE_CONV_LEVEL_FLOOR_PCT", 0.2)
 PRICE_CONV_MIN_FREQ_PCT = _f("PRICE_CONV_MIN_FREQ_PCT", 50.0)  # 缩小样本占比下限（%）
 PRICE_CONV_MIN_SPEED_PCT_H = _f("PRICE_CONV_MIN_SPEED_PCT_H", 0.0)  # 平均收敛速度必须严格大于此值
 PRICE_CONV_CACHE_S = _f("PRICE_CONV_CACHE_S", 300.0)        # 单腿 K 线缓存秒数
+PRICE_CONV_STALE_FALLBACK_S = _f("PRICE_CONV_STALE_FALLBACK_S", 900.0)  # 缓存过期后拉取失败时允许复用旧 K 线的最大缓存年龄（秒）
 PRICE_CONV_SANITY_TOL_PCT = _f("PRICE_CONV_SANITY_TOL_PCT", 2.0)  # 历史最新价差与信号价差绝对容差
 PRICE_CONV_SANITY_RATIO = _f("PRICE_CONV_SANITY_RATIO", 0.5)       # 或按信号价差比例容差
 
@@ -356,6 +361,8 @@ ALERT_DEDUP_S = _f("ALERT_DEDUP_S", 60.0)
 SANDBOX = _b("SANDBOX", False)
 # 沙盒混合行情：交易/账户/持仓走模拟盘，盘口与深度走主网公开只读接口（无需 Key，不下单）
 SANDBOX_MAINNET_MARKET_DATA = _b("SANDBOX_MAINNET_MARKET_DATA", True)
+SANDBOX_TRADABLE_CACHE_S = _f("SANDBOX_TRADABLE_CACHE_S", 1800.0)      # 模拟盘合约规格校验成功缓存秒数
+SANDBOX_UNTRADABLE_CACHE_S = _f("SANDBOX_UNTRADABLE_CACHE_S", 1800.0)  # 模拟盘确定性不支持标的负缓存秒数
 
 # 默认模拟盘地址：binance/bybit/gate 走独立域名；bitget/okx 同主域名，靠请求头切换
 SANDBOX_BASE_URLS = {

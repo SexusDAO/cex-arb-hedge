@@ -473,12 +473,49 @@ def scenario_rejected(results: list[bool]) -> None:
            f"state={r_tiny.state} detail={r_tiny.batches[0].detail}")
 
 
+
+def scenario_execution_book(results: list[bool]) -> None:
+    print("\n场景 9：执行限价优先按执行侧（demo/testnet）盘口计算，不用主网行情盘口")
+    class ExecBookClient(BookClient):
+        def __init__(self, name, bid, ask, exec_bid, exec_ask, symbol, **kw):
+            super().__init__(name, bid, ask, **kw)
+            self.exec_bid, self.exec_ask = float(exec_bid), float(exec_ask)
+            self.set_price((self.exec_bid + self.exec_ask) / 2.0, symbol)
+
+        def execution_best_bid_ask(self, symbol):
+            return self.exec_bid, self.exec_ask
+
+    # 主网行情盘口价差约 0.9%，demo/testnet 执行盘口价差约 2.9%：限价必须按 demo 盘口
+    c_l = ExecBookClient("binance", 1.000, 1.001, 0.990, 0.991, "AUSDT", price_tick=0.0001)
+    c_s = ExecBookClient("bybit", 1.010, 1.011, 1.020, 1.021, "AUSDT", price_tick=0.0001)
+    ex = _mk_exec({"binance": c_l, "bybit": c_s}, batches=1, no_fill_wait_s=0.0)
+    rep = ex.execute("A", "binance", "bybit", 100.0,
+                     symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                     price_map={"binance": 1.0005, "bybit": 1.0105})
+    b0 = rep.batches[0] if rep.batches else None
+    expect(results, "执行盘口与主网盘口不同时：初始价差/首批限价/成交均使用执行侧盘口",
+           rep.state == HEDGED and rep.ok and b0 is not None
+           and abs(b0.long_limit - 0.9919) < 1e-9 and abs(b0.short_limit - 1.019) < 1e-9
+           and abs(rep.init_spread_pct - ((1.020 - 0.991) / 0.991 * 100.0)) < 1e-6,
+           f"state={rep.state} init={rep.init_spread_pct} "
+           f"limits={(b0.long_limit, b0.short_limit) if b0 else None}")
+
+    class LegacyClient:
+        def best_bid_ask(self, symbol):
+            return 2.0, 2.1
+
+    ex2 = _mk_exec({"binance": c_l, "bybit": c_s}, batches=1)
+    top_legacy = ex2._top(LegacyClient(), "X", 1.0)
+    expect(results, "无 execution_best_bid_ask 的客户端回退 best_bid_ask",
+           top_legacy == (2.0, 2.1), str(top_legacy))
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
     for fn in (scenario_full_fill, scenario_multiplier, scenario_tighten, scenario_adverse_stop,
                scenario_one_leg_rejected, scenario_mismatch, scenario_no_fill,
-               scenario_retry_latest_book, scenario_rejected):
+               scenario_retry_latest_book, scenario_rejected, scenario_execution_book):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1
