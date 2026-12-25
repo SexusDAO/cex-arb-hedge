@@ -379,8 +379,10 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 6. **实盘说明**：纸面客户端完整模拟划转/提现/到账；五所真实客户端均已实现 `transfer_futures_to_spot` / `transfer_spot_to_futures` / `withdraw_usdt` / `withdraw_status` / `credit_spot_deposit`，并通过离线自检（`test_transfers.py`，不联网）。要点：Binance 划转/提现/充值记录走 SAPI 主站域名（`api.binance.com`），需 API Key 开通现货与合约账户间划转及提现权限；Bybit UTA 现货与衍生品共享余额，内部划转按 no-op 处理；Bitget UTA 共享余额，提现从 UTA 扣款，充值若进入资金账户会自动 `spot→uta` 划转（查询 `funding-assets` 与 UTA 余额，均不足则失败）；OKX 提现从资金账户(6)发起、交易账户为 18，提交前查询链上手续费并扣减（`amt = amount − fee`），充值到账账户按 `deposit-address` 返回值决定是否需 `6→18` 划转。实盘前仍需：正式 API Key 开通「内部划转 + 提现」权限并绑定正确出口 IP 白名单、配置 `TRANSFER_ADDRESS_*`/`TRANSFER_MEMO_*`/`TRANSFER_NETWORK`，再逐所小额实测。
 7. **五所 Polygon(USDT) 实盘小额联调记录（2026-12-25/26）**：五所内部划转、GALA 开多→立即平仓均成功，持仓/挂单归零；所有真实单笔名义约 5.35U、5x。要点如下：
    - 去程（Binance→四所，Polygon）：OKX 15.3s、Gate 154.1s、Bybit 176.1s、Bitget 486.5s（观测范围约 15s～8min）；Binance 提现手续费 0.03 USDT/笔。
-   - 回程（四所→Binance，Polygon）：Bybit 4.95U（fee 0.07，到账 4.88U）提交→Binance `completeTime` 281.1s；OKX 4.94U（fee 0.0031，到账 4.9369U）276.0s。Gate 4.94U 被拒 `ADDRESS_NOT_USED`（Binance Polygon 地址未在 Gate 提现地址簿验证，4.9586U 留在 Gate 现货）；Bitget 5.12U 被拒 `code=40022 The business of this account has been restricted`（且地址簿中 Binance 地址仅配 ERC20、无 Polygon，5.1516U 留在 Bitget UTA）。
-   - 提现手续费（Polygon USDT）：Binance 0.03、Bybit 0.07、OKX 0.0031、Bitget 0.07（公开元数据，待成功提现实测）、Gate 待白名单补充后实测。跨所调拨/轮换成本估算应按源所实际提现手续费计入；当前 `FundingRouter` 用全局 `TRANSFER_FEE_USDT` 估算，实盘前应改为按源所费率并至少覆盖上述最大值。Bybit 提现记录的 `amount` 已是扣费后净额，解析时勿再重复减 `withdrawFee`。
+   - 回程（四所→Binance，Polygon）：Bybit 4.95U（fee 0.07，到账 4.88U）提交→Binance `completeTime` 281.1s；OKX 4.94U（fee 0.0031，到账 4.9369U）276.0s。Gate 4.94U API 提现被拒 `ADDRESS_NOT_USED` 后改为人工提现 4.9586U（fee 0.05，到账 4.9086U，提现单 `w106660628`）；Bitget 5.12U API 提现被拒 `code=40022` 后改为人工提现 5.151634U（fee 0.07，到账 5.081634U）。最终四笔回程均已入账币安现货。
+   - Gate API 提现失败原因：Gate 的 API 提现只允许「已使用过（used）」或「已验证（verified）」地址；新加地址在 48 小时免验证生效前，网页/App 可通过安全验证提现，但 API 无法完成交互验证 → 返回 `ADDRESS_NOT_USED`。我方请求参数本身正确（`currency=USDT, chain=MATIC, address=0x3b...`，错误信息已解析出 `USDT-MATIC-...`）。用户手动提现一次后该地址变为已使用，`GET /api/v4/wallet/saved_address` 现在显示 `verified=1`；后续 API 提现同一地址可用，或等 48h 免验证生效。
+   - Bitget `40022` 原因：新添加地址有 48 小时冷静限制；待冷静期结束或人工提现后即可。
+   - 提现手续费（Polygon USDT，实测）：Binance 0.03、Bybit 0.07、Gate 0.05、Bitget 0.07、OKX 0.0031。跨所调拨/轮换成本估算应按源所实际提现手续费计入；当前 `FundingRouter` 用全局 `TRANSFER_FEE_USDT` 估算，实盘前应改为按源所费率并至少覆盖上述最大值。Bybit 提现记录的 `amount` 已是扣费后净额，解析时勿再重复减 `withdrawFee`。
    - 对冲/双向模式与规格注意：Binance 双向模式不能带 `reduceOnly`；Gate 用带符号 `size`+`reduce_only`；Bitget/OKX hedge/long_short 用 `posSide`；Bybit hedge 必须 `positionIdx=1/2` 且平仓带 `reduceOnly`（客户端已自适应）。下单前必须先 `instrument()` 加载合约乘数（Gate/OKX GALA 为 10 币/张，其余为 1 币/张，否则会下出 10 倍名义额）。
 
 ### 资费套利入场时点（混合结算周期放宽 + 4h/8h 最后 1 小时）
@@ -713,7 +715,7 @@ TRANSFER_FEE_USDT=0.5            # 预估值；应按源所实际提现手续费
 ## 安全默认
 
 - `DRY_RUN=true`：所有交易所都装配 `PaperClient`，不会发出任何真实委托
-- 真实下单客户端已实现 Binance / Bybit / Gate / Bitget / OKX 五家（均 `live_tested=False`；已用真实密钥完成五所 Polygon 小额联调：内部划转/GALA 开平仓/去程到账通过，Bybit/OKX 回程提现到账通过；Gate/Bitget 回程提现待白名单或账户限制解除后补测）；先跑 `testnet_probe.py` 模拟盘联调，再考虑实盘小额；Bitunix 仍为占位
+- 真实下单客户端已实现 Binance / Bybit / Gate / Bitget / OKX 五家（均 `live_tested=False`；已用真实密钥完成五所 Polygon 小额联调：内部划转/GALA 开平仓/去程到账及四所回程全部到账；Gate/Bitget 回程因新地址 48 小时免验证/冷静期限制改为人工提现一次后通过）；先跑 `testnet_probe.py` 模拟盘联调，再考虑实盘小额；Bitunix 仍为占位
 - `SANDBOX=true` 时走模拟盘（`SANDBOX_*` 密钥 + 模拟盘地址/请求头），不碰真钱；默认叠加主网公开只读行情（`SANDBOX_MAINNET_MARKET_DATA=true`），下单/账户/持仓仍在模拟盘
 - 纸面客户端完整模拟划转/提现；五所真实客户端已实现划转/提现/状态查询/到账核对（离线自检通过），但需 API Key 显式开通划转+提现权限、IP 白名单与 `TRANSFER_ADDRESS_*` 配置，且只在 `DRY_RUN=false` 实盘运行时才会调用；`DRY_RUN=true` 下始终使用纸面客户端，不发出真实划转/提现
 - 密钥只从 `.env` 读，`.env` 已在 `.gitignore`
@@ -726,7 +728,7 @@ TRANSFER_FEE_USDT=0.5            # 预估值；应按源所实际提现手续费
 - [ ] 第一次实盘前：填 `*_SANDBOX_API_*` → `python testnet_probe.py --order` 五家逐家通过 →（可选）`SANDBOX=true` 跑引擎模拟盘联动 → 再切实盘密钥 + 小额试单
 - [x] 强平预防：分级减仓 + 盈利腿直连白名单划转补保证金 + 风险稳定后恢复（纸面闭环，含防重复提现/状态不明保护）
 - [x] 实盘直连划转/提现 API 实现：五所真实客户端划转、提现、状态查询、充值到账核对 + 路由终态/待确认语义（`test_transfers.py` 全离线自检通过）
-- [x] 实盘直连划转/提现部分实测：五所内部划转 + GALA 开平仓 + Binance→四所 Polygon 提现到账通过；Bybit/OKX→Binance 回程到账与手续费已实测（281s/276s）；[ ] Gate/Bitget 回程提现待补齐 Polygon 地址白名单 / 解除 Bitget 账户限制后补测
+- [x] 实盘直连划转/提现实测：五所内部划转 + GALA 开平仓 + Binance→四所 Polygon 提现到账通过；四所→Binance 回程全部到账，实测手续费 Binance 0.03 / Bybit 0.07 / Gate 0.05 / Bitget 0.07 / OKX 0.0031 USDT；Gate/Bitget API 新地址受 48h 免验证/冷静期限制，人工提现一次后通过
 - [ ] 仓位与保证金监控 `position_risk`、资金费**实收**对账（当前 `funding_est_usd` 与 `cashflow_settlements` 按费率信号/已观测费率估算，尚未接交易所真实资金费账单/收入流水；现金流模拟第一阶段只展示/审计）
 - [x] 审查项 1：价差 4h 窗口增强统计（中位收敛速度/波动/收敛区间/缩小频率/最大不利扩张/可靠性；保留 4h 主模型）
 - [x] 审查项 2：资金费 6/12/24h 逐笔现金流模拟与预测/已观测对比（仅展示/审计，不改决策）
