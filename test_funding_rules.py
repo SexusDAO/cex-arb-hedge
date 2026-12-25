@@ -44,8 +44,9 @@ def _policy(**kw) -> RotationPolicy:
 
 
 def _future_ts(delta_h: float = 8.0) -> float:
-    # 避开 BASE_T 恰好落在上一轮结算后窗口边界（next_ts-8h == now）导致入场保护拦截
-    return BASE_T + delta_h * 3600.0 + 300.0
+    # 默认 next_ts 落在 BASE_T+25min：处于 8h 结算腿“最后 1 小时”入场窗口内，
+    # 又留足测试推进轮次（最长 240s），避开结算前 60s 波动保护窗口
+    return BASE_T + (delta_h - 8.0) * 3600.0 + 1500.0
 
 
 def _a_with_next(rate_long: float = -1.0, rate_short: float = 0.0,

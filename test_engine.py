@@ -1740,8 +1740,11 @@ def scenario_open_fallback_candidates(results: list[bool]) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
-        opp_b = make_opp("B", "binance", -2.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
-        opp_c = make_opp("C", "gate", -1.5, "bybit", 0.0, price=1.0, price_gap=-0.1)
+        # 1h 周期：结算后下一轮在 1h 后，仍处于“最后 1 小时”入场窗口，单独验证结算窗口保护
+        opp_b = make_opp("B", "binance", -2.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                         long_interval_h=1.0, short_interval_h=1.0)
+        opp_c = make_opp("C", "gate", -1.5, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                         long_interval_h=1.0, short_interval_h=1.0)
         for o in (opp_b, opp_c):
             o.long.next_funding_ts = BASE_T + 30
             o.short.next_funding_ts = BASE_T + 30

@@ -165,8 +165,14 @@ python -m signals.listener --mode funding --interval 60 --iterations 0
 净敞口校验、削减、平仓也全部换算成币本位；不在乘数上吃亏。
 
 **并发平仓 `close_position`**：先读两腿实际持仓（不信账本数量），Barrier 同时发
-reduce-only 卖多腿 / 买空腿，任一条腿未清零在 `UNWIND_HARD_LIMIT_S` 内补单，
-仍有残余 → `CLOSE_NAKED`（引擎随即停机）。
+reduce-only 指令。普通平仓/轮换/优势消失平仓默认**执行侧盘口 IOC 限价优先**：多腿卖价 ≤
+`bid × (1 − CLOSE_LIMIT_SLIPPAGE_BPS)`、空腿买价 ≥ `ask × (1 + CLOSE_LIMIT_SLIPPAGE_BPS)`
+（默认 5bps，按最小价位取整），两腿首轮并发发 reduce-only IOC 限价；未清零腿在
+`UNWIND_HARD_LIMIT_S` 内按最新执行侧盘口刷新重试 `CLOSE_LIMIT_RETRIES` 次，仍残余则
+reduce-only **市价兜底**补齐，仍有残余 → `CLOSE_NAKED`（引擎随即停机）。主动跨价 IOC 限价
+通常仍按 taker 费率计费，主要作用是**封顶单笔滑点、避免薄盘口一次性扫单、控制价差扩大时的
+成交价**；真正的 maker 费率需要被动挂单并承担不成交/裸仓风险，不在自动平仓路径中。
+**紧急风控/强平预防/分级减仓失败补单始终直接走纯市价**，不受限价优先影响。
 
 **订单超时/结果不明恢复**：开仓、平仓、分级减仓的每个发单点都带唯一幂等 `client_order_id`；
 超时/断连/5xx/非 JSON 等结果不明的订单会先按 `client_order_id` 查单确认（`resolve_uncertain_order_result`）：
@@ -351,6 +357,16 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 5. **风险稳定后恢复**：减仓后标记 `delever_active`；仅当该仓位所有划转任务 `COMPLETED`、当前强平缓冲消耗 ≤ `DELEVER_RESTORE_MAX_CONSUMED_PCT`（默认 15%）、且自最后一次减仓/到账起连续稳定 `DELEVER_RESTORE_STABLE_S`（默认 120s）后，按原目标美元名义（默认每腿约 250U、5x 下保证金约 50U）和可用保证金恢复；恢复单子贴盘口 IOC 限价（`DELEVER_RESTORE_BATCHES` 批），保持两腿币数一致，按加权方式更新入场价/入场费/数量并重置强平基线。恢复未成交或不足最小金额 `DELEVER_RESTORE_MIN_USD` 时保留减仓状态，按 `DELEVER_RESTORE_RETRY_S` 节流重试；若剩余名义已回到原目标则不再加仓，直接完成恢复状态。`FAILED / SKIPPED` 任务会阻止自动恢复，不强行补仓；恢复过程出现裸仓同样停机。
 6. **实盘说明**：当前纸面客户端完整模拟划转/提现/到账；真实客户端的划转/提现方法默认返回安全失败，待正式 API Key 开通「内部划转 + 提现」权限并绑定 IP 白名单、配置 `TRANSFER_ADDRESS_*` 后再接入。
 
+### 资费套利入场时点（>1h 结算腿只做最后 1 小时）
+- 针对 `funding` 模式：任一腿结算周期 > 1h（4h/8h 等）时，只在距下次结算 ≤
+  `FUNDING_ENTRY_FINAL_WINDOW_S`（默认 `3600` 秒）的最后窗口内允许**新开仓/轮换开新仓**；
+  窗口之前本轮不下单、不冷却，等窗口开启后再评估。1h 结算腿不受限；`price`（价差）模式、
+  缺少 `next_funding_ts` 的旧数据以及 `FUNDING_ENTRY_FINAL_WINDOW_S=0` 时直接放行。
+- 独立于 `ENTRY_SETTLE_GUARD` 的结算前 60s / 结算后 180s 波动保护：先通过最后 1 小时窗口，
+  再避开结算瞬间；窗口结束后仍受结算波动保护约束。全部现有持仓与轮换候选同样执行该时点检查。
+- 设计取舍：4h/8h 资费套利的收益只在结算点兑现，提前 3h/7h 建仓只会占用保证金并承担基差波动；
+  如果市场上暂时没有 1h 候选、也没有进入最后 1 小时的 4h/8h 候选，引擎会保持空仓等待下一次机会。
+
 ### 收益腿 TTF 保护（可选，默认关闭）
 - 配置 `PROFIT_LEG_TTF_GUARD_S=N`（秒，默认 `0` 关闭；实盘可按需设为 300 左右）：收益腿距下次资费结算不足 N 秒时，
   **普通平仓 / 轮换离场**延后评估，避免刚平掉就错过正向结算
@@ -433,6 +449,12 @@ ENTRY_DEPTH_LIMIT=20       # 深度检查取前 N 档
 ENTRY_MAX_DEPTH_IMPACT_BPS=50  # 单腿 VWAP 冲击上限（bps）
 ENTRY_BLACKLIST_COINS=     # 手动币种黑名单，逗号分隔
 ENTRY_BLACKLIST_SYMBOLS=   # 手动合约黑名单，逗号分隔
+ENTRY_SETTLE_GUARD=true     # 结算前 EXIT_SETTLE_PRE_S / 结算后 EXIT_SETTLE_POST_S 波动窗口内拦截新开/轮换
+FUNDING_ENTRY_FINAL_WINDOW_S=3600  # 资费模式下 >1h 结算腿只在结算前最后 N 秒允许新开/轮换；0=关闭（1h/价差模式不受限）
+CLOSE_LIMIT_FIRST=true      # 普通平仓/轮换优先执行侧盘口 reduce-only IOC 限价，未成交再市价兜底；紧急风控始终纯市价
+CLOSE_LIMIT_SLIPPAGE_BPS=5.0  # 平仓 IOC 限价相对执行侧盘口的最大让价（bps）
+CLOSE_LIMIT_RETRIES=1       # 每腿平仓限价刷新重试次数（耗尽后市价兜底）
+CLOSE_LIMIT_RETRY_PAUSE_S=0.05  # 平仓补单循环间隔（秒）
 PROFIT_LEG_TTF_GUARD_S=0   # 收益腿结算前保护窗口（秒）；0=关闭，可选 300
 RECONCILE_TOL_PCT=0.01     # 启动对账数量容差（%）
 MAX_ENTRY_COST_PCT=0       # 可选负基差初筛上限（%）；0=不限制，仅初筛不扣成本

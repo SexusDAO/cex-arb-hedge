@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import requests
@@ -17,6 +18,7 @@ import engine as engine_mod
 from config import settings
 from config.console import ensure_utf8_stdout
 from core.alerts import AlertManager
+from core.ledger import LEDGER_FILE, AuditLedger
 from core.maintenance import profit_leg_ttf_guard, reconcile_state_on_startup
 from core.policy import funding_both_legs_settled
 from core.state import Position, StateStore
@@ -1428,7 +1430,284 @@ def scenario_uncertain_order_recovery(results: list[bool]) -> None:
            f"state={pr.state} detail={pr.detail} fb={len(pr.fallback_results)} retries={len(pr.retries)}")
 
 
-# ====================================================================== 12 五所查单/撤单
+# ====================================================================== 12b 普通平仓限价IOC优先
+class _RecordingCloseClient(PaperClient):
+    """记录平仓实际走的是 IOC 限价还是市价，并可自定义执行侧盘口。"""
+
+    def __init__(self, name: str, price: float = 0.94, bid: float | None = None,
+                 ask: float | None = None, latency_ms: float = 0.1) -> None:
+        super().__init__(name, price=price, latency_ms=latency_ms, slippage_bps=0.0)
+        self.exec_bid = price if bid is None else float(bid)
+        self.exec_ask = price if ask is None else float(ask)
+        self.limit_orders: list[tuple[str, float, float]] = []
+        self.market_orders: list[tuple[str, float]] = []
+
+    def execution_best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        return self.exec_bid, self.exec_ask
+
+    def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
+                        reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
+        self.limit_orders.append((side, qty, price))
+        return super().place_ioc_limit(symbol, side, qty, price, reduce_only, client_order_id)
+
+    def place_ioc_market(self, symbol: str, side: str, qty: float,
+                         reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
+        self.market_orders.append((side, qty))
+        return super().place_ioc_market(symbol, side, qty, reduce_only, client_order_id)
+
+
+class _NoBboCloseClient(_RecordingCloseClient):
+    def execution_best_bid_ask(self, symbol: str):
+        return None
+
+    def best_bid_ask(self, symbol: str):
+        return None
+
+
+def _close_pair_clients(cls=_RecordingCloseClient, **kw) -> dict[str, PaperClient]:
+    c_l = cls("binance", **kw)
+    c_s = cls("gate", **kw)
+    c_l.positions["BTWUSDT"] = 100.0
+    c_s.positions["BTW_USDT"] = -100.0
+    return {"binance": c_l, "gate": c_s}
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def scenario_close_limit_first(results: list[bool]) -> None:
+    print("\n优化 12b：普通平仓 执行侧盘口 IOC 限价优先 + 滑点封顶 + 限价刷新 + 市价兜底")
+    limit_cfg = dict(CLOSE_LIMIT_FIRST=True, CLOSE_LIMIT_SLIPPAGE_BPS=5.0,
+                     CLOSE_LIMIT_RETRIES=1, CLOSE_LIMIT_RETRY_PAUSE_S=0.01)
+
+    # 1) 正常盘口：两腿按 bid*(1-tol) / ask*(1+tol) 并发限价成交，不走市价
+    with settings_override(**limit_cfg):
+        c = _close_pair_clients(bid=0.940, ask=0.942)
+        c["binance"].price = 0.941
+        c["gate"].price = 0.941
+        ex = AtomicHedgeExecutor(c, hard_limit=2.0, leg_timeout=1.0, logger=lambda *_: None)
+        cr = ex.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT")
+        lp_l = 0.940 * (1.0 - 5.0 / 1e4)
+        lp_s = 0.942 * (1.0 + 5.0 / 1e4)
+        expect(results, "限价优先：两腿均发 reduce-only IOC 限价，价格=执行侧盘口±5bps，零市价兜底",
+               cr.state == CLOSED and cr.closed and cr.close_mode == "limit_first"
+               and cr.long_limit_price == lp_l and cr.short_limit_price == lp_s
+               and len(c["binance"].limit_orders) == 1 and len(c["gate"].limit_orders) == 1
+               and not c["binance"].market_orders and not c["gate"].market_orders
+               and c["binance"].limit_orders[0][0] == SELL and c["binance"].limit_orders[0][2] == lp_l
+               and c["gate"].limit_orders[0][0] == BUY and c["gate"].limit_orders[0][2] == lp_s
+               and not cr.retries and cr.limit_retry_count == 0 and cr.market_fallback_count == 0
+               and abs(cr.residual_long) < 1e-9 and abs(cr.residual_short) < 1e-9
+               and "模式 限价IOC优先" in cr.summary(),
+               f"state={cr.state} lp={cr.long_limit_price:g}/{cr.short_limit_price:g} "
+               f"lim={len(c['binance'].limit_orders)}/{len(c['gate'].limit_orders)} "
+               f"mkt={len(c['binance'].market_orders)}/{len(c['gate'].market_orders)}")
+
+    # 2) 两腿限价均不成交：刷新盘口再限价重试 1 次 → 仍不成交 → 市价兜底补齐
+    with settings_override(**limit_cfg):
+        c = _close_pair_clients()
+        c["binance"].fail_limit = True
+        c["gate"].fail_limit = True
+        ex = AtomicHedgeExecutor(c, hard_limit=2.0, leg_timeout=1.0, logger=lambda *_: None)
+        cr = ex.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT")
+        fails = [r for r in cr.retries if not r.ok]
+        mkt_fills = [r for r in cr.retries if r.ok and r.filled and r.avg_price > 0]
+        expect(results, "两腿限价未成交：每腿限价重试 1 次后转市价 reduce-only 补齐，状态 CLOSED 残余 0",
+               cr.state == CLOSED and cr.closed and cr.close_mode == "limit_first"
+               and cr.limit_retry_count == 2 and cr.market_fallback_count == 2
+               and len(c["binance"].limit_orders) == 2 and len(c["gate"].limit_orders) == 2
+               and len(c["binance"].market_orders) == 1 and len(c["gate"].market_orders) == 1
+               and len(cr.retries) == 4 and len(fails) == 2 and len(mkt_fills) == 2
+               and all(r.error == "PAPER_LIMIT_NO_FILL" for r in fails)
+               and abs(cr.residual_long) < 1e-9 and abs(cr.residual_short) < 1e-9,
+               f"state={cr.state} limit_retry={cr.limit_retry_count} fallback={cr.market_fallback_count} "
+               f"retries={[(r.ok, r.filled, r.error) for r in cr.retries]}")
+
+    # 3) 仅空腿限价不成交：另一腿已限价成交，空腿限价重试后仅它转市价补齐
+    with settings_override(**limit_cfg):
+        c = _close_pair_clients()
+        c["gate"].fail_limit = True
+        ex = AtomicHedgeExecutor(c, hard_limit=2.0, leg_timeout=1.0, logger=lambda *_: None)
+        cr = ex.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT")
+        expect(results, "单腿限价未成交：多头腿限价成交，空腿限价重试 1 次后单腿市价补齐，仍等币数归零",
+               cr.state == CLOSED and cr.closed
+               and cr.long_close is not None and cr.long_close.filled
+               and cr.short_close is not None and not cr.short_close.ok
+               and cr.limit_retry_count == 1 and cr.market_fallback_count == 1
+               and len(c["binance"].limit_orders) == 1 and not c["binance"].market_orders
+               and len(c["gate"].limit_orders) == 2 and len(c["gate"].market_orders) == 1
+               and len(cr.retries) == 2 and not cr.retries[0].ok and cr.retries[1].ok
+               and abs(cr.residual_long) < 1e-9 and abs(cr.residual_short) < 1e-9,
+               f"state={cr.state} limit_retry={cr.limit_retry_count} fallback={cr.market_fallback_count} "
+               f"retries={[(r.ok, r.filled, r.error) for r in cr.retries]}")
+
+    # 4) 执行侧盘口不可用（两腿都无法取价）：不阻塞平仓，首轮直接市价兜底
+    with settings_override(**limit_cfg):
+        c = _close_pair_clients(cls=_NoBboCloseClient)
+        ex = AtomicHedgeExecutor(c, hard_limit=2.0, leg_timeout=1.0, logger=lambda *_: None)
+        cr = ex.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT")
+        expect(results, "执行侧盘口缺失：限价价=0 时首轮自动降级市价，仍全部平干净",
+               cr.state == CLOSED and cr.closed and cr.close_mode == "limit_first"
+               and cr.limit_retry_count == 0 and cr.market_fallback_count == 2
+               and not c["binance"].limit_orders and not c["gate"].limit_orders
+               and len(c["binance"].market_orders) == 1 and len(c["gate"].market_orders) == 1
+               and abs(cr.residual_long) < 1e-9 and abs(cr.residual_short) < 1e-9,
+               f"state={cr.state} limit_retry={cr.limit_retry_count} fallback={cr.market_fallback_count}")
+
+    # 5) 纯市价模式（prefer_limit=False 或配置关闭）：只发市价单
+    with settings_override(**{**limit_cfg, "CLOSE_LIMIT_FIRST": False}):
+        c = _close_pair_clients()
+        ex = AtomicHedgeExecutor(c, hard_limit=2.0, leg_timeout=1.0, logger=lambda *_: None)
+        cr_cfg = ex.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT")
+        c2 = _close_pair_clients()
+        ex2 = AtomicHedgeExecutor(c2, hard_limit=2.0, leg_timeout=1.0, logger=lambda *_: None)
+        cr_arg = ex2.close_position("BTW", "binance", "BTWUSDT", "gate", "BTW_USDT",
+                                    prefer_limit=False)
+        expect(results, "CLOSE_LIMIT_FIRST=false / prefer_limit=False：纯市价 reduce-only，无任何限价单",
+               cr_cfg.state == CLOSED and cr_cfg.close_mode == "market"
+               and cr_arg.state == CLOSED and cr_arg.close_mode == "market"
+               and not c["binance"].limit_orders and not c["gate"].limit_orders
+               and len(c["binance"].market_orders) == 1 and len(c["gate"].market_orders) == 1
+               and cr_cfg.limit_retry_count == 0 and cr_cfg.market_fallback_count == 0
+               and "模式 市价" in cr_cfg.summary(),
+               f"cfg=({cr_cfg.close_mode},{cr_cfg.limit_retry_count},{cr_cfg.market_fallback_count}) "
+               f"arg={cr_arg.close_mode}")
+
+    # 6) 引擎普通平仓：默认限价优先，成交均价/已实现盈亏与账本审计 exit_orders 一致
+    with settings_override(**limit_cfg), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock, hard_limit=2.0)
+        eng.ledger = AuditLedger(Path(tmp) / "audit", enabled=True, clock=clock.now)
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        eng.run_once()
+        pos = store.positions[0]
+        clock.advance(60)
+        limit_hits: list[tuple[str, str, float]] = []
+        market_hits: list[str] = []
+        for name in ("binance", "bybit"):
+            cli = clients[name]
+            orig_lim = cli.place_ioc_limit
+            orig_mkt = cli.place_ioc_market
+
+            def wrap_lim(symbol, side, qty, price, reduce_only=False, client_order_id="",
+                         _cli=cli, _name=name, _orig=orig_lim):
+                limit_hits.append((_name, side, float(price)))
+                return _orig(symbol, side, qty, price, reduce_only=reduce_only,
+                             client_order_id=client_order_id)
+
+            def wrap_mkt(symbol, side, qty, reduce_only=False, client_order_id="",
+                         _name=name, _orig=orig_mkt):
+                market_hits.append(_name)
+                return _orig(symbol, side, qty, reduce_only=reduce_only,
+                             client_order_id=client_order_id)
+
+            cli.place_ioc_limit = wrap_lim
+            cli.place_ioc_market = wrap_mkt
+        src.opps = []
+        src.quotes = {"A": [make_quote("A", [("binance", -2.0, 1.0), ("bybit", -2.0, 1.0)])]}
+        out = eng.run_once()
+        rep = out["reports"][0]
+        trade = store.trades[-1] if store.trades else {}
+        rows = _read_jsonl(Path(tmp) / "audit" / LEDGER_FILE)
+        ev = next((r for r in rows if r.get("type") == "CLOSE"), {})
+        eo = (ev.get("data") or {}).get("exit_orders") or {}
+        expect(results, "引擎普通平仓：默认限价优先并发下单，零市价单，两腿残余清零并记账",
+               rep.state == CLOSED and rep.closed and rep.close_mode == "limit_first"
+               and len(limit_hits) == 2 and not market_hits
+               and {h[0] for h in limit_hits} == {"binance", "bybit"}
+               and {h[1] for h in limit_hits} == {SELL, BUY}
+               and len(store.positions) == 0 and is_flat(clients) and len(store.trades) == 1,
+               f"state={rep.state} limit={limit_hits} market={market_hits} pos={len(store.positions)}")
+        expect(results, "引擎已实现价用限价成交均价：多腿≈0.9998 / 空腿≈1.0002（taker 滑点模型不变）",
+               abs(float(trade.get("exit_price_long", 0)) - 0.9998) < 1e-9
+               and abs(float(trade.get("exit_price_short", 0)) - 1.0002) < 1e-9,
+               f"exit_long={trade.get('exit_price_long')} exit_short={trade.get('exit_price_short')}")
+        expect(results, "审计 CLOSE exit_orders 记录模式/限价/重试/兜底计数，且账本哈希链有效",
+               ev.get("type") == "CLOSE"
+               and eo.get("mode") == "limit_first"
+               and abs(float(eo.get("long_limit_price", 0)) - 0.9995) < 1e-9
+               and abs(float(eo.get("short_limit_price", 0)) - 1.0005) < 1e-9
+               and eo.get("limit_retries") == 0 and eo.get("market_fallbacks") == 0
+               and set(eo) >= {"long", "short", "retries"}
+               and eng.ledger.verify()["ok"] is True,
+               f"exit_orders={ {k: v for k, v in eo.items() if k not in ('long', 'short', 'retries')} }")
+
+    # 7) 紧急风控：即使全局 CLOSE_LIMIT_FIRST=True 也必须纯市价立即平仓
+    with settings_override(**limit_cfg), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock, hard_limit=2.0)
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        eng.run_once()
+        pos = store.positions[0]
+        clock.advance(60)
+        limit_hits: list[str] = []
+        for name in ("binance", "bybit"):
+            cli = clients[name]
+            orig_lim = cli.place_ioc_limit
+
+            def forbid_lim(symbol, side, qty, price, reduce_only=False, client_order_id="",
+                           _name=name, _orig=orig_lim):
+                limit_hits.append(_name)
+                return _orig(symbol, side, qty, price, reduce_only=reduce_only,
+                             client_order_id=client_order_id)
+
+            cli.place_ioc_limit = forbid_lim
+        rep = eng._emergency_close(pos, clock.now(), "测试紧急纯市价")
+        expect(results, "紧急风控始终纯市价：不调用任何限价单，平仓完成并清仓/停机状态收敛",
+               rep.closed and rep.close_mode == "market" and not limit_hits
+               and len(store.positions) == 0 and is_flat(clients)
+               and any("纯市价" in l for l in logs),
+               f"state={rep.state} mode={rep.close_mode} limit_hits={limit_hits} "
+               f"pos={len(store.positions)}")
+
+    # 8) --reset-state 保护：实盘（非 DRY_RUN 且非 SANDBOX）拒绝且不删状态文件
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "state.json"
+        p.write_text("{}", encoding="utf-8")
+        buf = io.StringIO()
+        orig_build = engine_mod.build_clients
+        orig_clock = engine_mod.clock_sync.bootstrap_from_settings
+
+        def _forbid(*_a, **_kw):
+            raise AssertionError("实盘 --reset-state 必须在构建客户端/校准时钟前被拒绝")
+
+        engine_mod.build_clients = _forbid
+        engine_mod.clock_sync.bootstrap_from_settings = _forbid
+        try:
+            with settings_override(DRY_RUN=False, SANDBOX=False), redirect_stderr(buf):
+                allowed_live = engine_mod.reset_state_allowed()
+                rc = engine_mod.main(["--state", str(p), "--reset-state", "--no-log-file"])
+        finally:
+            engine_mod.build_clients = orig_build
+            engine_mod.clock_sync.bootstrap_from_settings = orig_clock
+        expect(results, "实盘 --reset-state 被拒绝（不触网/不删状态文件），纸面或模拟盘才允许",
+               rc == 2 and p.exists() and "拒绝 --reset-state" in buf.getvalue()
+               and allowed_live is False,
+               f"rc={rc} exists={p.exists()} err={buf.getvalue().strip()}")
+    with settings_override(DRY_RUN=True, SANDBOX=False):
+        dry_ok = engine_mod.reset_state_allowed()
+    with settings_override(DRY_RUN=False, SANDBOX=True):
+        sb_ok = engine_mod.reset_state_allowed()
+    expect(results, "reset_state_allowed：DRY_RUN 或 SANDBOX 任一为 true 即允许", dry_ok is True and sb_ok is True)
+
+
+# ====================================================================== 13 五所查单/撤单
 def scenario_client_query_cancel(results: list[bool]) -> None:
     print("\n优化 12：五所客户端按幂等单号查单 / 撤单归一化（订单状态机数据源）")
     # ---- Binance ----
@@ -1797,6 +2076,7 @@ def main() -> int:
     scenario_client_orders(results)
     scenario_client_books_positions(results)
     scenario_uncertain_order_recovery(results)
+    scenario_close_limit_first(results)
     scenario_client_query_cancel(results)
     scenario_quote_quality(results)
     passed = sum(1 for x in results if x)

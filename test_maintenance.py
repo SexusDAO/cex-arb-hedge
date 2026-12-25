@@ -8,8 +8,10 @@ from pathlib import Path
 
 from config import settings
 from config.console import ensure_utf8_stdout
-from core.maintenance import (HedgeMonitor, LEVEL_EMERGENCY, LEVEL_HALT, LEVEL_OK, LEVEL_WARN,
-                              entry_settlement_guard, settlement_guard_until)
+from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_HALT, LEVEL_OK, LEVEL_WARN,
+                              entry_funding_timing_guard, entry_settlement_guard,
+                              settlement_guard_until)
+from executor.atomic_order import CLOSED, CloseReport
 from core.policy import RotationPolicy
 from core.state import Position, StateStore
 from executor.clients.base import RiskInfo
@@ -17,7 +19,7 @@ from signals.listener import SignalListener
 from signals.models import Opportunity, PairQuote
 from signals.sources.artemon import ArtemonSource
 from test_engine import (BASE_T, Clock, build_engine, expect, is_flat, make_leg, make_opp,
-                         make_quote, total_calls)
+                         make_quote, settings_override, total_calls)
 
 
 def _open_a(eng, src, clock, *, coin: str = "A", price: float = 1.0):
@@ -236,6 +238,58 @@ def scenario_ledger_and_data_fail(results: list[bool]) -> None:
             settings.MONITOR_STALE_WARN_CYCLES, settings.MONITOR_STALE_PAUSE_CYCLES = old_warn, old_pause
 
 
+def scenario_stale_reset_only_remaining(results: list[bool]) -> None:
+    print("\n维护 5b：巡检陈旧计数只按剩余持仓判定（平掉一仓不掩盖另一仓数据异常）")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        _open_a(eng, src, clock)
+        pos1 = store.positions[0]
+        p2 = Position(
+            id="pos-2", coin="B", long_exchange="binance", long_symbol="BUSDT",
+            short_exchange="bybit", short_symbol="BUSDT", qty=1.0, notional_usd=1.0,
+            entry_ts=BASE_T, entry_price_long=1.0, entry_price_short=1.0,
+            entry_gap_8h_pct=1.0, entry_apr_pct=100.0, qty_long=1.0, qty_short=1.0,
+            qty_long_base=1.0, qty_short_base=1.0, qty_mult_long=1.0, qty_mult_short=1.0,
+            next_funding_long_ts=BASE_T + 3600.0, next_funding_short_ts=BASE_T + 3600.0,
+            funding_interval_long_h=1.0, funding_interval_short_h=1.0, status="OPEN",
+        )
+        store.positions.append(p2)
+        old_warn, old_pause = settings.MONITOR_STALE_WARN_CYCLES, settings.MONITOR_STALE_PAUSE_CYCLES
+        settings.MONITOR_STALE_WARN_CYCLES, settings.MONITOR_STALE_PAUSE_CYCLES = 1, 2
+        try:
+            checks = {
+                pos1.id: HedgeCheck(position_id=pos1.id, coin=pos1.coin, ts=clock.now(),
+                                    level=LEVEL_EMERGENCY, data_ok=False,
+                                    issues=["测试：强制紧急平仓"]),
+                p2.id: HedgeCheck(position_id=p2.id, coin=p2.coin, ts=clock.now(),
+                                  level=LEVEL_WARN, data_ok=False, issues=["测试：数据缺失"]),
+            }
+            eng.monitor.check = lambda p, now: checks[p.id]
+
+            def fake_emerg(pos, now, reason, chk=None):
+                store.positions = [p for p in store.positions if p.id != pos.id]
+                return CloseReport(CLOSED, pos.coin, pos.long_exchange, pos.short_exchange,
+                                   pos.long_symbol, pos.short_symbol)
+
+            eng._emergency_close = fake_emerg
+            g1 = eng.run_guard_once()
+            expect(results, "首轮：一仓紧急平仓 + 另一仓数据缺失 → 陈旧计数照常累加、不暂停",
+                   g1["closed"] and len(store.positions) == 1 and store.positions[0].id == p2.id
+                   and eng._guard_stale_cycles == 1 and not eng._data_stale_paused,
+                   f"closed={len(g1['closed'])} stale={eng._guard_stale_cycles} "
+                   f"paused={eng._data_stale_paused}")
+            g2 = eng.run_guard_once()
+            expect(results, "次轮：剩余持仓仍缺数据 → 达阈值自动暂停交易决策",
+                   g2["stale_paused"] is True and eng._data_stale_paused is True
+                   and len(store.positions) == 1 and store.positions[0].id == p2.id
+                   and not store.halted,
+                   f"stale={eng._guard_stale_cycles} paused={eng._data_stale_paused} "
+                   f"positions={len(store.positions)} halted={store.halted}")
+        finally:
+            settings.MONITOR_STALE_WARN_CYCLES, settings.MONITOR_STALE_PAUSE_CYCLES = old_warn, old_pause
+
+
 def scenario_settlement_guard(results: list[bool]) -> None:
     print("\n维护 6：资费结算窗口（结算前 60s / 结算后 180s 延后开仓和普通离场；紧急不受限）")
     pos = Position(id="p", coin="A", long_exchange="binance", long_symbol="AUSDT",
@@ -288,9 +342,10 @@ def scenario_settlement_guard(results: list[bool]) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
-        opp = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
-        opp.long.next_funding_ts = BASE_T + 30
-        opp.short.next_funding_ts = BASE_T + 30
+        # 1h 周期：结算后下一轮在 1h 后，仍处于“最后 1 小时”入场窗口，便于单独验证本保护
+        opp = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                       long_interval_h=1.0, short_interval_h=1.0,
+                       long_next_ts=BASE_T + 30, short_next_ts=BASE_T + 30)
         src.opps = [opp]
         out = eng.run_once()
         expect(results, "候选临近结算：策略 OPEN 但被入场保护拦截，不下单、不冷却",
@@ -309,9 +364,9 @@ def scenario_settlement_guard(results: list[bool]) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
-        opp = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
-        opp.long.next_funding_ts = BASE_T + 30
-        opp.short.next_funding_ts = BASE_T + 30
+        opp = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                       long_interval_h=1.0, short_interval_h=1.0,
+                       long_next_ts=BASE_T + 30, short_next_ts=BASE_T + 30)
         src.opps = [opp]
         old_guard = settings.ENTRY_SETTLE_GUARD
         settings.ENTRY_SETTLE_GUARD = False
@@ -632,14 +687,163 @@ def scenario_basis_expansion_warn_blocks_new(results: list[bool]) -> None:
                f"issues={chk3.issues}")
 
 
+def scenario_funding_final_hour_guard(results: list[bool]) -> None:
+    print("\n维护 11：资费套利入场时点——1h 随时可开，4h/8h 只在结算前最后 1 小时开仓/轮换")
+    nxt = BASE_T + 7 * 3600.0
+    cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                    long_next_ts=nxt, short_next_ts=nxt)
+    deferred, why, until = entry_funding_timing_guard(cand, BASE_T)
+    expect(results, "8h 周期、距结算 7h：拦截，可再评估时间=结算前 1h",
+           deferred and abs(until - (nxt - 3600.0)) < 1e-6
+           and "8h 周期" in why and "最后入场窗口 60 分钟" in why,
+           f"deferred={deferred} until={until - BASE_T:.0f}s {why}")
+    deferred, why, until = entry_funding_timing_guard(cand, nxt - 3600.0 + 1e-6)
+    expect(results, "8h 周期、距结算 3599.999999s：进入最后 1h 窗口放行",
+           not deferred, f"deferred={deferred} {why}")
+    deferred, why, until = entry_funding_timing_guard(cand, nxt - 3600.0 - 1.0)
+    expect(results, "8h 周期、距结算 3601s：仍拦截（窗口边界精确到秒）",
+           deferred and abs(until - (nxt - 3600.0)) < 1e-6, f"deferred={deferred} {why}")
+    deferred, why, until = entry_funding_timing_guard(cand, nxt - 1800.0)
+    expect(results, "8h 周期、距结算 30min：放行", not deferred, f"deferred={deferred} {why}")
+
+    # 账本 next_ts 停在过去时按周期滚动到下一次结算
+    stale = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                     long_next_ts=BASE_T - 3600.0, short_next_ts=BASE_T - 3600.0)
+    deferred, why, until = entry_funding_timing_guard(stale, BASE_T)
+    expect(results, "next_ts 已过期（1h 前）滚动到下一轮 7h 后：拦截，until=下一轮前 1h",
+           deferred and abs(until - (BASE_T + 6 * 3600.0)) < 1e-6,
+           f"deferred={deferred} until={until - BASE_T:.0f}s {why}")
+
+    # 4h 周期：同样只在最后 1h 放行
+    nxt4 = BASE_T + 2 * 3600.0
+    cand4 = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                     long_interval_h=4.0, short_interval_h=4.0,
+                     long_next_ts=nxt4, short_next_ts=nxt4)
+    d4_out, w4_out, u4_out = entry_funding_timing_guard(cand4, BASE_T)
+    d4_in, w4_in, _ = entry_funding_timing_guard(cand4, nxt4 - 3000.0)
+    expect(results, "4h 周期：距结算 2h 拦截、距结算 50min 放行",
+           d4_out and abs(u4_out - (nxt4 - 3600.0)) < 1e-6 and "4h 周期" in w4_out
+           and not d4_in, f"out={d4_out}/{w4_out} in={d4_in}/{w4_in}")
+
+    # 两腿周期不同：只要 >1h 腿还没入窗就拦截；1h 腿本身不受限
+    mix = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                   long_interval_h=1.0, long_next_ts=BASE_T + 3000.0,
+                   short_interval_h=8.0, short_next_ts=nxt)
+    d_mix, why_mix, until_mix = entry_funding_timing_guard(mix, BASE_T)
+    expect(results, "混合周期：1h 腿不限制，但 8h 腿距结算 7h → 整对拦截",
+           d_mix and "空腿 bybit" in why_mix and "多腿" not in why_mix
+           and abs(until_mix - (nxt - 3600.0)) < 1e-6,
+           f"deferred={d_mix} until={until_mix - BASE_T:.0f}s {why_mix}")
+    only1h = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                      long_interval_h=1.0, long_next_ts=BASE_T + 3000.0,
+                      short_interval_h=1.0, short_next_ts=BASE_T + 3000.0)
+    d_1h, why_1h, _ = entry_funding_timing_guard(only1h, BASE_T)
+    malformed1h = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                           long_interval_h=1.0, long_next_ts=BASE_T + 3 * 3600.0,
+                           short_interval_h=1.0, short_next_ts=BASE_T + 3 * 3600.0)
+    d_1h_far, why_1h_far, _ = entry_funding_timing_guard(malformed1h, BASE_T)
+    expect(results, "两腿均为 1h 周期：随时放行（即使 next_ts 异常偏远也不限制）",
+           not d_1h and not d_1h_far and why_1h == "" and why_1h_far == "",
+           f"normal={d_1h} far={d_1h_far} {why_1h_far}")
+
+    # 价差模式 / 缺 next_ts / 窗口=0 均放行
+    price = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=0.1,
+                     long_next_ts=nxt, short_next_ts=nxt)
+    price.mode = "price"
+    no_ts = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
+    with settings_override(FUNDING_ENTRY_FINAL_WINDOW_S=0.0):
+        d_off, _, _ = entry_funding_timing_guard(cand, BASE_T)
+    d_price, why_price, _ = entry_funding_timing_guard(price, BASE_T)
+    d_nots, why_nots, _ = entry_funding_timing_guard(no_ts, BASE_T)
+    expect(results, "price 模式 / 缺 next_ts / 窗口配置=0：均不拦截",
+           not d_price and not d_nots and not d_off and why_price == "" and why_nots == "",
+           f"price={d_price} no_ts={d_nots} off={d_off}")
+
+    # 集成：8h 候选窗口外被拦截、不冷却不下单；到窗口内自动开仓
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        opp = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                       long_next_ts=nxt, short_next_ts=nxt)
+        src.opps = [opp]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0, 1.0, 8.0, nxt),
+                                             ("bybit", 0.0, 1.0, 1.0, 8.0, nxt)])]}
+        out = eng.run_once()
+        expect(results, "8h 候选距结算 7h：OPEN 被入场时点保护拦截，不下单、不冷却",
+               out["actions"][0].type == "OPEN" and len(out["reports"]) == 0
+               and len(store.positions) == 0 and total_calls(clients) == 0
+               and "A" not in store.cooldowns
+               and any("入场保护" in l and "最后入场窗口" in l for l in logs),
+               f"actions={[a.type for a in out['actions']]} calls={total_calls(clients)} "
+               f"logs={[l for l in logs if '入场' in l]}")
+        clock.t = nxt - 600.0                # 结算前 10 分钟：已入最后 1h 窗口且避开 60s 波动保护
+        out = eng.run_once()
+        expect(results, "进入最后 1h 窗口后：同一候选正常开仓",
+               len(store.positions) == 1 and store.positions[0].coin == "A"
+               and any("已建仓 A" in l for l in logs),
+               f"positions={[p.coin for p in store.positions]}")
+
+    # 集成：1h 候选在窗口外时长（距结算 50min）直接开仓
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        nxt1 = BASE_T + 3000.0
+        opp1 = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                        long_interval_h=1.0, short_interval_h=1.0,
+                        long_next_ts=nxt1, short_next_ts=nxt1)
+        src.opps = [opp1]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0, 1.0, 1.0, nxt1),
+                                             ("bybit", 0.0, 1.0, 1.0, 1.0, nxt1)])]}
+        out = eng.run_once()
+        expect(results, "1h 结算候选：不受最后 1h 窗口限制，立即开仓",
+               len(store.positions) == 1 and store.positions[0].coin == "A",
+               f"positions={[p.coin for p in store.positions]} logs={[l for l in logs if '入场' in l]}")
+
+    # 集成：轮换候选在窗口外 → 暂缓轮换、保留原仓、不平旧仓；到窗口内再轮换
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        _open_a(eng, src, clock)
+        clock.advance(60)
+        nb = BASE_T + 7 * 3600.0
+        b = make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.05,
+                     long_next_ts=nb, short_next_ts=nb)
+        src.opps = [b]
+        src.quotes = {
+            "A": [make_quote("A", [("binance", -0.5, 1.0), ("bybit", -1.0, 1.0)])],
+            "B": [make_quote("B", [("gate", -2.0, 2.0, 1.0, 8.0, nb),
+                                   ("bybit", 1.0, 2.0, 1.0, 8.0, nb)])],
+        }
+        calls0 = total_calls(clients)
+        out = eng.run_once()
+        act = out["actions"][0]
+        expect(results, "轮换候选 8h 距结算 7h：暂缓轮换、原仓 A 保留、不平仓不下单",
+               act.type == "ROTATE" and len(out["reports"]) == 0
+               and len(store.positions) == 1 and store.positions[0].coin == "A"
+               and len(store.trades) == 0 and total_calls(clients) == calls0
+               and "B" not in store.cooldowns
+               and any("入场保护" in l and "暂缓轮换" in l for l in logs),
+               f"{act.type} reports={len(out['reports'])} positions={[p.coin for p in store.positions]} "
+               f"logs={[l for l in logs if '入场' in l or '轮换' in l]}")
+        clock.t = nb - 600.0
+        out = eng.run_once()
+        expect(results, "轮换候选进入最后 1h 窗口：正常平 A 开 B",
+               len(store.positions) == 1 and store.positions[0].coin == "B"
+               and len(store.trades) == 1 and store.trades[0]["coin"] == "A",
+               f"positions={[p.coin for p in store.positions]} trades={len(store.trades)} "
+               f"logs={[l for l in logs if '入场' in l or '轮换' in l or '已建仓' in l]}")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
     for fn in (scenario_guard_normal, scenario_single_leg_missing,
                scenario_basis_stop_and_gap_extreme, scenario_liquidation_distance,
-               scenario_ledger_and_data_fail, scenario_settlement_guard,
+               scenario_ledger_and_data_fail, scenario_stale_reset_only_remaining,
+               scenario_settlement_guard,
                scenario_risk_pause_and_cost, scenario_guide_realized_and_interval,
-               scenario_entry_spread_guard, scenario_basis_expansion_warn_blocks_new):
+               scenario_entry_spread_guard, scenario_basis_expansion_warn_blocks_new,
+               scenario_funding_final_hour_guard):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

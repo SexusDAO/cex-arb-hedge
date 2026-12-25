@@ -183,11 +183,22 @@ EMERGENCY_PAUSE_MIN = _f("EMERGENCY_PAUSE_MIN", 30.0)       # 紧急平仓后全
 EXIT_SETTLE_PRE_S = _f("EXIT_SETTLE_PRE_S", 60.0)           # 结算前最后 N 秒不做普通离场
 EXIT_SETTLE_POST_S = _f("EXIT_SETTLE_POST_S", 180.0)        # 结算后稳定窗口（秒）
 ENTRY_SETTLE_GUARD = _b("ENTRY_SETTLE_GUARD", True)          # [默认开启] 结算窗口保护也拦截新开仓/轮换开新仓
+# [默认开启] 资费套利只在 >1h 结算腿（4h/8h 等）的最后 N 秒入场窗口内开仓/轮换；
+# 1h 结算腿与价差(price)模式不受限；0=关闭
+FUNDING_ENTRY_FINAL_WINDOW_S = _f("FUNDING_ENTRY_FINAL_WINDOW_S", 3600.0)
 # [可选，默认关闭=0] 收益腿距下次资费结算不足 N 秒时，普通平仓/轮换延后，避免错过正向结算；
 # 紧急风控/分级减仓/强制平仓不受此窗口限制。建议实盘按需设为 300
 PROFIT_LEG_TTF_GUARD_S = _f("PROFIT_LEG_TTF_GUARD_S", 0.0)
 # 启动对账：账本持仓与真实交易所持仓核对，偏差超过此相对比例(%)或存在孤立持仓 → 停机禁止交易
 RECONCILE_TOL_PCT = _f("RECONCILE_TOL_PCT", 0.01)
+
+# ---------------- 普通平仓执行：执行侧盘口 IOC 限价优先 + 市价兜底 ----------------
+# 主动跨价 IOC 限价仍按 taker 计费；作用是封顶滑点/防止薄盘口扫单，未成交则刷新盘口有限次重试，
+# 仍残余由 reduce-only 市价补齐；紧急风控/强平预防/强制平仓始终直接走市价。
+CLOSE_LIMIT_FIRST = _b("CLOSE_LIMIT_FIRST", True)
+CLOSE_LIMIT_SLIPPAGE_BPS = _f("CLOSE_LIMIT_SLIPPAGE_BPS", 5.0)   # 相对执行侧盘口允许的让价（bps）
+CLOSE_LIMIT_RETRIES = _i("CLOSE_LIMIT_RETRIES", 1)              # 每腿限价刷新重试次数
+CLOSE_LIMIT_RETRY_PAUSE_S = _f("CLOSE_LIMIT_RETRY_PAUSE_S", 0.05)  # 补单循环间隔（秒）
 
 # ---------------- 强平预防：分级减仓 + 直连白名单划转补保证金 + 恢复 ----------------
 # 按每腿「初始强平缓冲消耗比例 = 1 - 当前强平距离 / 初始强平距离」触发

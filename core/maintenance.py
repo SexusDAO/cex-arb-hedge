@@ -104,6 +104,45 @@ def entry_settlement_guard(
     ], now, pre_s=pre_s, post_s=post_s)
 
 
+def entry_funding_timing_guard(
+    cand: "Opportunity",
+    now: float,
+    *,
+    window_s: float | None = None,
+    max_interval_h: float = 1.0,
+) -> tuple[bool, str, float]:
+    """资费套利入场时点：>1h 结算腿只在最后 window 秒窗口内允许新开/轮换开仓。
+
+    仅针对 funding 模式；1h 及以下周期腿随时可开；price 模式与缺少 next_funding_ts 的
+    数据直接放行。返回 (是否延后, 原因, 可再评估时间)；到窗口开启时刻后可再评估。
+    """
+    window = (settings.FUNDING_ENTRY_FINAL_WINDOW_S
+              if window_s is None else float(window_s))
+    if window <= 0:
+        return False, "", 0.0
+    if getattr(cand, "mode", "funding") != "funding":
+        return False, "", 0.0
+
+    blocked: list[tuple[str, float, float, float]] = []
+    for label, leg in (("多腿", cand.long), ("空腿", cand.short)):
+        iv = float(leg.funding_interval_h or 8.0)
+        if iv <= max_interval_h + 1e-9:
+            continue
+        up = _upcoming_ts(float(leg.next_funding_ts or 0.0), iv, now)
+        if up is None:
+            continue
+        ttf = up - now
+        if ttf > window + 1e-9:
+            blocked.append((f"{label} {leg.exchange}", iv, ttf, up - window))
+    if not blocked:
+        return False, "", 0.0
+    parts = [
+        f"{label}（{iv:g}h 周期，距下次结算 {ttf / 3600.0:.2f}h）超过最后入场窗口 {window / 60.0:g} 分钟"
+        for label, iv, ttf, _ in blocked
+    ]
+    return True, "；".join(parts), max(until for *_, until in blocked)
+
+
 def _upcoming_ts(ts: float, interval_h: float, now: float) -> float | None:
     if not ts or ts <= 0:
         return None

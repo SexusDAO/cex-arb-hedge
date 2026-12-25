@@ -43,9 +43,9 @@ from core.funding import (FundingRouter, TRANSFER_ACTIVE_STATES, TRANSFER_COMPLE
                           TRANSFER_FAILED, TRANSFER_SKIPPED)
 from core.ledger import AuditLedger
 from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_HALT,
-                              LEVEL_OK, LEVEL_WARN, entry_settlement_guard,
-                              profit_leg_ttf_guard, reconcile_state_on_startup,
-                              settlement_guard_until)
+                              LEVEL_OK, LEVEL_WARN, entry_funding_timing_guard,
+                              entry_settlement_guard, profit_leg_ttf_guard,
+                              reconcile_state_on_startup, settlement_guard_until)
 from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_usd,
                          funding_carry_gone, funding_forward_net_pct, funding_hourly_usd,
                          next_funding_income_usd, oneway_fee_pct,
@@ -1895,6 +1895,10 @@ class ArbEngine:
                         if deferred:
                             guards.append((cand.coin, why, until))
                             continue
+                    deferred, why, until = entry_funding_timing_guard(cand, now)
+                    if deferred:
+                        guards.append((cand.coin, why, until))
+                        continue
                     if cand is not primary or attempted_any:
                         prior = (failures
                                  + [f"{c} 入场保护（{w}）" for c, w, _ in guards]
@@ -1952,6 +1956,10 @@ class ArbEngine:
                             if deferred:
                                 guards.append((cand.coin, why, until))
                                 continue
+                        deferred, why, until = entry_funding_timing_guard(cand, now)
+                        if deferred:
+                            guards.append((cand.coin, why, until))
+                            continue
                         why_rot = self._preflight(
                             cand, settings.per_leg_notional_usd(),
                             released_margin_usd=self._rotation_release_estimate(pos),
@@ -3242,13 +3250,17 @@ class ArbEngine:
         return report
 
     # ------------------------------------------------------------------ 平仓
-    def _close(self, pos: Position, now: float, reason: str) -> CloseReport:
+    def _close(self, pos: Position, now: float, reason: str, *,
+               limit_first: bool | None = None) -> CloseReport:
+        use_limit = bool(settings.CLOSE_LIMIT_FIRST) if limit_first is None else bool(limit_first)
+        mode_txt = ("限价IOC优先/市价兜底" if use_limit else "纯市价")
         self._log(
-            f"→ 平仓 {pos.coin}：多 {pos.long_exchange} {pos.long_symbol} / "
+            f"→ 平仓 {pos.coin}（{mode_txt}）：多 {pos.long_exchange} {pos.long_symbol} / "
             f"空 {pos.short_exchange} {pos.short_symbol} | 原因：{reason}"
         )
         report = self.executor.close_position(
-            pos.coin, pos.long_exchange, pos.long_symbol, pos.short_exchange, pos.short_symbol
+            pos.coin, pos.long_exchange, pos.long_symbol, pos.short_exchange, pos.short_symbol,
+            prefer_limit=use_limit,
         )
         self._log("  " + report.summary().replace("\n", "\n  "))
 
@@ -3490,6 +3502,11 @@ class ArbEngine:
                 "long": self._order_dict(report.long_close),
                 "short": self._order_dict(report.short_close),
                 "retries": [self._order_dict(r) for r in report.retries],
+                "mode": report.close_mode,
+                "long_limit_price": report.long_limit_price,
+                "short_limit_price": report.short_limit_price,
+                "limit_retries": report.limit_retry_count,
+                "market_fallbacks": report.market_fallback_count,
             },
         })
         self._audit_trade("CLOSE", ledger_close, trade_id=pos.id, event_id=f"close-{pos.id}")
@@ -4474,9 +4491,13 @@ class ArbEngine:
                     if self.store.halted:
                         break
 
-        all_data_ok = bool(results) and all(c.data_ok for c in results)
+        # 只按仍存续的持仓判定数据完整性：紧急平掉一仓不能掩盖其余持仓的数据缺失
+        remaining_positions = [p for p in self.store.positions if p.status == "OPEN"]
+        remaining_ids = {p.id for p in remaining_positions}
+        active_results = [c for c in results if c.position_id in remaining_ids]
+        all_data_ok = all(c.data_ok for c in active_results)
         if not self.store.halted:
-            if all_data_ok or closed:
+            if all_data_ok:
                 self._guard_stale_cycles = 0
                 if self._data_stale_paused:
                     self._data_stale_paused = False
@@ -4510,7 +4531,7 @@ class ArbEngine:
                 if cur == rs.DEGRADED:
                     self._set_state(rs.NORMAL, "仓位巡检数据恢复完整，解除 DEGRADED", now)
                 elif cur == rs.RECOVERING:
-                    if self._delever_policy_block() or any(p.delever_active for p in positions):
+                    if self._delever_policy_block() or any(p.delever_active for p in remaining_positions):
                         self._set_state(rs.EMERGENCY, "恢复期发现减仓/划转/未完成风险处置，转 EMERGENCY", now)
                     else:
                         self._set_state(rs.NORMAL, "启动/恢复对账后首轮巡检确认持仓完整，退出 RECOVERING", now)
@@ -4543,7 +4564,7 @@ class ArbEngine:
         if check is not None and check.summary():
             self._log(f"  巡检快照：{check.summary()}")
         self._set_state(rs.EMERGENCY, f"紧急风控 {pos.coin}：{reason}", now)
-        rep = self._close(pos, now, f"紧急风控：{reason}")
+        rep = self._close(pos, now, f"紧急风控：{reason}", limit_first=False)
         if rep.closed:
             self.store.set_cooldown(pos.coin, settings.EMERGENCY_COOLDOWN_MIN, now)
             pause_until = now + settings.EMERGENCY_PAUSE_MIN * 60.0
@@ -4768,10 +4789,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def reset_state_allowed() -> bool:
+    """仅纸面 DRY_RUN 或模拟盘 SANDBOX 允许 --reset-state；实盘禁止自动重置。"""
+    return bool(settings.DRY_RUN or settings.SANDBOX)
+
+
 def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdout()
     args = _parse_args(argv)
     state_path = Path(args.state) if args.state else settings.DATA_DIR / "state.json"
+
+    # 实盘 --reset-state fail-fast（不触网、不删状态文件）
+    if args.reset_state and state_path.exists() and not reset_state_allowed():
+        print("拒绝 --reset-state：仅 DRY_RUN(纸面) 或 SANDBOX(模拟盘) 允许重置状态；"
+              "实盘状态请人工备份核对后处理", file=sys.stderr)
+        return 2
 
     # 账本离线维护命令不依赖交易客户端/停机状态，人工随时可执行
     if args.ledger_verify or args.backup_ledger:
@@ -4924,6 +4956,12 @@ def main(argv: list[str] | None = None) -> int:
           f"分批 {settings.ENTRY_BATCHES} 批，单批让价≤{settings.ENTRY_BATCH_TOL_BPS:g}bps，"
           f"合并价差最多让 {settings.ENTRY_SLIP_TOL_PCT:g}%{spread_guard}")
     settle_scope = "开仓+普通离场" if settings.ENTRY_SETTLE_GUARD else "普通离场"
+    final_entry_txt = (
+        f"；资费套利>1h结算腿仅最后 {settings.FUNDING_ENTRY_FINAL_WINDOW_S / 60.0:g} 分钟允许新开/轮换（1h/价差模式不受限）"
+        if settings.FUNDING_ENTRY_FINAL_WINDOW_S > 0 else "")
+    close_rule_txt = (
+        f"限价IOC优先（执行侧盘口±{settings.CLOSE_LIMIT_SLIPPAGE_BPS:g}bps，限价重试"
+        f"{settings.CLOSE_LIMIT_RETRIES}次后市价兜底）" if settings.CLOSE_LIMIT_FIRST else "纯市价")
     basis_risk_txt = (
         f"；基差告警(浮亏≤-{settings.HEDGE_BASIS_WARN_PCT:g}% 或 "
         f"{settings.HEDGE_BASIS_EXPANSION_WINDOW_S:g}s 内不利扩大速度>"
@@ -4933,7 +4971,8 @@ def main(argv: list[str] | None = None) -> int:
           f"单腿缺失/净敞口≥{settings.HEDGE_DELTA_CLOSE_PCT:g}%/价差浮亏≤-{settings.HEDGE_BASIS_STOP_LOSS_PCT:g}%/"
           f"价差极端变动≥{settings.HEDGE_GAP_EXTREME_PCT:g}%/强平距离≤{settings.HEDGE_LIQ_DIST_CLOSE_PCT:g}% → 立即市价平仓"
           f"{basis_risk_txt} | "
-          f"结算前 {settings.EXIT_SETTLE_PRE_S:g}s / 后 {settings.EXIT_SETTLE_POST_S:g}s 保护{settle_scope} | "
+          f"结算前 {settings.EXIT_SETTLE_PRE_S:g}s / 后 {settings.EXIT_SETTLE_POST_S:g}s 保护{settle_scope}"
+          f"{final_entry_txt} | 普通平仓：{close_rule_txt}（紧急风控始终纯市价） | "
           f"数据连续失败≥{settings.MONITOR_STALE_PAUSE_CYCLES}轮自动暂停决策（恢复后自动继续） | "
           f"心跳 {engine.heartbeat_path}（过期阈值 {settings.HEARTBEAT_STALE_S:g}s） | "
           f"轮次用完仍有持仓→{'自动进入维护模式' if settings.MAINTAIN_AFTER_ITERATIONS else '退出并告警'}"
