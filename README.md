@@ -291,7 +291,7 @@ reduce-only **市价兜底**补齐，仍有残余 → `CLOSE_NAKED`（引擎随�
      - 交易所时间戳年龄 `now − exchange_ts > MAX_BOOK_AGE_MS + MAX_CROSS_EXCHANGE_SKEW_MS`（默认 3000ms）→ 拒绝（「交易所盘口时间戳过期」）
      - 两腿 `exchange_ts` 时间偏差 `> MAX_CROSS_EXCHANGE_SKEW_MS`（默认 1000ms）→ 拒绝（「两腿盘口时间偏差…数据不同步」）
      - 两项配置任一设 `0` 即关闭对应检查；缺少元数据时跳过（兼容测试桩/不支持时间戳的客户端）
-   - **合约类型（仅加密永续）**：实盘客户端读取交易所合约元数据（Binance `contractType/underlyingType/underlyingSubType`，Bybit `symbolType/marketRegion`）；股票/商品/外汇/ETF/TradFi 等非加密合约直接拒绝开仓（如 SAMSUNG TradFi 永续），查询异常 fail-closed
+   - **合约类型（仅加密永续）**：实盘客户端读取交易所合约元数据（Binance `contractType/underlyingType/underlyingSubType`，Bybit `symbolType/marketRegion`）；股票/商品/外汇/ETF/TradFi 等非加密合约直接拒绝开仓（如 SAMSUNG TradFi 永续），查询异常 fail-closed。候选阶段即先过滤（`_filter_contract_type`，剔除结果变化才写日志与 `CONTRACT_TYPE_FILTER` 审计，不写缓存/不冷却；查询异常仅本轮跳过、下轮重试；已持仓币种保留），不再进入价差收敛/决策/预检；开仓预检保留同类检查作兜底
   - 单腿盘口价差 `MAX_LEG_SPREAD_PCT`（默认 0.35%）：超过视为盘口偏薄/断层拒绝开仓
    - 粗 tick 检查 `MAX_TICK_RATIO_BPS`（默认 10bps）：`price_tick / 买一价 × 10000` 超过上限即拒绝（GALA 形态拦截，正常山寨约 0.5–2bps）；两腿取查到的最小跳动，查询异常跳过该腿
    - **漂移**：信号带 `price_gap_pct` 且 `ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT > 0`（默认 1%）时，

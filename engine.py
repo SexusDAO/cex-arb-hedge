@@ -218,6 +218,8 @@ class ArbEngine:
         # 模拟盘可交易性过滤缓存：(exchange, symbol) -> (是否可交易, 过期时间, 是否确定性, 原因)
         self._sandbox_tradability_cache: dict[tuple[str, str], tuple[bool, float, bool, str]] = {}
         self._sandbox_filter_sig: Any = None
+        # 合约类型过滤去重签名：仅在剔除结果变化时写日志/审计
+        self._contract_type_filter_sig: Any = None
         # QQ 群通知（默认 None=完全不参与；main 显式注入并写 outbox，由 qq_bridge.py 发送）
         self.qq = qq
         self._qq_paused = bool((qq.load_state() if qq is not None else {}).get("paused"))
@@ -2214,6 +2216,7 @@ class ArbEngine:
         for err in res.errors:
             self._log(f"  ! {err}")
         res.opportunities[:] = self._filter_sandbox_tradable(res.opportunities, now)
+        res.opportunities[:] = self._filter_contract_type(res.opportunities, now)
         if res.opportunities:
             self._log(format_opportunities(res.opportunities[: min(5, len(res.opportunities))], self.listener.fee_bps))
 
@@ -2565,6 +2568,62 @@ class ArbEngine:
                     "cache_entries": len(self._sandbox_tradability_cache),
                 })
             self._sandbox_filter_sig = ()
+        return kept
+
+    def _filter_contract_type(self, opps: list[Opportunity], now: float) -> list[Opportunity]:
+        """实时合约类型过滤：候选阶段即剔除 TradFi/股票/商品等非加密永续。
+
+        - 仅当存在 live 客户端时生效；查询异常按本轮跳过（fail-closed），下轮重试，不写缓存/不冷却；
+        - 已持仓币种保留（由持仓维护/平仓流程处理）；
+        - 仅在剔除结果变化时写日志与审计（CONTRACT_TYPE_FILTER）。
+        """
+        if not any(getattr(c, "live", False) for c in self.clients.values()):
+            return list(opps)
+        if not opps:
+            return list(opps)
+        held = {p.coin.upper() for p in self.store.positions if p.status == "OPEN"}
+        kept: list[Opportunity] = []
+        removed: list[dict[str, str]] = []
+        for o in opps:
+            if o.coin.upper() in held:
+                kept.append(o)
+                continue
+            why = check_contract_type(o, self.clients)
+            if why:
+                removed.append({
+                    "coin": o.coin, "mode": o.mode,
+                    "long_exchange": o.long.exchange, "long_symbol": o.long.symbol,
+                    "short_exchange": o.short.exchange, "short_symbol": o.short.symbol,
+                    "reason": why[:300],
+                })
+            else:
+                kept.append(o)
+        if removed:
+            sig = tuple(sorted(
+                (r["coin"], r["long_exchange"], r["long_symbol"],
+                 r["short_exchange"], r["short_symbol"], r["reason"])
+                for r in removed
+            ))
+            if sig != self._contract_type_filter_sig:
+                parts = [f"{r['coin']}({r['long_exchange']}/{r['short_exchange']}: {r['reason']})"
+                         for r in removed]
+                self._log(
+                    f"合约类型过滤：剔除 {len(removed)}/{len(opps)} 个非加密/不可校验候选；"
+                    + "；".join(parts)
+                )
+                self._audit_event("CONTRACT_TYPE_FILTER", {
+                    "total": len(opps), "kept": len(kept), "removed": removed,
+                    "removed_coins": sorted({r["coin"] for r in removed}),
+                })
+            self._contract_type_filter_sig = sig
+        else:
+            if self._contract_type_filter_sig:
+                self._log("合约类型过滤：本轮无非加密候选，过滤解除")
+                self._audit_event("CONTRACT_TYPE_FILTER", {
+                    "total": len(opps), "kept": len(kept), "removed": [],
+                    "removed_coins": [], "cleared": True,
+                })
+            self._contract_type_filter_sig = ()
         return kept
 
     # ------------------------------------------------------------------ 价差收敛估计

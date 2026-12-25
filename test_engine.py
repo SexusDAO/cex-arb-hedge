@@ -31,7 +31,7 @@ from core.policy import (RotationPolicy, basis_pnl_pct, basis_pnl_usd, basis_sce
 from core.state import Position, StateStore
 from engine import ArbEngine
 from executor.atomic_order import CLOSE_NAKED, CLOSED, AtomicHedgeExecutor
-from executor.clients.base import BUY, SELL
+from executor.clients.base import BUY, SELL, InstrumentRules
 from executor.clients.paper import PaperClient
 from executor.scale_in import ScaledHedgeExecutor
 from signals.listener import SignalListener
@@ -2032,6 +2032,133 @@ def scenario_sandbox_tradability_filter(results: list[bool]) -> None:
                and any("模拟盘不支持" in l and "DUSDT" in l for l in logs),
                f"kept={[len(kept1), len(kept2)]} cache={cache_d} calls={calls.get('bitget:DUSDT')}")
 
+def scenario_contract_type_filter(results: list[bool]) -> None:
+    print("\n场景 Y：候选阶段合约类型过滤（非加密剔除/查询异常 fail-closed/持仓保留/去重审计）")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        for c in clients.values():
+            c.live = True
+        events: list[tuple[str, dict]] = []
+        eng._audit_event = lambda et, data, **kw: events.append((et, data))
+        calls: dict[str, int] = {}
+        errors: dict[str, Exception | None] = {}
+        for ex, client in clients.items():
+            orig = client.instrument
+
+            def make_wrap(name: str, orig_fn):
+                def wrapped(symbol: str):
+                    key = f"{name}:{symbol}"
+                    calls[key] = calls.get(key, 0) + 1
+                    err = errors.get(key)
+                    if err is not None:
+                        raise err
+                    if str(symbol) == "SAMSUNGUSDT":
+                        return InstrumentRules(symbol=str(symbol), contract_type="TRADIFI_PERPETUAL",
+                                               underlying_type="KR_EQUITY",
+                                               underlying_subtypes=("TradFi",))
+                    return orig_fn(symbol)
+                return wrapped
+            client.instrument = make_wrap(ex, orig)
+
+        opp_tr = make_price_opp("SAMSUNG", "binance", -0.05, "bybit", 0.0, price_gap=1.0)
+        opp_ok = make_opp("A", "binance", -1.0, "bybit", 0.2, price=1.0, price_gap=-0.1)
+        opp_err = make_opp("E", "gate", -1.0, "bybit", 0.2, price=1.0, price_gap=-0.1)
+        errors["gate:E_USDT"] = RuntimeError("meta down")
+        kept = eng._filter_contract_type([opp_tr, opp_ok, opp_err], clock.now())
+        expect(results, "TradFi 候选与查询异常候选均在候选阶段剔除（fail-closed），保留加密候选",
+               [o.coin for o in kept] == ["A"]
+               and store.cooldowns == {}
+               and len(events) == 1 and events[0][0] == "CONTRACT_TYPE_FILTER"
+               and events[0][1].get("removed_coins") == ["E", "SAMSUNG"]
+               and any("合约类型过滤：剔除 2/3 个" in l and "TRADIFI_PERPETUAL" in l for l in logs),
+               f"kept={[o.coin for o in kept]} events={events}")
+
+        # 相同剔除结果：不重复审计/日志；瞬时异常下轮重试（query 调用继续增加）
+        calls_before = calls.get("gate:E_USDT", 0)
+        kept_again = eng._filter_contract_type([opp_tr, opp_ok, opp_err], clock.now())
+        expect(results, "剔除结果不变时不重复审计/日志，查询异常每轮重试且不冷却",
+               [o.coin for o in kept_again] == ["A"]
+               and len(events) == 1
+               and calls.get("gate:E_USDT", 0) == calls_before + 1
+               and store.cooldowns == {},
+               f"events={len(events)} calls_E={calls.get('gate:E_USDT')}")
+
+        # 查询恢复：E 重新进入候选，剔除签名变化 → 日志/审计（仅剩 SAMSUNG）
+        errors["gate:E_USDT"] = None
+        kept2 = eng._filter_contract_type([opp_tr, opp_ok, opp_err], clock.now())
+        expect(results, "查询恢复后 E 恢复候选；非加密 SAMSUNG 持续剔除，签名变化写审计",
+               sorted(o.coin for o in kept2) == ["A", "E"]
+               and len(events) == 2
+               and events[-1][1].get("removed_coins") == ["SAMSUNG"],
+               f"kept={[o.coin for o in kept2]} events={len(events)}")
+
+        # 已持仓币种保留：不查 instrument
+        store.add_position(Position(
+            id="pos-SAMSUNG", coin="SAMSUNG", long_exchange="binance", long_symbol="SAMSUNGUSDT",
+            short_exchange="bybit", short_symbol="SAMSUNGUSDT", qty=1.0, notional_usd=100.0,
+            entry_ts=clock.now(), entry_price_long=1.0, entry_price_short=1.0,
+            entry_gap_8h_pct=1.0, entry_apr_pct=100.0))
+        calls_before = calls.get("binance:SAMSUNGUSDT", 0)
+        kept3 = eng._filter_contract_type([opp_tr], clock.now())
+        expect(results, "已持仓币种保留且不调用 instrument 查询",
+               [o.coin for o in kept3] == ["SAMSUNG"]
+               and calls.get("binance:SAMSUNGUSDT", 0) == calls_before,
+               f"kept={[o.coin for o in kept3]} calls={calls.get('binance:SAMSUNGUSDT')}")
+
+    # 纸面客户端（live=False）：不启用过滤，候选原样通过、不写审计
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        events: list[tuple[str, dict]] = []
+        eng._audit_event = lambda et, data, **kw: events.append((et, data))
+        opp_tr = make_price_opp("SAMSUNG", "binance", -0.05, "bybit", 0.0, price_gap=1.0)
+        kept = eng._filter_contract_type([opp_tr], clock.now())
+        expect(results, "无 live 客户端时过滤不生效（纸面/测试不受影响）",
+               [o.coin for o in kept] == ["SAMSUNG"] and events == [],
+               f"kept={[o.coin for o in kept]} events={len(events)}")
+
+    # 集成：run_once 候选阶段剔除 TradFi → 直接开加密候选，不对非加密候选发起尝试
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        for c in clients.values():
+            c.live = True
+        events: list[tuple[str, dict]] = []
+        eng._audit_event = lambda et, data, **kw: events.append((et, data))
+        for ex, client in clients.items():
+            orig = client.instrument
+
+            def make_wrap(name: str, orig_fn):
+                def wrapped(symbol: str):
+                    if str(symbol) == "SAMSUNGUSDT":
+                        return InstrumentRules(symbol=str(symbol), contract_type="TRADIFI_PERPETUAL",
+                                               underlying_type="KR_EQUITY",
+                                               underlying_subtypes=("TradFi",))
+                    return orig_fn(symbol)
+                return wrapped
+            client.instrument = make_wrap(ex, orig)
+        src.opps = [
+            make_opp("SAMSUNG", "binance", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.1),
+            make_opp("A", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=-0.1),
+        ]
+        src.quotes = {
+            "SAMSUNG": [make_quote("SAMSUNG", [("binance", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
+            "A": [make_quote("A", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
+        }
+        out = eng.run_once()
+        cte = [e for e in events if e[0] == "CONTRACT_TYPE_FILTER"]
+        expect(results, "run_once 先过滤非加密候选 → 直接开加密候选 A，不尝试 SAMSUNG",
+               len(store.positions) == 1 and store.positions[0].coin == "A"
+               and abs(clients["binance"].position_qty("SAMSUNGUSDT")) < 1e-9
+               and "SAMSUNG" not in store.cooldowns
+               and any("合约类型过滤：剔除 1/2 个非加密/不可校验候选" in l for l in logs)
+               and not any("开仓[资费] SAMSUNG" in l or "开仓[价差] SAMSUNG" in l for l in logs)
+               and cte and cte[0][1].get("removed_coins") == ["SAMSUNG"],
+               f"pos={[p.coin for p in store.positions]} cd={store.cooldowns} "
+               f"cte={cte[0][1].get('removed_coins') if cte else None}")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -2047,7 +2174,8 @@ def main() -> int:
                scenario_funding_hard_exit_and_rotate_window,
                scenario_combo_identity_and_window_rank,
                scenario_open_fallback_candidates,
-               scenario_sandbox_tradability_filter):
+               scenario_sandbox_tradability_filter,
+               scenario_contract_type_filter):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1
