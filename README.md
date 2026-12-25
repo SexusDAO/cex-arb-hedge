@@ -304,9 +304,12 @@ reduce-only **市价兜底**补齐，仍有残余 → `CLOSE_NAKED`（引擎随�
    - 查询异常 / 返回空盘口 → fail-closed 拒绝（`ENTRY_DEPTH_CHECK=false` 可关闭整项）
    - 前 N 档深度不足以吃完目标张数 → 拒绝
    - VWAP 冲击 > `ENTRY_MAX_DEPTH_IMPACT_BPS`（默认 50bps）→ 拒绝
-5. **余额**：两边 `available_usd()` ≥ 本腿保证金 `每腿名义/LEVERAGE × (1+MARGIN_BUFFER_PCT/100)`；
-   不足 → 直接拦截并提示「需划转」（不发出任何订单，该币冷却；自动余额调拨未接入，分级减仓后的盈利腿直连划转补保证金见下文）
-6. **杠杆**：两腿 `set_leverage(symbol, LEVERAGE)`（默认 5x）
+5. **余额**：两边 `available_usd()` 需覆盖「保证金 × (1+MARGIN_BUFFER_PCT/100) + 开仓 taker 手续费预留」；
+   余额略不足时**保持每腿名义不变**，自动提高两腿交易所杠杆到满足要求的最小整数倍（上限 `MAX_LEVERAGE`，默认 10x，
+   例如 50U 可用开 250U/腿：5x 需 50U 保证金 + 约 0.14U 手续费 → 自动用 6x，保证金约 41.67U）。
+   超过上限仍不足 → 拦截并提示「需划转」（不发出任何订单，该币冷却；自动余额调拨未接入，分级减仓后的盈利腿直连划转补保证金见下文）
+6. **杠杆**：两腿统一 `set_leverage(symbol, 实际执行杠杆)`（默认 `LEVERAGE`=5x；余额略不足时自动上调），
+   仓位 `Position.leverage`、开仓日志与 `open_data.leverage` 均记录实际执行杠杆；分级减仓恢复按仓位记录的实际杠杆执行
 
 ### 实时费率档 `_refresh_fees`
 每 `FEE_REFRESH_S`（默认 1800s）从各所接口查真实 taker 费率（`fee_bps`，缓存）并同步给
@@ -315,8 +318,10 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 查询失败则保留 `.env` 里的 `FEE_BPS_*` 配置值。
 
 ### 仓位规模与杠杆
-`每腿名义 = CAPITAL_USD / 2 × LEVERAGE`（默认 100U / 2 × 5x = **$250/腿**，两边各 ≈50U 保证金）；
-`ORDER_SIZE_USD > 0` 时改为显式指定每腿名义。
+`原始每腿名义 = CAPITAL_USD / 2 × LEVERAGE`（默认 100U / 2 × 5x = **$250/腿**）；`ORDER_SIZE_USD > 0` 时改为显式指定。
+原始值会按 `NOTIONAL_ROUND_USD`（默认 50U）四舍五入为整数名义（250/300/500U 等；原始值小于一步长或设为 0 时不取整）。
+交易所杠杆默认 `LEVERAGE`（5x）；若某腿可用余额不足以覆盖 5x 保证金 + 手续费预留，则两腿统一自动提高到所需最小整数倍，
+最高 `MAX_LEVERAGE`（默认 10x），**开仓名义不变**（如 50U 本金仍开 250U/腿，杠杆 5x→6x）。
 
 ### 持仓盯市
 对每个已持仓币种拉实时报价，按持仓的**同一对交易所**算实时费率差：
@@ -390,7 +395,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 - 从 Binance 现货（100.36119415 USDT）向 Bybit、OKX 各提交 50.03 USDT：Binance 记录 `amount=50`、`transactionFee=0.03`，实际扣款 50.03，目标所到账 50.0。Binance 剩余现货 0.30119415 USDT。
 - Bybit：提交→链上/入账约 143.3s；到账 50.0，`available_usd()` 改用 USDT 币种余额后为 50.008168（原 `totalAvailableBalance` 因 USDT/USD 折价仅显示 49.979）。
 - OKX：提交→链上/入账约 13.4s；到账 50.0（资金账户 50.02，含原 0.02），已手动划转 50.0 到交易账户（transfer id `3526084223`），交易可用 50.0005198569；稍后充值历史 `state` 变为 `2`，`credit_spot_deposit` 已匹配 `SUCCESS`（net 50.0）。
-- 资金分配提示：`CAPITAL_USD=100`、`LEVERAGE=5` 时每腿名义 250U、保证金 50U；100U 仅够两个交易所各 50U 保证金，第三所暂无本金。且 exact 50U 保证金未预留开仓 taker 手续费（约 0.125U/腿），实盘开仓前需把 `CAPITAL_USD` 调到约 99.4 或补充少量资金。
+- 资金分配提示：`CAPITAL_USD=100`、`LEVERAGE=5` 时每腿名义 250U、保证金 50U；100U 仅够两个交易所各 50U 保证金，第三所暂无本金。exact 50U 保证金未预留开仓 taker 手续费（约 0.14U/腿）；现已由自动杠杆机制覆盖：名义仍 250U/腿，交易所杠杆自动从 5x 提到 6x（保证金约 41.67U）。
 - 代理出口 IP 目前在 `104.28.230.4`；备用可加白名单地址 `104.28.230.6`。
 
 ### 资费套利入场时点（混合结算周期放宽 + 4h/8h 最后 1 小时）
@@ -472,8 +477,10 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 ```
 TRADING_EXCHANGES=binance,bybit,okx   # 白名单（支持 binance/bybit/gate/bitget/okx；当前先启用三所）
 CAPITAL_USD=100            # 总本金（USDT），两边交易所均分
-LEVERAGE=5                 # 杠杆：每腿名义 = 本金/2 × 杠杆
+LEVERAGE=5                 # 基础杠杆：每腿名义 = 本金/2 × 杠杆
 ORDER_SIZE_USD=0           # >0 时覆盖每腿名义仓位
+NOTIONAL_ROUND_USD=50      # 每腿名义取整步长（250/300/500U 等）；0=不取整
+MAX_LEVERAGE=10            # 余额略不足时自动提高杠杆的上限（名义不变）
 MARGIN_BUFFER_PCT=0        # 开仓前余额缓冲要求（%）
 FEE_REFRESH_S=1800         # 实时费率档刷新间隔（秒）
 ENTRY_BATCHES=5            # 分几批建仓

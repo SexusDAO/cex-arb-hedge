@@ -1,6 +1,7 @@
 """全局配置：全部来自项目根目录 .env，缺省值保证开箱即用（默认 DRY_RUN）。"""
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
@@ -87,6 +88,8 @@ DRY_RUN = _b("DRY_RUN", True)
 CAPITAL_USD = _f("CAPITAL_USD", 100.0)          # 总本金（USDT），两边交易所均分
 LEVERAGE = _f("LEVERAGE", 5.0)                  # 默认杠杆：本金/2 × 杠杆 = 每腿名义仓位
 ORDER_SIZE_USD = _f("ORDER_SIZE_USD", 0.0)      # 手动覆盖每腿名义仓位（>0 时优先，不再按本金×杠杆算）
+NOTIONAL_ROUND_USD = _f("NOTIONAL_ROUND_USD", 50.0)  # 每腿名义取整步长（如 250/300/500U）；0=不取整
+MAX_LEVERAGE = _f("MAX_LEVERAGE", 10.0)         # 余额略不足时允许提高到的交易所杠杆上限（名义仓位不变）
 MARGIN_BUFFER_PCT = _f("MARGIN_BUFFER_PCT", 0.0)   # 开仓前余额需 ≥ 本批保证金 ×(1+缓冲)；0=刚好用满本金/杠杆
 FEE_REFRESH_S = _f("FEE_REFRESH_S", 1800.0)     # 真实费率档刷新间隔（秒）
 # 分批建仓：拆成 N 个小批次两腿同时挂 IOC 限价，避免一笔大单打穿盘口/单腿成交
@@ -369,10 +372,13 @@ BASIS_PRED_DECAY_FACTOR_FLOOR = _f("BASIS_PRED_DECAY_FACTOR_FLOOR", 0.25)
 
 
 def per_leg_notional_usd() -> float:
-    """每腿目标名义仓位：ORDER_SIZE_USD 显式设置时优先，否则 本金/2 × 杠杆。"""
-    if ORDER_SIZE_USD > 0:
-        return float(ORDER_SIZE_USD)
-    return CAPITAL_USD / 2.0 * LEVERAGE
+    """每腿目标名义仓位：ORDER_SIZE_USD 显式设置时优先，否则 本金/2 × 杠杆；
+    再按 NOTIONAL_ROUND_USD 取整为 250/300/500 这类整数名义。"""
+    raw = float(ORDER_SIZE_USD) if ORDER_SIZE_USD > 0 else CAPITAL_USD / 2.0 * LEVERAGE
+    step = float(NOTIONAL_ROUND_USD)
+    if step > 0 and raw >= step:
+        raw = math.floor(raw / step + 0.5) * step
+    return float(raw)
 
 
 TAKER_FEE_BPS = {

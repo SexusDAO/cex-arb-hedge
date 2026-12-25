@@ -18,6 +18,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import sys
 import threading
@@ -164,6 +165,7 @@ class ArbEngine:
         self.log_file = Path(log_file) if log_file else None
         self.pages = settings.PAGES if pages is None else int(pages)
         self.leverage = settings.LEVERAGE if leverage is None else float(leverage)
+        self._pending_leverages: dict[str, float] = {}
         self.scaled = scaled_executor or ScaledHedgeExecutor(self.clients, logger=self._print)
         self.fee_bps = dict(listener.fee_bps)
         self._fee_ts = 0.0
@@ -3499,29 +3501,52 @@ class ArbEngine:
             except Exception:  # noqa: BLE001
                 pass
 
-        margin_need = notional / max(self.leverage, 1e-9)
-        need = margin_need * (1.0 + settings.MARGIN_BUFFER_PCT / 100.0)
         extra_map = {str(k).lower(): float(v) for k, v in (released_margin_usd or {}).items()}
-        for ex, _sym in legs:
-            try:
-                avail = float(self.clients[ex].available_usd())
-            except Exception as exc:  # noqa: BLE001
-                return f"{ex} 余额查询失败：{exc}"
-            extra = max(0.0, extra_map.get(ex, 0.0))
-            if avail + extra + 1e-9 < need:
-                extra_txt = f" + 预计平旧释放 ${extra:.2f}" if extra > 0 else ""
-                return (f"{ex} 可用余额 ${avail:.2f}{extra_txt} < 需要 ${need:.2f}"
-                        f"（保证金 ${margin_need:.2f}+缓冲 {settings.MARGIN_BUFFER_PCT:g}%）"
-                        f" → 余额不足，需划转（请先人工补足；分级减仓后的盈利腿直连划转见强平预防）")
+        exec_lev, lev_err = self._resolve_open_leverage(legs, notional, extra_map)
+        if lev_err:
+            return lev_err
         for ex, sym in legs:
             try:
-                ok = self.clients[ex].set_leverage(sym, self.leverage)
+                ok = self.clients[ex].set_leverage(sym, exec_lev)
             except Exception as exc:  # noqa: BLE001
                 ok = False
                 self._log(f"  ! {ex} 设置杠杆异常：{exc}")
             if not ok:
-                return f"{ex} 设置 {self.leverage:g}x 杠杆失败"
+                return f"{ex} 设置 {exec_lev:g}x 杠杆失败"
+        self._pending_leverages[cand.coin] = exec_lev
         return ""
+
+    def _resolve_open_leverage(self, legs, notional: float, extra_map: dict[str, float]) -> tuple[float, str]:
+        """确定交易所杠杆：保持每腿名义不变；余额不足以覆盖保证金+手续费时提高交易所杠杆。"""
+        base_lev = max(float(self.leverage or 1.0), 1e-9)
+        max_lev = max(base_lev, float(settings.MAX_LEVERAGE or base_lev))
+        buf = 1.0 + max(0.0, float(settings.MARGIN_BUFFER_PCT)) / 100.0
+        details: dict[str, tuple[float, float, float, float]] = {}
+        required = base_lev
+        for ex, _sym in legs:
+            try:
+                avail = float(self.clients[ex].available_usd())
+            except Exception as exc:  # noqa: BLE001
+                return 0.0, f"{ex} 余额查询失败：{exc}"
+            extra = max(0.0, float(extra_map.get(ex, 0.0)))
+            fee_bps = float(self.fee_bps.get(ex, settings.TAKER_FEE_BPS.get(ex, 6.0)) or 0.0)
+            fee_reserve = max(0.0, notional * fee_bps / 10000.0)
+            usable = avail + extra - fee_reserve
+            if usable <= 1e-9:
+                return 0.0, (f"{ex} 可用余额 ${avail:.2f} < 开仓手续费预留 ${fee_reserve:.2f}"
+                             f" → 余额不足，需划转")
+            need_lev = float(math.ceil((notional * buf) / usable - 1e-9))
+            details[ex] = (avail, extra, fee_reserve, need_lev)
+            required = max(required, need_lev)
+        if required > max_lev + 1e-9:
+            ex, (avail, extra, fee_reserve, _need) = max(
+                details.items(), key=lambda kv: kv[1][3])
+            extra_txt = f" + 预计平旧释放 ${extra:.2f}" if extra > 0 else ""
+            margin_at_max = notional / max_lev * buf
+            return 0.0, (f"{ex} 可用余额 ${avail:.2f}{extra_txt} < 需要 ${margin_at_max + fee_reserve:.2f}"
+                         f"（保证金 ${margin_at_max:.2f}+手续费预留 ${fee_reserve:.2f}，最高杠杆 {max_lev:g}x）"
+                         f" → 余额不足，需划转（请先人工补足；分级减仓后的盈利腿直连划转见强平预防）")
+        return max(base_lev, required), ""
 
     def _rotation_release_estimate(self, pos: Position) -> dict[str, float]:
         """轮换前估算平旧仓在每条腿交易所释放的保证金，仅用于新候选预检。"""
@@ -3592,9 +3617,9 @@ class ArbEngine:
             + conv_txt
             + f" | 净期望 {self.policy.expected_net_pct(cand):+.3f}% 年化 {ann_pct:,.0f}%"
             + cf_open_txt
-            + f" | 每腿 ${notional:g}（{self.leverage:g}x，保证金≈${notional / self.leverage:.2f}/边，"
-            f"{settings.ENTRY_BATCHES} 批分批）"
+            + f" | 每腿目标 ${notional:g}（{settings.ENTRY_BATCHES} 批分批）"
         )
+        self._pending_leverages.pop(cand.coin, None)
         why = self._preflight(cand, notional)
         if why:
             self._log(f"  ✗ 开仓前检查未通过：{why}")
@@ -3605,6 +3630,13 @@ class ArbEngine:
             }, trade_id="")
             return ScaleInReport(state="REJECTED", symbol=cand.coin, long_exchange=lx, short_exchange=sx,
                                  target_notional_usd=notional, detail=why)
+        exec_lev = float(self._pending_leverages.pop(cand.coin, self.leverage))
+        lev_note = ""
+        if exec_lev > float(self.leverage) + 1e-9:
+            lev_note = "（余额略不足，自动提高杠杆，名义不变）"
+        self._log(
+            f"  → 每腿名义 ${notional:g} @ {exec_lev:g}x，保证金≈${notional / exec_lev:.2f}/边{lev_note}"
+        )
 
         qty_mult: dict[str, float] = {}
         price_mult: dict[str, float] = {}
@@ -3685,7 +3717,7 @@ class ArbEngine:
                 entry_fee_usd=entry_fee,
                 entry_cost_pct=entry_cost_pct_val,
                 cost_model=2,
-                leverage=self.leverage,
+                leverage=exec_lev,
                 entry_batches=report.filled_batches,
                 last_gap_8h_pct=cand.gap_8h_pct, last_apr_pct=cand.apr_pct,
                 last_long_rate_8h_pct=cand.long.rate_8h_pct,
@@ -3733,7 +3765,7 @@ class ArbEngine:
                 "qty_long_native": qty_long_n, "qty_short_native": qty_short_n,
                 "notional_usd": filled_notional,
                 "filled_notional_long_usd": usd_l, "filled_notional_short_usd": usd_s,
-                "leverage": self.leverage, "opened_at": round(now, 3),
+                "leverage": exec_lev, "opened_at": round(now, 3),
                 "entry_price_long": px_l, "entry_price_short": px_s,
                 "entry_price_long_native": px_l_native, "entry_price_short_native": px_s_native,
                 "entry_funding_gap_8h_pct": round(cand.gap_8h_pct, 6),
@@ -4833,7 +4865,7 @@ class ArbEngine:
         orig_notional = pos.orig_notional_usd if pos.orig_notional_usd > 0 else pos.notional_usd
         cur_notional = cur_base * ref_price
         cap_notional = max(0.0, orig_notional - cur_notional)
-        lev = max(float(self.leverage or pos.leverage or 1.0), 1e-9)
+        lev = max(float(pos.leverage or self.leverage or 1.0), 1e-9)
         buf = 1.0 + max(0.0, float(settings.MARGIN_BUFFER_PCT)) / 100.0
 
         def _avail(client) -> float:
@@ -4884,18 +4916,18 @@ class ArbEngine:
             return None
         for ex, sym in ((lx, pos.long_symbol), (sx, pos.short_symbol)):
             try:
-                ok = bool(self.clients[ex].set_leverage(sym, self.leverage))
+                ok = bool(self.clients[ex].set_leverage(sym, lev))
             except Exception as exc:  # noqa: BLE001
                 ok = False
-                self._log(f"  ! {ex} 设置 {self.leverage:g}x 杠杆异常：{exc}")
+                self._log(f"  ! {ex} 设置 {lev:g}x 杠杆异常：{exc}")
             if not ok:
-                self._log(f"  ! 分级减仓恢复跳过：{ex} 设置 {self.leverage:g}x 杠杆失败")
+                self._log(f"  ! 分级减仓恢复跳过：{ex} 设置 {lev:g}x 杠杆失败")
                 pos.last_restore_attempt_ts = now
                 return None
 
         pos.last_restore_attempt_ts = now
         self._log(
-            f"→ 分级减仓恢复：{pos.coin} 划转已到账且风险稳定，按 {self.leverage:g}x 恢复原目标"
+            f"→ 分级减仓恢复：{pos.coin} 划转已到账且风险稳定，按 {lev:g}x 恢复原目标"
             f"（每腿可恢复名义 ${budget:.2f}；当前 ${cur_notional:.2f} → 目标~${orig_notional:.2f}，"
             f"币数 {cur_base:g} → 原 {orig_base:g}，可用保证金 多 ${avail_l:.2f}/空 ${avail_s:.2f}）"
         )
@@ -5004,7 +5036,7 @@ class ArbEngine:
             self._restore_log.pop(k, None)
         self._log(
             f"  ✓ 分级减仓恢复完成：{pos.coin} 多 {new_base_l:g}/空 {new_base_s:g} 币，"
-            f"每腿名义≈${pos.notional_usd:.2f}（{self.leverage:g}x 保证金≈${pos.notional_usd / lev:.2f}/边），"
+            f"每腿名义≈${pos.notional_usd:.2f}（{lev:g}x 保证金≈${pos.notional_usd / lev:.2f}/边），"
             f"加权入场 多 {pos.entry_price_long:.6g}/空 {pos.entry_price_short:.6g}，"
             f"新增入场费≈${add_fee:.4f}；强平基线已重置 多 {pos.init_liq_dist_long_pct:.2f}%/"
             f"空 {pos.init_liq_dist_short_pct:.2f}%"
