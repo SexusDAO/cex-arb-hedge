@@ -733,6 +733,54 @@ TRANSFER_FEE_USDT_BINANCE_ARBITRUM=0.2
 - **主要告警事件**：启动对账失败、单腿/裸仓停机、下单结果不明停机、紧急风控平仓、分级减仓/部分裸仓、
   划转状态不明/终态失败、恢复完成/失败/裸仓、持仓巡检 `HALT` 与数据过期自动暂停等
 
+## QQ 群通知与 /pause 命令（QQ 官方机器人 + `qq_bridge.py`）
+
+引擎只把通知写成本地 JSON 到 `data/qq_bridge/outbox/`，由独立常驻进程 `qq_bridge.py` 负责 QQ Access Token、WebSocket 网关、
+发送/重试/死信与命令转发；两者通过 `data/qq_bridge/engine_state.json`（引擎写 pause/gather/战报 key）与
+`bridge_state.json`（桥接写群/管理员绑定、msg_seq、已发记录）协作。引擎侧通知为可选注入，未配置 `QQ_APP_ID/QQ_APP_SECRET`
+时完全关闭，不影响离线自检。
+
+**接入步骤**
+1. 在 `.env` 填 `QQ_APP_ID` / `QQ_APP_SECRET`（只填本地 `.env`，不要发聊天或提交）；
+2. 群主把机器人拉进目标群；手机 QQ 里打开该群 → 群机器人/套利哨兵资料页 → 开启「允许机器人主动在群聊内发言/主动推送」
+   （QQ 平台默认关闭群主动消息，不开会返回 `40034105 主动消息无权限`，此时只有 @ 命令的被动回复可用）；
+3. 启动桥接常驻进程：`python qq_bridge.py`（`--check` 只看非敏感配置/状态；`--once` 泵送一轮后退出）；
+4. 群内 @套利哨兵 发 `/bind` 绑定目标群与首个管理员（或提前在 `.env` 填 `QQ_GROUP_OPENID` / `QQ_ADMIN_MEMBER_OPENIDS`）；
+5. 重启引擎（`python engine.py`）即接入通知；`SANDBOX=true` 模拟盘默认不推 QQ（`QQ_BRIDGE_SANDBOX_NOTIFY=true` 可开）。
+
+**触发场景**
+- 双腿开仓成功 **延迟 60 秒**（`QQ_SEND_DELAY_S`）：交易所、币种、模式、名义/成交价与价差、资金费率与下次结算、每小时资费预估、
+  预期净收益与年化、已实现磨损（开仓手续费+滑点）、剩余本金（两所各自权益=可用+保证金+浮动 与合计）；
+- 双腿平仓成功 **延迟 60 秒**：平仓价与价差变化、已实现净盈亏（含持有分钟与名义占比）、构成（价差+资费−手续费）、
+  已实现磨损（开仓费+平仓费+实际滑点）、剩余本金、平仓原因；
+- 开仓失败 **即时**：单腿成交/两腿均未成交/UNCERTAIN/NAKED、两腿成交金额、原因、处置建议、冷却时间；预检拒绝只记审计不推；
+- 平仓失败/残余仓位 **即时**（CRITICAL）；
+- 既有 `_notify` 告警同步转发到 QQ（独立于 webhook 通道，未配置 webhook 也照发）；
+- **8h 战报**（按 `QQ_REPORT_HOURS=8,16,24`、北京时间 `QQ_REPORT_TZ_OFFSET_H=8`，到点后首拍发出）：
+  已实现（本地审计账本按资费/价差分开：笔数与净额）与浮动（交易所标记价/已计提资金费）**分开展示**；
+  剩余本金（各所权益+合计）与上次战报权益对账；资金费流水优先交易所真实流水、不可用回退本地结算并标注；
+  开仓/平仓失败复盘计数与 Top3 原因；当前引擎状态。重启/离线后只补最近一个窗口并提示跳过数量，同窗口不重复。
+
+**群命令（@机器人 后发送；仅绑定管理员可执行操作类）**
+- `/help` 帮助；`/bind` 首次绑定管理员与目标群；`/status` 引擎/持仓/本金/划转状态；
+  `/report` 立即生成最近一个完整 8h 战报；
+  `/gather` 空仓时把各非币安所可用 USDT 归拢到币安（复用 FundingRouter：Polygon 优先、暂停回退 Arbitrum、in-flight 落盘、
+  ambiguous 不重试只告警）；`/resume` 恢复交易（要求空仓且无进行中划转）；
+- `/pause`：停止新开仓/轮换 → 逐仓平掉全部持仓 → 核验账本与各所 `open_positions()` 均为空 → 归拢各所可用 USDT 到币安 →
+  播报每笔结果与到账净额 → **保持暂停**直到管理员 `/resume`。状态持久化在 `engine_state.json`，引擎重启续跑；平仓未完成下拍重试；
+  核验发现残余仓位/查询失败时不发起归拢并只告警一次；归拢失败/结果不明不会自动重试。
+
+**配置（`.env.example` 有完整说明）**：`QQ_ENABLED` `QQ_APP_ID` `QQ_APP_SECRET` `QQ_GROUP_OPENID` `QQ_ADMIN_MEMBER_OPENIDS`
+`QQ_SEND_DELAY_S=60` `QQ_REPORT_HOURS=8,16,24` `QQ_REPORT_TZ_OFFSET_H=8` `QQ_HEARTBEAT_STALE_S=180` `QQ_PROACTIVE_QPM=25`
+`QQ_BRIDGE_SANDBOX_NOTIFY=false` `QQ_USE_PROXY=false`。
+
+**桥接发送策略**：到点才发；有 `reply_to` 时优先被动回复（同 msg_id 最多 5 次，超限/失效自动改主动）；
+主动消息按 `QQ_PROACTIVE_QPM` 限速；永久错误（40034105/40034101/40054007/40054010 等）进 `dead/` 不重试；
+瞬时错误指数退避最多 6 次后进 `dead/`；频控（40034100）延后 20s；同 `msg_id` 事件去重；
+系统消息（引擎离线/恢复、战报缺失）只在状态变化时各发一次，发送失败退避 5 分钟；桥接不包含任何下单/提现代码路径。
+
+**测试**：`PYTHONUTF8=1 python test_qq_bridge.py`（91 项：消息格式、引擎钩子、8h 战报、命令与 /pause 全流程、桥接发送/死信/频控/心跳/QQApi）。
+
 ## 模拟盘联调（先模拟、后实盘）
 
 五家客户端都支持模拟盘：`SANDBOX=true` 时引擎实时客户端改连各所模拟盘；

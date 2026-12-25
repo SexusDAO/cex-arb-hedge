@@ -50,6 +50,9 @@ from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_H
                               entry_settlement_guard, profit_leg_ttf_guard,
                               reconcile_positions_runtime, reconcile_state_on_startup,
                               settlement_guard_until)
+from core.qq_notify import (MODE_TXT, QQNotifier, build_close_message, build_fail_message,
+                            build_open_message, count_boundaries_between, fmt_ts, format_report,
+                            report_window)
 from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_usd,
                          funding_carry_gone, funding_forward_net_pct, funding_hourly_usd,
                          horizon_yield_pct, leg_spread_pct, next_funding_income_usd,
@@ -147,6 +150,7 @@ class ArbEngine:
         funding_history: FundingHistoryProvider | None = None,
         basis_service: BasisHistoryService | None = None,
         heartbeat_path: str | Path | None = None,
+        qq: QQNotifier | None = None,
     ) -> None:
         self.listener = listener
         self.executor = executor
@@ -213,6 +217,11 @@ class ArbEngine:
         # 模拟盘可交易性过滤缓存：(exchange, symbol) -> (是否可交易, 过期时间, 是否确定性, 原因)
         self._sandbox_tradability_cache: dict[tuple[str, str], tuple[bool, float, bool, str]] = {}
         self._sandbox_filter_sig: Any = None
+        # QQ 群通知（默认 None=完全不参与；main 显式注入并写 outbox，由 qq_bridge.py 发送）
+        self.qq = qq
+        self._qq_paused = bool((qq.load_state() if qq is not None else {}).get("paused"))
+        self._qq_last_block_reason = ""
+        self._qq_engine_started_ts = self._now()
 
     # ------------------------------------------------------------------ 日志
     def _log(self, msg: str = "") -> None:
@@ -243,9 +252,24 @@ class ArbEngine:
     def _notify(self, text: str, *, key: str = "", level: str = "WARN", force: bool = False) -> bool:
         """单向异步入队告警；未配置/异常时静默返回 False，不影响交易与风控。"""
         try:
-            return bool(self.alerts.notify(text, key=key, level=level, force=force))
+            ok = bool(self.alerts.notify(text, key=key, level=level, force=force))
         except Exception:  # noqa: BLE001
-            return False
+            ok = False
+        # QQ 独立于 webhook 通道：未配置 webhook 时也照常转发（去重由 QQNotifier 按 dedup_key 判定）
+        if self.qq is not None:
+            self._qq_push(text, kind="alert", level=level, delay_s=0.0, dedup_key=key, force=force)
+        return ok
+
+    def _qq_push(self, text: str, *, kind: str, level: str = "INFO", delay_s: float = 0.0,
+                 reply_to: str = "", dedup_key: str = "", force: bool = False) -> None:
+        """写 QQ outbox（异常全部吞掉，绝不影响交易）。"""
+        if self.qq is None:
+            return
+        try:
+            self.qq.push(text, kind=kind, level=level, delay_s=delay_s, reply_to=reply_to,
+                         dedup_key=dedup_key, force=force, now=self._now())
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ 通知入队失败（已忽略）：{exc}")
 
     # ------------------------------------------------------------------ 心跳 / 仓位维护
     def _heartbeat_write(self, *, running: bool = True, mode: str = "cycle",
@@ -2108,6 +2132,7 @@ class ArbEngine:
     def run_once(self) -> dict:
         now = self._now()
         self._begin_run(now)
+        self._qq_tick(now)
         if self.store.halted:
             self._process_transfers(now)
             self._log(f"[已停机] {self.store.halt_reason or '需人工处理'}（排查后加 --clear-halt 恢复）")
@@ -2219,6 +2244,13 @@ class ArbEngine:
                 if not actions:
                     actions = [Action("NONE", reason="维护模式：跳过新开仓，仅维护现有持仓")]
                 self._log(f"维护模式：跳过 {len(skipped_opens)} 个新开仓动作（只维护现有持仓，不开新仓）")
+        if self._qq_paused:
+            skipped_qq = [a for a in actions if a.type in ("OPEN", "ROTATE")]
+            if skipped_qq:
+                actions = [a for a in actions if a.type not in ("OPEN", "ROTATE")]
+                if not actions:
+                    actions = [Action("NONE", reason="QQ /pause 暂停中：不开新仓/不轮换，仅维护与平仓")]
+                self._log(f"QQ /pause 暂停中：跳过 {len(skipped_qq)} 个新开仓/轮换动作（只维护与平仓）")
         self._audit_decisions(actions, positions, now)
 
         # ---------- 4. 执行 ----------
@@ -3867,6 +3899,7 @@ class ArbEngine:
                 "run_id": self._run_id,
             }
             self._audit_trade("OPEN", open_data, trade_id=pos.id, event_id=f"open-{pos.id}")
+            self._qq_open_notice(pos, cand, open_data, now)
             self._audit_event("CASHFLOW_FORECAST", {
                 "position_id": pos.id, "coin": pos.coin, "source": "open",
                 "forecast": init_forecast,
@@ -3938,6 +3971,9 @@ class ArbEngine:
                 "detail": report.detail, "notional_usd": notional,
                 "candidate": self._audit_opp(cand),
             })
+            self._qq_open_fail_notice(
+                cand, report, mode, notional, now, title="开仓结果不明（UNCERTAIN）",
+                action="引擎已停机：禁止自动重试；请到两个交易所核对实际持仓/挂单，人工处理后 --clear-halt 恢复")
             return report
 
         if report.state == NAKED:
@@ -3950,6 +3986,9 @@ class ArbEngine:
                 "detail": report.detail, "notional_usd": notional,
                 "candidate": self._audit_opp(cand),
             })
+            self._qq_open_fail_notice(
+                cand, report, mode, notional, now, title="开仓出现裸仓（单腿成交）",
+                action="引擎已停机：请人工核对并处理残余单腿仓位后 --clear-halt 恢复")
             return report
 
         self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
@@ -3964,6 +4003,10 @@ class ArbEngine:
             "cooldown_min": float(settings.OPEN_FAIL_COOLDOWN_MIN),
             "retry_not_before_ts": retry_not_before,
         })
+        self._qq_open_fail_notice(
+            cand, report, mode, notional, now, title="开仓失败",
+            action="已回滚/无持仓，空仓继续扫描下一个机会",
+            cooldown_min=float(settings.OPEN_FAIL_COOLDOWN_MIN))
         return report
 
     # ------------------------------------------------------------------ 平仓
@@ -4006,6 +4049,9 @@ class ArbEngine:
                 "long": self._order_dict(report.long_close),
                 "short": self._order_dict(report.short_close),
             }, trade_id=pos.id)
+            self._qq_close_fail_notice(
+                pos, reason, report, now, title="平仓未完成（有残余仓位）",
+                action="引擎已停机：请人工核对并处理残余仓位后 --clear-halt 恢复")
         else:
             self._log(f"  ✗ 平仓未执行（{report.state}）：{report.detail}")
             self._audit_event("CLOSE_FAILED", {
@@ -4013,6 +4059,9 @@ class ArbEngine:
                 "state": report.state, "detail": report.detail,
                 "residual_long": report.residual_long, "residual_short": report.residual_short,
             }, trade_id=pos.id)
+            self._qq_close_fail_notice(
+                pos, reason, report, now, title="平仓失败",
+                action="持仓仍在，未平掉；将按常规流程继续尝试平仓/等待下次机会")
         return report
 
     def _realize(self, pos: Position, report: CloseReport, now: float, reason: str) -> None:
@@ -4245,6 +4294,7 @@ class ArbEngine:
             },
         })
         self._audit_trade("CLOSE", ledger_close, trade_id=pos.id, event_id=f"close-{pos.id}")
+        self._qq_close_notice(pos, ledger_close, now, slippage_attr.get("actual_slippage_usd"))
         self._log(
             f"  $ 已实现（预估）{pos.coin}：基差/价差 {price_pnl:+.4f} + 资费 {pos.funding_est_usd:+.4f} "
             f"− 手续费 {fee_total:.4f} = {total:+.4f} USD | 持有 {(now - pos.entry_ts) / 60.0:.1f} 分钟"
@@ -5374,6 +5424,703 @@ class ArbEngine:
             f"（资费 {self.store.funding_usd:+.4f}）{extra}"
         )
 
+    # ------------------------------------------------------------------ QQ 群通知 / 命令 / 8h 战报 / pause
+    QQ_PAUSE_REASON = "QQ /pause 人工暂停"
+
+    def _qq_tz(self) -> float:
+        return float(getattr(settings, "QQ_REPORT_TZ_OFFSET_H", 8.0))
+
+    def _qq_send_delay(self) -> float:
+        return max(0.0, float(getattr(settings, "QQ_SEND_DELAY_S", 60.0)))
+
+    def _qq_capital(self, exchanges: list[str] | None = None) -> dict:
+        """按交易所估算期货账户权益 = 可用 + 保证金 + 浮动（只读；查询失败标记 ok=False）。"""
+        names: list[str] = []
+        for e in (exchanges if exchanges is not None else list(self.clients.keys())):
+            ex = str(e).lower()
+            if ex and ex not in names:
+                names.append(ex)
+        by: dict[str, dict] = {}
+        total = 0.0
+        for ex in names:
+            bad = {"ok": False, "available": 0.0, "margin": 0.0, "unrealized": 0.0, "equity": 0.0}
+            client = self.clients.get(ex)
+            if client is None:
+                by[ex] = dict(bad)
+                continue
+            try:
+                avail = float(client.available_usd() or 0.0)
+            except Exception:  # noqa: BLE001
+                by[ex] = dict(bad)
+                continue
+            margin = 0.0
+            unreal = 0.0
+            try:
+                for sym, qty in (client.open_positions() or {}).items():
+                    if abs(float(qty)) < 1e-12:
+                        continue
+                    risk = client.position_risk(sym)
+                    if risk is None:
+                        continue
+                    margin += float(risk.margin_usd or 0.0)
+                    mark = float(risk.mark_price or 0.0)
+                    if mark <= 0:
+                        continue
+                    for pos in self.store.positions:
+                        if pos.status != "OPEN":
+                            continue
+                        if pos.long_exchange == ex and pos.long_symbol == sym:
+                            unreal += (mark - pos.entry_price_long) * (pos.qty_long_base or 0.0)
+                        if pos.short_exchange == ex and pos.short_symbol == sym:
+                            unreal += (pos.entry_price_short - mark) * (pos.qty_short_base or 0.0)
+            except Exception:  # noqa: BLE001
+                pass
+            equity = avail + margin + unreal
+            by[ex] = {"ok": True, "available": round(avail, 4), "margin": round(margin, 4),
+                      "unrealized": round(unreal, 4), "equity": round(equity, 4)}
+            total += equity
+        return {"by_exchange": by, "total": round(total, 4)}
+
+    def _qq_open_notice(self, pos: Position, cand: Opportunity, open_data: dict, now: float) -> None:
+        if self.qq is None:
+            return
+        try:
+            lx, sx = pos.long_exchange, pos.short_exchange
+            notional = float(pos.notional_usd or 0.0)
+            fee = float(pos.entry_fee_usd or 0.0)
+            slip_usd = notional * float(open_data.get("entry_slippage_pct") or 0.0) / 100.0
+            text = build_open_message({
+                "coin": pos.coin, "mode": pos.mode, "position_id": pos.id,
+                "long_exchange": lx, "short_exchange": sx, "notional_usd": notional,
+                "qty_long_base": pos.qty_long_base, "qty_short_base": pos.qty_short_base,
+                "leverage": pos.leverage,
+                "entry_price_long": open_data.get("entry_price_long"),
+                "entry_price_short": open_data.get("entry_price_short"),
+                "entry_price_gap_pct": open_data.get("entry_price_gap_pct"),
+                "long_rate_8h_pct": cand.long.rate_8h_pct,
+                "short_rate_8h_pct": cand.short.rate_8h_pct,
+                "funding_gap_8h_pct": cand.gap_8h_pct, "entry_apr_pct": cand.apr_pct,
+                "long_next_ts": pos.next_funding_long_ts,
+                "short_next_ts": pos.next_funding_short_ts,
+                "funding_hourly_usd": pos.funding_hourly_usd,
+                "expected_net_pct": pos.entry_expected_net_pct,
+                "expected_annualized_pct": open_data.get("expected_annualized_net_pct"),
+                "entry_fee_usd": fee, "entry_slippage_usd": slip_usd,
+                "entry_cost_usd": fee + slip_usd,
+                "entry_cost_pct": open_data.get("entry_cost_pct"),
+                "capital": self._qq_capital([lx, sx]), "opened_at": now,
+                "state": self._runtime_state(), "tz_offset_h": self._qq_tz(),
+            })
+            self._qq_push(text, kind="open", delay_s=self._qq_send_delay(),
+                          dedup_key=f"open-{pos.id}")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ 开仓通知生成失败（已忽略）：{exc}")
+
+    def _qq_close_notice(self, pos: Position, ledger_close: dict, now: float,
+                         slippage_usd: float | None) -> None:
+        if self.qq is None:
+            return
+        try:
+            p = dict(ledger_close)
+            entry_fee = float(p.get("entry_fee_usd") or 0.0)
+            exit_fee = float(p.get("exit_fee_usd") or 0.0)
+            wear = entry_fee + exit_fee + (float(slippage_usd) if slippage_usd is not None else 0.0)
+            p.update({
+                "position_id": pos.id,
+                "actual_slippage_usd": slippage_usd,
+                "wear_usd": wear,
+                "capital": self._qq_capital([pos.long_exchange, pos.short_exchange]),
+                "tz_offset_h": self._qq_tz(),
+            })
+            text = build_close_message(p)
+            self._qq_push(text, kind="close", delay_s=self._qq_send_delay(),
+                          dedup_key=f"close-{pos.id}")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ 平仓通知生成失败（已忽略）：{exc}")
+
+    def _qq_open_fail_notice(self, cand: Opportunity, report: ScaleInReport, mode: str,
+                             notional: float, now: float, *, title: str, action: str = "",
+                             cooldown_min: float = 0.0) -> None:
+        if self.qq is None:
+            return
+        try:
+            lx, sx = cand.long.exchange.lower(), cand.short.exchange.lower()
+            filled_l = float(getattr(report, "filled_notional_long_usd", 0.0) or 0.0)
+            filled_s = float(getattr(report, "filled_notional_short_usd", 0.0) or 0.0)
+            if filled_l <= 0 and getattr(report, "filled_qty_base_long", 0):
+                filled_l = float(report.filled_qty_base_long) * float(cand.long.price or 0.0)
+            if filled_s <= 0 and getattr(report, "filled_qty_base_short", 0):
+                filled_s = float(report.filled_qty_base_short) * float(cand.short.price or 0.0)
+            text = build_fail_message({
+                "title": title, "coin": cand.coin, "mode": mode,
+                "long_exchange": lx, "short_exchange": sx, "notional_usd": notional,
+                "state": report.state, "detail": report.detail,
+                "filled_long_usd": filled_l, "filled_short_usd": filled_s,
+                "action": action, "cooldown_min": cooldown_min, "ts": now,
+                "engine_state": self._runtime_state(), "tz_offset_h": self._qq_tz(),
+            })
+            self._qq_push(text, kind="open_fail",
+                          level="CRITICAL" if report.state in (UNCERTAIN, NAKED) else "WARN",
+                          delay_s=0.0, dedup_key=f"open-fail-{cand.coin}-{int(now)}")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ 开仓失败通知生成失败（已忽略）：{exc}")
+
+    def _qq_close_fail_notice(self, pos: Position, reason: str, report: CloseReport,
+                              now: float, *, title: str, action: str = "") -> None:
+        if self.qq is None:
+            return
+        try:
+            text = build_fail_message({
+                "title": title, "coin": pos.coin, "mode": pos.mode,
+                "long_exchange": pos.long_exchange, "short_exchange": pos.short_exchange,
+                "notional_usd": float(pos.notional_usd or 0.0), "state": report.state,
+                "detail": f"原因：{reason}；{report.detail}", "filled_long_usd": 0.0,
+                "filled_short_usd": 0.0, "action": action, "ts": now,
+                "position_id": pos.id, "engine_state": self._runtime_state(),
+                "tz_offset_h": self._qq_tz(),
+            })
+            self._qq_push(text, kind="close_fail", level="CRITICAL", delay_s=0.0,
+                          dedup_key=f"close-fail-{pos.id}-{int(now) // 300}")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ 平仓失败通知生成失败（已忽略）：{exc}")
+
+    def _qq_help_text(self) -> str:
+        tz = self._qq_tz()
+        return ("🤖 套利哨兵命令（@机器人 后发送）：\n"
+                "/help 查看本帮助\n"
+                "/status 引擎/持仓/本金/划转状态\n"
+                "/report 立即生成最近一个 8h 战报\n"
+                "/pause 暂停交易：自动平掉全部持仓并把各所 USDT 归拢到币安\n"
+                "/gather 空仓时把各所 USDT 归拢到币安（不改变暂停状态）\n"
+                "/resume 恢复交易（需空仓且归拢结束）\n"
+                f"每 {','.join(str(h) for h in settings.qq_report_hours())} 点（UTC+{tz:g}）自动战报；"
+                "开/平仓成功 1 分钟后提醒；开仓失败即时播报。")
+
+    # ---- 周期入口：run_once 开头与 run_forever 每拍调用 ----
+    def _qq_tick(self, now: float | None = None) -> None:
+        if self.qq is None:
+            return
+        now = self._now() if now is None else float(now)
+        try:
+            self._qq_pump_commands(now)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ 命令处理异常（已忽略）：{exc}")
+        try:
+            self._qq_pause_step(now)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ pause 流程异常（下拍重试）：{exc}")
+        try:
+            self._qq_maybe_report(now)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"  ! QQ 战报生成异常（已忽略）：{exc}")
+
+    def _qq_pump_commands(self, now: float) -> None:
+        qq = self.qq
+        if qq is None:
+            return
+        for cmd in qq.pop_commands():
+            cid = str(cmd.get("id") or "")
+            st = qq.load_state()
+            if cid and cid in (st.get("cmd_done_ids") or []):
+                qq.finish_command(cmd)
+                continue
+            name = str(cmd.get("cmd") or "").strip().lower()
+            msg_id = str(cmd.get("msg_id") or "")
+            sender = str(cmd.get("member_openid") or "")
+            self._audit_event("QQ_COMMAND", {"id": cid, "cmd": name, "member_openid": sender,
+                                             "group_openid": str(cmd.get("group_openid") or "")})
+            self._log(f"QQ 命令 /{name}（成员 {sender[:10]}…）")
+            try:
+                if name == "pause":
+                    text = self._qq_cmd_pause(now, cmd)
+                elif name == "resume":
+                    text = self._qq_cmd_resume(now)
+                elif name == "status":
+                    text = self._qq_cmd_status(now)
+                elif name == "gather":
+                    text = self._qq_cmd_gather(now)
+                elif name == "report":
+                    text = self._qq_cmd_report(now)
+                elif name == "help":
+                    text = self._qq_help_text()
+                else:
+                    text = f"未知命令 /{name}；发送 /help 查看可用命令"
+            except Exception as exc:  # noqa: BLE001
+                text = f"命令 /{name} 执行异常：{type(exc).__name__}: {str(exc)[:160]}"
+                self._log(f"  ! QQ 命令 /{name} 异常：{exc}")
+            if text:
+                self._qq_push(text, kind="command_reply", delay_s=0.0, reply_to=msg_id,
+                              dedup_key=f"cmd-{cid}")
+            qq.finish_command(cmd, done_id=cid)
+
+    def _qq_cmd_pause(self, now: float, cmd: dict) -> str:
+        qq = self.qq
+        if qq is None:
+            return ""
+        if self.store.halted:
+            return (f"引擎已停机（{self.store.halt_reason or '需人工处理'}），无法执行 /pause；"
+                    f"请先人工排查后用 --clear-halt 恢复")
+        if self._qq_paused:
+            pos = [p.coin for p in self.store.positions if p.status == "OPEN"]
+            g = qq.load_state().get("gather") or {}
+            tail = (f"，仍有持仓 {','.join(pos)} 正在平仓" if pos
+                    else ("，资金归拢进行中" if g.get("active") else "，无持仓"))
+            return f"已处于暂停状态（/pause）{tail}；恢复交易请发 /resume"
+        self._qq_paused = True
+        qq.update_state(paused=True, paused_at=now, paused_by=str(cmd.get("member_openid") or ""),
+                        paused_reason=self.QQ_PAUSE_REASON, gather={}, pause_warned={})
+        self._audit_event("QQ_PAUSE", {
+            "paused_at": now, "by": str(cmd.get("member_openid") or ""),
+            "positions": [{"id": p.id, "coin": p.coin} for p in self.store.positions],
+        })
+        self._log("QQ /pause：已暂停新开仓/轮换，开始自动平仓并归拢资金到币安")
+        pos_csv = ",".join(p.coin for p in self.store.positions if p.status == "OPEN")
+        head = ("⏸ 已收到 /pause：停止开新仓与轮换；"
+                + (f"开始平仓 {pos_csv}，随后把各所 USDT 归拢到币安。" if pos_csv
+                   else "当前无持仓，直接把各所 USDT 归拢到币安。")
+                + "过程会在群里继续播报。")
+        return head
+
+    def _qq_cmd_resume(self, now: float) -> str:
+        qq = self.qq
+        if qq is None:
+            return ""
+        if not self._qq_paused:
+            return "当前未处于暂停状态。"
+        if self.store.halted:
+            return (f"引擎已停机（{self.store.halt_reason or '需人工处理'}），不能 /resume；"
+                    f"请人工排查后 --clear-halt 恢复")
+        pos = [p.coin for p in self.store.positions if p.status == "OPEN"]
+        if pos:
+            return f"仍有持仓 {','.join(pos)} 未平完，暂不能恢复交易；请等待平仓播报。"
+        active = [t for t in self.store.transfers if t.get("state") in TRANSFER_ACTIVE_STATES]
+        if active:
+            return f"资金归拢仍有 {len(active)} 笔进行中，暂不能恢复；完成后会播报，再发 /resume。"
+        self._qq_paused = False
+        qq.update_state(paused=False, resumed_at=now, gather={}, pause_warned={})
+        self._audit_event("QQ_RESUME", {"resumed_at": now})
+        self._log("QQ /resume：解除暂停，恢复正常交易")
+        return "▶ 已恢复交易：解除暂停，恢复正常扫描/开仓。"
+
+    def _qq_cmd_status(self, now: float) -> str:
+        state = self._runtime_state()
+        lines = [f"📡 套利哨兵状态｜{fmt_ts(now, self._qq_tz())}（北京时间）",
+                 f"引擎：{rs.describe(state)}"
+                 + (f"｜已停机 {self.store.halt_reason or ''}" if self.store.halted else "")
+                 + ("｜已 /pause 暂停" if self._qq_paused else "")
+                 + ("｜维护模式" if self.maintain_only else ""),
+                 f"持仓 {len(self.store.positions)}/{self.policy.max_positions}｜今日开仓 "
+                 f"{self.store.opens_today(now)}/{self.policy.max_opens_per_day}｜已平仓 "
+                 f"{len(self.store.trades)} 笔｜累计已实现 {self.store.realized_usd:+.4f} USDT"
+                 f"（资费 {self.store.funding_usd:+.4f}）"]
+        for p in self.store.positions:
+            lines.append(f"  · {p.coin} {MODE_TXT.get(p.mode, p.mode)} 多 {p.long_exchange} / 空 "
+                         f"{p.short_exchange} 名义 ${float(p.notional_usd or 0.0):.2f} 状态 {p.status}")
+        cap = self._qq_capital()
+        parts = [f"{ex} {float(info.get('equity') or 0.0):.2f}"
+                 for ex, info in cap["by_exchange"].items() if info.get("ok")]
+        bad = [ex for ex, info in cap["by_exchange"].items() if not info.get("ok")]
+        lines.append("本金（期货权益）：" + " | ".join(parts) + f" → 合计 {float(cap.get('total') or 0.0):.2f} USDT"
+                     + (f"（{','.join(bad)} 查询失败）" if bad else ""))
+        active = [t for t in self.store.transfers if t.get("state") in TRANSFER_ACTIVE_STATES]
+        if active:
+            lines.append("划转进行中：" + "；".join(
+                f"{t.get('source_exchange')}→{t.get('dest_exchange')} ${float(t.get('amount_usd') or 0.0):.2f} "
+                f"[{t.get('state')}]" for t in active))
+        return "\n".join(lines)
+
+    def _qq_cmd_gather(self, now: float) -> str:
+        qq = self.qq
+        if qq is None:
+            return ""
+        if self.store.halted:
+            return "引擎已停机，无法发起归拢；请先人工排查。"
+        pos = [p.coin for p in self.store.positions if p.status == "OPEN"]
+        if pos:
+            return f"仍有持仓 {','.join(pos)}，请先 /pause（自动平仓+归拢）或等平仓后再 /gather。"
+        g = qq.load_state().get("gather") or {}
+        if g.get("active"):
+            return "资金归拢已在进行中，完成后会播报。"
+        return self._qq_start_gather(now, reason="QQ /gather") or "没有可归拢的资金。"
+
+    def _qq_cmd_report(self, now: float) -> str:
+        hours = settings.qq_report_hours()
+        start, end, _key = report_window(now, hours, self._qq_tz())
+        data = self._qq_build_report(start, end, now)
+        return format_report(data)
+
+    def _qq_start_gather(self, now: float, *, reason: str) -> str:
+        qq = self.qq
+        if qq is None:
+            return ""
+        min_wd = float(settings.TRANSFER_MIN_WITHDRAW_USDT)
+        nets = settings.transfer_networks()
+        primary = nets[0] if nets else ""
+        task_ids: list[str] = []
+        skipped: list[str] = []
+        active_src = {str(t.get("source_exchange") or "").lower() for t in self.store.transfers
+                      if t.get("state") in TRANSFER_ACTIVE_STATES}
+        for ex in [e for e in self.clients if e.lower() != "binance"]:
+            client = self.clients.get(ex)
+            if client is None:
+                continue
+            if ex in active_src:
+                skipped.append(f"{ex} 已有划转进行中")
+                continue
+            try:
+                avail = float(client.available_usd() or 0.0)
+            except Exception as exc:  # noqa: BLE001
+                skipped.append(f"{ex} 余额查询失败（{type(exc).__name__}）")
+                continue
+            fee_est = float(settings.transfer_fee_for(ex, primary or None))
+            if avail < min_wd or avail <= fee_est + 1e-9:
+                skipped.append(f"{ex} 可用 ${avail:.2f} 不足（最低提现 ${min_wd:g}，手续费≈${fee_est:.2f}）")
+                continue
+            task = self.funding.create_task(
+                position_id="qq-pause", coin="USDT", source_exchange=ex, dest_exchange="binance",
+                amount_usd=avail, now=now, reason=reason)
+            if task.get("state") in (TRANSFER_FAILED, TRANSFER_SKIPPED):
+                skipped.append(f"{ex} 未发起（{task.get('last_error') or task.get('state')}）")
+                continue
+            self.store.transfers.append(task)
+            task_ids.append(str(task.get("id")))
+            try:
+                self.store.save()
+            except Exception:  # noqa: BLE001
+                pass
+        lines: list[str] = []
+        if task_ids:
+            lines.append(f"💸 资金归拢已发起（{reason}）：目标币安（{' → '.join(nets)}，主网络暂停自动回退）")
+            for t in self.store.transfers:
+                if t.get("id") in task_ids:
+                    lines.append(f"  {t.get('source_exchange')}→binance ${float(t.get('amount_usd') or 0.0):.2f}"
+                                 f"（预计净 ${float(t.get('net_est_usd') or 0.0):.2f}，{t.get('network')}，"
+                                 f"手续费≈${float(t.get('fee_est_usd') or 0.0):.2f}）")
+        if skipped:
+            lines.append("未归拢：" + "；".join(skipped))
+        if not task_ids:
+            lines.append("本次没有可归拢的资金（各所均低于最低提现额/手续费，或已有划转进行中）。")
+            qq.update_state(gather={"active": False, "task_ids": [], "started_ts": now, "done_ts": now,
+                                    "reason": reason})
+            return "\n".join(lines)
+        qq.update_state(gather={"active": True, "task_ids": task_ids, "started_ts": now, "done_ts": 0.0,
+                                "reason": reason})
+        self._audit_event("QQ_GATHER_START", {
+            "reason": reason, "task_ids": task_ids,
+            "tasks": [{"id": t.get("id"), "source": t.get("source_exchange"), "amount_usd": t.get("amount_usd"),
+                       "network": t.get("network"), "net_est_usd": t.get("net_est_usd")}
+                      for t in self.store.transfers if t.get("id") in task_ids],
+        })
+        return "\n".join(lines)
+
+    def _qq_warn_once(self, key: str, msg: str, now: float) -> None:
+        qq = self.qq
+        if qq is None:
+            return
+        st = qq.load_state()
+        warned = dict(st.get("pause_warned") or {})
+        if key in warned:
+            return
+        warned[key] = now
+        qq.update_state(pause_warned=warned)
+        self._qq_push(msg, kind="pause", level="WARN", delay_s=0.0, dedup_key=f"qq-warn-{key}", force=True)
+
+    def _qq_pause_step(self, now: float) -> None:
+        """暂停流程：先平掉全部持仓并核验无持仓，再把各所 USDT 归拢到币安；结果不明立即告警不重试。"""
+        qq = self.qq
+        if qq is None or not self._qq_paused or self.store.halted:
+            return
+        for pos in [p for p in list(self.store.positions) if p.status == "OPEN"]:
+            if self.store.halted:
+                return
+            rep = self._close(pos, now, self.QQ_PAUSE_REASON)
+            if not rep.closed:
+                self._log(f"QQ /pause：{pos.coin} 平仓未完成（{rep.state}），下拍继续尝试")
+                return
+        try:
+            self.store.save()
+        except Exception:  # noqa: BLE001
+            pass
+        if [p for p in self.store.positions if p.status == "OPEN"]:
+            return
+        open_ex: list[str] = []
+        for ex, client in self.clients.items():
+            try:
+                op = client.open_positions() or {}
+            except Exception:  # noqa: BLE001
+                open_ex.append(f"{ex} 查询失败")
+                continue
+            for sym, qty in op.items():
+                if abs(float(qty)) > 1e-12:
+                    open_ex.append(f"{ex} {sym} {float(qty):g}")
+        if open_ex:
+            self._qq_warn_once("pause-open-check",
+                               "QQ /pause：账本已空仓，但交易所仍有持仓/查询失败（" + "，".join(open_ex[:5])
+                               + "）；为安全不发起归拢，下拍重试，请人工核对", now)
+            return
+        g = qq.load_state().get("gather") or {}
+        if not g.get("active"):
+            if g.get("done_ts"):
+                return
+            text = self._qq_start_gather(now, reason=self.QQ_PAUSE_REASON)
+            if text:
+                self._qq_push(text, kind="pause", delay_s=0.0)
+            g = qq.load_state().get("gather") or {}
+            if not g.get("active"):
+                return
+        self._process_transfers(now)
+        task_ids = list(g.get("task_ids") or [])
+        tasks = [t for t in self.store.transfers if t.get("id") in task_ids]
+        if any(t.get("state") in TRANSFER_ACTIVE_STATES for t in tasks):
+            return
+        lines = ["🧾 资金归拢结果（/pause）："]
+        net_total = 0.0
+        bad = False
+        for t in tasks:
+            stt = t.get("state")
+            amt = float(t.get("amount_usd") or 0.0)
+            net = float(t.get("net_amount") or 0.0)
+            ok = stt == TRANSFER_COMPLETED
+            if ok:
+                net_total += net
+            else:
+                bad = True
+            lines.append(f"  {t.get('source_exchange')}→binance ${amt:.2f}：{stt}"
+                         + (f"，到账净 ${net:.2f}（{t.get('network')}，费 ${float(t.get('fee_usd') or 0.0):.2f}）"
+                            if ok else
+                            f"｜{t.get('last_error') or '未完成'}"
+                            + ("｜结果不明，禁止自动重试，请人工核对" if t.get("ambiguous") else "")))
+        cap = self._qq_capital()
+        parts = [f"{ex} {float(info.get('equity') or 0.0):.2f}"
+                 for ex, info in cap["by_exchange"].items() if info.get("ok")]
+        lines.append("当前本金（期货权益）：" + " | ".join(parts)
+                     + f" → 合计 {float(cap.get('total') or 0.0):.2f} USDT；归拢到账净额 ${net_total:.2f}")
+        lines.append("⏸ 引擎保持暂停（不开新仓）；核对后可发 /resume 恢复交易。")
+        if bad:
+            lines.append("⚠ 有归拢未完成/结果不明，请按 /status 与交易所记录人工核对。")
+        qq.update_state(gather={**g, "active": False, "done_ts": now, "net_total": round(net_total, 4),
+                                "result": [{"id": t.get("id"), "state": t.get("state")} for t in tasks]})
+        self._qq_push("\n".join(lines), kind="pause", delay_s=0.0, dedup_key=f"pause-done-{int(g.get('started_ts') or 0)}")
+        self._audit_event("QQ_PAUSE_GATHER_DONE", {
+            "net_total": round(net_total, 4),
+            "tasks": [{"id": t.get("id"), "source": t.get("source_exchange"), "state": t.get("state"),
+                       "amount_usd": t.get("amount_usd"), "net_amount": t.get("net_amount"),
+                       "network": t.get("network"), "ambiguous": bool(t.get("ambiguous"))} for t in tasks],
+        })
+
+    def _qq_maybe_report(self, now: float) -> None:
+        qq = self.qq
+        if qq is None or not getattr(settings, "QQ_ENABLED", True):
+            return
+        hours = settings.qq_report_hours()
+        start, end, key = report_window(now, hours, self._qq_tz())
+        st = qq.load_state()
+        last_key = str(st.get("last_report_key") or "")
+        if last_key == key:
+            return
+        if last_key:
+            missed = count_boundaries_between(last_key, key, hours) - 1
+            if missed > 1:
+                self._qq_push(f"ℹ 引擎离线期间跳过了 {missed} 个战报窗口（{last_key} → {key}），"
+                              f"以下只补发最近一个窗口。", kind="report", delay_s=0.0)
+        data = self._qq_build_report(start, end, now)
+        self._qq_push(format_report(data), kind="report", delay_s=0.0, dedup_key=f"report-{key}")
+        st = qq.load_state()
+        st["last_report_key"] = key
+        st["last_equity"] = {
+            "ts": now, "total": data["capital"].get("total"),
+            "by_exchange": {ex: (info.get("equity") if info.get("ok") else None)
+                            for ex, info in data["capital"].get("by_exchange", {}).items()},
+        }
+        qq.save_state(st)
+        self._audit_event("QQ_REPORT", {
+            "window_key": key, "window_start": start, "window_end": end,
+            "realized_total": data["realized"].get("total"),
+            "funding_count": data["realized"].get("funding_count"),
+            "price_count": data["realized"].get("price_count"),
+            "floating_total": data["floating"].get("price_pnl_total"),
+            "capital_total": data["capital"].get("total"),
+            "equity_delta": (data.get("equity_delta") or {}).get("delta"),
+        })
+
+    def _qq_build_report(self, start: float, end: float, now: float) -> dict:
+        """8h 战报数据：已实现=本地账本（按资费/价差分开）；浮动/本金=交易所实时；资金费流水=交易所。"""
+        # ---- 已实现（平仓终态记录） ----
+        trades: list[dict] = []
+        source_label = "本地账本"
+        tp = Path(self.ledger.trade_path) if self.ledger is not None else None
+        if tp is not None and tp.exists():
+            try:
+                with tp.open("r", encoding="utf-8") as fh:
+                    for raw in fh:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            rec = json.loads(raw)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if rec.get("type") != "CLOSE":
+                            continue
+                        d = rec.get("data") or {}
+                        ct = float(d.get("closed_at") or rec.get("ts") or 0.0)
+                        if start <= ct < end:
+                            trades.append(d)
+            except Exception:  # noqa: BLE001
+                trades = []
+        elif self.ledger is None:
+            source_label = "本地状态文件"
+            for t in self.store.trades:
+                ct = float(t.get("closed_at") or 0.0)
+                if start <= ct < end:
+                    trades.append(t)
+        rz = {"total": 0.0, "funding_count": 0, "funding_net": 0.0, "price_count": 0,
+              "price_net": 0.0, "price_pnl": 0.0, "funding_pnl": 0.0, "fee": 0.0,
+              "source_label": source_label}
+        for d in trades:
+            total = float(d.get("final_net_usd", d.get("total_est_usd", 0.0)) or 0.0)
+            mode = str(d.get("mode") or "funding")
+            rz["total"] += total
+            rz["price_pnl"] += float(d.get("price_pnl_usd") or 0.0)
+            rz["fee"] += float(d.get("fee_usd") or 0.0)
+            rz["funding_pnl"] += float(d.get("funding_used_in_total_usd",
+                                             d.get("funding_est_usd", 0.0)) or 0.0)
+            if mode == "price":
+                rz["price_count"] += 1
+                rz["price_net"] += total
+            else:
+                rz["funding_count"] += 1
+                rz["funding_net"] += total
+        # ---- 浮动（交易所实时标记价） ----
+        def _mark(ex: str, sym: str, fallback: float) -> float:
+            client = self.clients.get(ex)
+            if client is None:
+                return fallback
+            try:
+                risk = client.position_risk(sym)
+                if risk is not None and risk.mark_price and float(risk.mark_price) > 0:
+                    return float(risk.mark_price)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ba = client.best_bid_ask(sym)
+                if ba and float(ba[0]) > 0 and float(ba[1]) > 0:
+                    return (float(ba[0]) + float(ba[1])) / 2.0
+            except Exception:  # noqa: BLE001
+                pass
+            return fallback
+        pos_fl: list[dict] = []
+        for pos in self.store.positions:
+            if pos.status != "OPEN":
+                continue
+            ml = _mark(pos.long_exchange, pos.long_symbol, pos.entry_price_long)
+            ms = _mark(pos.short_exchange, pos.short_symbol, pos.entry_price_short)
+            pnl = ((ml - pos.entry_price_long) * (pos.qty_long_base or 0.0)
+                   + (pos.entry_price_short - ms) * (pos.qty_short_base or 0.0))
+            pos_fl.append({"coin": pos.coin, "mode": pos.mode,
+                           "long_exchange": pos.long_exchange, "short_exchange": pos.short_exchange,
+                           "price_pnl": round(pnl, 4),
+                           "funding_accrued": round(float(pos.funding_est_usd or 0.0), 4)})
+        floating = {"count": len(pos_fl), "positions": pos_fl,
+                    "price_pnl_total": round(sum(p["price_pnl"] for p in pos_fl), 4),
+                    "funding_accrued_total": round(sum(p["funding_accrued"] for p in pos_fl), 4)}
+        # ---- 本金（交易所权益） ----
+        all_ex = list(self.clients.keys())
+        for pos in self.store.positions:
+            for ex in (pos.long_exchange, pos.short_exchange):
+                if ex not in all_ex:
+                    all_ex.append(ex)
+        capital = self._qq_capital(all_ex)
+        st = self.qq.load_state() if self.qq is not None else {}
+        prev_eq = st.get("last_equity") or {}
+        delta = None
+        span_h = None
+        if prev_eq.get("total") is not None and prev_eq.get("ts"):
+            delta = round(float(capital.get("total") or 0.0) - float(prev_eq["total"]), 4)
+            span_h = round(max(0.0, (now - float(prev_eq["ts"])) / 3600.0), 2)
+        # ---- 交易所资金费流水（区间内实际到账；拿不到则退回本地结算记录） ----
+        flow_items: list[dict] = []
+        flow_avail = False
+        for pos in self.store.positions:
+            if pos.status != "OPEN":
+                continue
+            for side_cn, side_en, ex, sym in (("多", "long", pos.long_exchange, pos.long_symbol),
+                                              ("空", "short", pos.short_exchange, pos.short_symbol)):
+                client = self.clients.get(ex)
+                hist = None
+                if client is not None:
+                    try:
+                        hist = client.funding_income_history(sym, start, end)
+                    except Exception:  # noqa: BLE001
+                        hist = None
+                if hist is not None:
+                    flow_avail = True
+                    s = sum(float(h.get("income") or 0.0) for h in (hist or [])
+                            if start <= float(h.get("ts") or 0.0) < end)
+                    flow_items.append({"exchange": ex, "symbol": sym, "side": side_cn,
+                                       "usd": round(s, 4)})
+                else:
+                    for ev in (pos.cashflow_settlements or []):
+                        if not isinstance(ev, dict) or ev.get("side") != side_en:
+                            continue
+                        if str(ev.get("exchange") or ex) != ex:
+                            continue
+                        if not (start <= float(ev.get("ts") or 0.0) < end):
+                            continue
+                        v = ev.get("actual_usd") if ev.get("actual_usd") is not None else ev.get("predicted_usd")
+                        if v is None:
+                            continue
+                        flow_items.append({"exchange": ex, "symbol": sym, "side": side_cn + "(本地)",
+                                           "usd": round(float(v), 4)})
+        funding_flow = {"available": bool(flow_avail or flow_items),
+                        "source_label": "交易所流水" if flow_avail else "本地结算记录（交易所流水不可用）",
+                        "items": flow_items, "total": round(sum(i["usd"] for i in flow_items), 4)}
+        # ---- 开仓失败复盘（审计事件计数 + 原因 Top3） ----
+        counts = {"OPEN_FAILED": 0, "OPEN_REJECTED": 0, "OPEN_UNCERTAIN": 0, "OPEN_NAKED": 0,
+                  "CLOSE_FAILED": 0, "CLOSE_NAKED": 0}
+        reasons: dict[str, int] = {}
+        ep = Path(self.ledger.event_path) if self.ledger is not None else None
+        if ep is not None and ep.exists():
+            try:
+                with ep.open("r", encoding="utf-8") as fh:
+                    for raw in fh:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            rec = json.loads(raw)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        etype = str(rec.get("type") or "")
+                        if etype not in counts:
+                            continue
+                        ts = float(rec.get("ts") or 0.0)
+                        if not (start <= ts < end):
+                            continue
+                        counts[etype] += 1
+                        d = rec.get("data") or {}
+                        coin = str(d.get("coin") or "")
+                        why = str(d.get("reason") or d.get("detail") or d.get("state") or "").strip()
+                        key_r = (f"{coin} {why}" if coin else why)[:36]
+                        if key_r:
+                            reasons[key_r] = reasons.get(key_r, 0) + 1
+            except Exception:  # noqa: BLE001
+                pass
+        top = [f"{k} ×{v}" for k, v in sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
+        failures = {"open_failed": counts["OPEN_FAILED"], "open_rejected": counts["OPEN_REJECTED"],
+                    "open_uncertain": counts["OPEN_UNCERTAIN"], "open_naked": counts["OPEN_NAKED"],
+                    "close_failed": counts["CLOSE_FAILED"], "close_naked": counts["CLOSE_NAKED"],
+                    "top_reasons": top}
+        return {
+            "window_start": start, "window_end": end, "tz_offset_h": self._qq_tz(),
+            "realized": rz, "floating": floating, "capital": capital,
+            "equity_delta": {"prev_total": prev_eq.get("total"), "prev_ts": prev_eq.get("ts"),
+                             "delta": delta, "span_h": span_h},
+            "funding_flow": funding_flow, "failures": failures,
+            "state": self._runtime_state(), "paused": bool(self._qq_paused),
+            "generated_ts": now,
+        }
+
     # ------------------------------------------------------------------ 常驻 / 工作流维护
     def run_forever(self, iterations: int | None = None, interval: float | None = None) -> None:
         """常驻循环：异常隔离 + 心跳 + 维护模式。
@@ -5407,6 +6154,10 @@ class ArbEngine:
         self.start_watchdog()
         try:
             while iterations is None or n < iterations or maintain_only:
+                try:
+                    self._qq_tick()
+                except Exception as exc:  # noqa: BLE001
+                    self._log(f"  ! QQ 周期任务异常（已忽略）：{exc}")
                 now_m = time.monotonic()
                 if n == 0 or now_m >= next_cycle:
                     try:
@@ -5643,11 +6394,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"基差模型初始化失败（已禁用，不影响交易）：{exc}")
         basis_service = BasisHistoryService(enabled=False, backfill_enabled=False)
     log_file = None if args.no_log_file else settings.LOG_DIR / f"engine_{clock_sync.local_now():%Y%m%d}.log"
+    qq_notifier = None
+    if settings.qq_configured() and (not settings.SANDBOX or settings.QQ_BRIDGE_SANDBOX_NOTIFY):
+        qq_notifier = QQNotifier(settings.QQ_OUTBOX_DIR, send_delay_s=settings.QQ_SEND_DELAY_S,
+                                 max_chars=settings.QQ_MAX_MESSAGE_CHARS,
+                                 dedup_s=max(30.0, float(settings.ALERT_DEDUP_S)), log_fn=print)
     engine = ArbEngine(listener, executor, clients, store, policy,
                        log_fn=print, log_file=log_file, pages=args.pages,
                        price_history=price_history, ledger=ledger,
                        funding_history=funding_history, basis_service=basis_service,
-                       heartbeat_path=state_path.parent / f"{state_path.stem}_heartbeat.json")
+                       heartbeat_path=state_path.parent / f"{state_path.stem}_heartbeat.json",
+                       qq=qq_notifier)
     engine.maintain_only = bool(args.maintain_only)
     engine.exit_after_iterations = bool(args.exit_after_iterations)
     if args.clear_halt:
@@ -5789,6 +6546,12 @@ def main(argv: list[str] | None = None) -> int:
           f"持仓留痕间隔 {settings.BASIS_LIVE_RECORD_INTERVAL_S:g}s | "
           f"历史目录 {state_path.parent / 'basis_history'} | 综合预期窗口 {engine._basis_expected_horizon()[0]}")
     print(f"状态文件 {store.path} | 间隔 {args.interval:g}s")
+    if qq_notifier is not None:
+        print(f"QQ 通知：已接入 outbox {settings.QQ_OUTBOX_DIR}（由 qq_bridge.py 常驻进程发送；开/平仓提醒延迟 "
+              f"{settings.QQ_SEND_DELAY_S:g}s；战报 {','.join(str(h) for h in settings.qq_report_hours())} 点 UTC+"
+              f"{settings.QQ_REPORT_TZ_OFFSET_H:g}；{'已 /pause 暂停（重启续跑平仓+归拢）' if engine._qq_paused else '未暂停'}）")
+    else:
+        print("QQ 通知：未启用（未配置 QQ_APP_ID/QQ_APP_SECRET，或模拟盘默认不推 QQ）")
     print("=" * 100)
     if store.halted:
         engine._log(f"[已停机] {store.halt_reason} —— 排查后加 --clear-halt 恢复")

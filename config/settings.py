@@ -440,6 +440,44 @@ ALERT_WECOM_WEBHOOK_URL = _s("ALERT_WECOM_WEBHOOK_URL", "")
 ALERT_TIMEOUT_S = _f("ALERT_TIMEOUT_S", 5.0)
 ALERT_DEDUP_S = _f("ALERT_DEDUP_S", 60.0)
 
+# ---------------- QQ 群机器人通知（官方机器人，经 qq_bridge.py 常驻进程收发） ----------------
+# 引擎只写本地 outbox（data/qq_bridge/outbox），qq_bridge.py 负责 token/WebSocket/发消息/命令转发；
+# 两者都未配置 AppID/AppSecret 时全部关闭，不影响交易。
+QQ_ENABLED = _b("QQ_ENABLED", True)                  # 总开关（还需 AppID+AppSecret 才真正启用）
+QQ_APP_ID = _s("QQ_APP_ID", "")
+QQ_APP_SECRET = _s("QQ_APP_SECRET", "")              # 凭据：只由 .env 提供，绝不打印/落盘到其他文件
+QQ_GROUP_OPENID = _s("QQ_GROUP_OPENID", "")          # 目标群 openid（留空则首个 /bind 的群自动绑定）
+QQ_ADMIN_MEMBER_OPENIDS = _list("QQ_ADMIN_MEMBER_OPENIDS", "")  # 允许操作命令的成员 openid（留空则 /bind 绑定首个管理员）
+QQ_API_BASE = _s("QQ_API_BASE", "https://api.bot.qq.com")
+QQ_WS_URL = _s("QQ_WS_URL", "wss://api.bot.qq.com/websocket/")
+QQ_OUTBOX_DIR = Path(_s("QQ_OUTBOX_DIR", str(DATA_DIR / "qq_bridge")))
+QQ_ENGINE_HEARTBEAT = Path(_s("QQ_ENGINE_HEARTBEAT", str(DATA_DIR / "state_heartbeat.json")))
+QQ_SEND_DELAY_S = _f("QQ_SEND_DELAY_S", 60.0)        # 开/平仓成功提醒延迟（秒）
+QQ_REPORT_TZ_OFFSET_H = _f("QQ_REPORT_TZ_OFFSET_H", 8.0)  # 战报时区（北京时间 UTC+8）
+QQ_HEARTBEAT_STALE_S = _f("QQ_HEARTBEAT_STALE_S", 180.0)  # 引擎心跳超过该秒数视为离线并告警
+QQ_PROACTIVE_QPM = _i("QQ_PROACTIVE_QPM", 25)        # 主动消息每分钟上限（官方未认证 30，留余量）
+QQ_MAX_MESSAGE_CHARS = _i("QQ_MAX_MESSAGE_CHARS", 1800)  # 单条消息最大字符数
+QQ_BRIDGE_SANDBOX_NOTIFY = _b("QQ_BRIDGE_SANDBOX_NOTIFY", False)  # 模拟盘是否也推 QQ（默认不推，防演示噪音）
+QQ_USE_PROXY = _b("QQ_USE_PROXY", False)             # QQ API 默认直连（国内），true 时沿用 PROXY_URL
+
+
+def qq_report_hours() -> list[int]:
+    """战报小时（24 小时制，按 QQ_REPORT_TZ_OFFSET_H 时区；24 等价 0 点）。"""
+    out: list[int] = []
+    for item in _list("QQ_REPORT_HOURS", "8,16,24"):
+        try:
+            h = int(float(item)) % 24
+        except ValueError:
+            continue
+        if h not in out:
+            out.append(h)
+    return sorted(out) or [0, 8, 16]
+
+
+def qq_configured() -> bool:
+    """QQ 机器人是否具备启用条件（不暴露 secret 本身）。"""
+    return bool(QQ_ENABLED and QQ_APP_ID and QQ_APP_SECRET)
+
 
 # ---------------- 模拟盘 / 沙盒（SANDBOX=true 时实时客户端改连模拟盘） ----------------
 SANDBOX = _b("SANDBOX", False)
