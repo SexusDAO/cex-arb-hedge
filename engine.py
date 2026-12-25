@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -34,7 +35,8 @@ from core import runtime_state as rs
 from core.alerts import AlertManager
 from core.basis_history import (BasisHistoryProvider, BasisHistoryService, BasisHistoryStore,
                                 format_basis_line)
-from core.cashflow import (format_cashflow_line, record_settlement, simulate_candidate_cashflow,
+from core.cashflow import (apply_actual_income, format_cashflow_line, match_income_record,
+                           record_settlement, schedule_income_sync, simulate_candidate_cashflow,
                            simulate_position_cashflow, summarize_settlements)
 from core.data_quality import (check_contract_specs, check_feed_status, check_funding_freshness,
                                check_quote_freshness, check_quote_meta_present,
@@ -45,7 +47,8 @@ from core.ledger import AuditLedger
 from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_HALT,
                               LEVEL_OK, LEVEL_WARN, entry_funding_timing_guard,
                               entry_settlement_guard, profit_leg_ttf_guard,
-                              reconcile_state_on_startup, settlement_guard_until)
+                              reconcile_positions_runtime, reconcile_state_on_startup,
+                              settlement_guard_until)
 from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_usd,
                          funding_carry_gone, funding_forward_net_pct, funding_hourly_usd,
                          next_funding_income_usd, oneway_fee_pct,
@@ -169,6 +172,14 @@ class ArbEngine:
         self._guard_log: dict[str, tuple[str, float, str]] = {}
         self._guard_stale_cycles = 0
         self._data_stale_paused = False
+        self._last_runtime_reconcile_ts = 0.0
+        self._min_lot_cache: dict[tuple[str, str], float] = {}
+        self._exec_lock = threading.RLock()
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._watchdog_monitor_factory = lambda: HedgeMonitor(self.clients)
+        self.emergency_flag = False
+        self._watchdog_trigger_count = 0
         self._restore_log: dict[str, tuple[str, float]] = {}
         self.alerts = alerts if alerts is not None else AlertManager(log_fn=self._log)
         # 独立审计账本（默认不启用，避免测试/临时实例写盘；main 显式注入开启）
@@ -1753,6 +1764,344 @@ class ArbEngine:
         }
 
     # ------------------------------------------------------------------ 单轮
+    # ------------------------------------------------------------------ 独立 Watchdog 风控线程
+    def _set_emergency_flag(self, value: bool) -> None:
+        val = bool(value)
+        self.emergency_flag = val
+        try:
+            self.store.emergency_flag = val  # 共享状态镜像（不持久化）
+        except Exception:  # noqa: BLE001
+            pass
+
+    def acknowledge_watchdog(self) -> None:
+        """主线程确认已响应 Watchdog 紧急中断，清除标志位（下一轮按冷却/暂停状态恢复）。"""
+        self._set_emergency_flag(False)
+
+    def _watchdog_risk_reason(self, pos: Position, chk: HedgeCheck, now: float) -> str:
+        """Watchdog 专属硬风控判定：单腿/净敞口异常立即全平；强平消耗达阈值且主线程停滞/分级减仓耗尽则全平。"""
+        if not chk.data_ok or chk.actual_long_base is None or chk.actual_short_base is None:
+            return ""
+        ql = float(chk.actual_long_base)
+        qs = float(chk.actual_short_base)
+        gross = (abs(ql) + abs(qs)) / 2.0
+        delta_pct = abs(ql + qs) / gross * 100.0 if gross > 0 else 0.0
+        delta_thr = float(getattr(settings, "HEDGE_DELTA_CLOSE_PCT", 1.0))
+        one_leg = gross > 0 and ((abs(ql) <= 1e-9) != (abs(qs) <= 1e-9))
+        if one_leg or (gross > 0 and delta_pct >= delta_thr):
+            return (f"单腿/净敞口异常：实际多 {ql:+g} 币 / 空 {qs:+g} 币，"
+                    f"净敞口 {delta_pct:.2f}% ≥ {delta_thr:g}%")
+        _, _, max_cons, leg = self._liq_consumed(pos, chk)
+        trigger = float(getattr(settings, "DELEVER_TRIGGER_CONSUMED_PCT", 30.0))
+        if max_cons is None or max_cons < trigger:
+            return ""
+        stale_s = max(0.1, float(getattr(settings, "WATCHDOG_MAIN_STALE_S", 12.0)))
+        main_stale = pos.last_monitor_ts <= 0 or (now - pos.last_monitor_ts) >= stale_s
+        exhausted = ((not bool(getattr(settings, "DELEVER_ENABLED", True)))
+                     or pos.delever_steps >= int(getattr(settings, "DELEVER_MAX_STEPS", 3)))
+        if not (main_stale or exhausted):
+            return ""
+        why = "主线程巡检停滞" if main_stale else "分级减仓已达上限/已关闭"
+        return (f"强平缓冲消耗 {max_cons:.1f}% ≥ {trigger:g}%（{leg}，{why}；"
+                f"初始 多 {pos.init_liq_dist_long_pct:.2f}%/空 {pos.init_liq_dist_short_pct:.2f}%）")
+
+    def watchdog_tick(self, monitor=None, now: float | None = None) -> list[dict]:
+        """执行一次 Watchdog 检查：只做两腿 position_risk/风险判定，触发时绕过常规流程直接市价全平。"""
+        if self.store.halted:
+            return []
+        if not bool(getattr(settings, "WATCHDOG_ENABLED", True)):
+            return []
+        now = self._now() if now is None else float(now)
+        monitor = monitor if monitor is not None else self._watchdog_monitor_factory()
+        positions = [p for p in list(self.store.positions) if p.status == "OPEN"]
+        fired: list[dict] = []
+        for pos in positions:
+            try:
+                chk = monitor.check(pos, now)
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"  ! Watchdog 风险检查异常（{pos.coin}，下拍重试）：{type(exc).__name__}: {exc}")
+                continue
+            if pos.init_liq_dist_long_pct <= 0 or pos.init_liq_dist_short_pct <= 0:
+                self._set_liq_baseline(pos, chk)
+            reason = self._watchdog_risk_reason(pos, chk, now)
+            if not reason:
+                continue
+            self._set_emergency_flag(True)
+            self._watchdog_trigger_count += 1
+            self._audit_event("WATCHDOG_TRIGGER", {
+                "position_id": pos.id, "coin": pos.coin, "reason": reason,
+                "liq_dist_long_pct": chk.liq_dist_long_pct,
+                "liq_dist_short_pct": chk.liq_dist_short_pct,
+                "actual_long_base": chk.actual_long_base,
+                "actual_short_base": chk.actual_short_base,
+                "last_monitor_ts": pos.last_monitor_ts,
+                "trigger_count": self._watchdog_trigger_count,
+            }, trade_id=pos.id, event_id=f"watchdog-trigger-{pos.id}-{int(now * 1000)}")
+            rep = None
+            with self._exec_lock:
+                live_pos = next((p for p in self.store.positions
+                                 if p.id == pos.id and p.status == "OPEN"), None)
+                if live_pos is not None:
+                    rep = self._emergency_close(
+                        live_pos, now, f"Watchdog 最高优先风控：{reason}", chk)
+            fired.append({
+                "coin": pos.coin, "position_id": pos.id, "reason": reason,
+                "closed": bool(rep.closed) if rep is not None else False,
+                "report": rep,
+            })
+        return fired
+
+    def _watchdog_loop(self, stop_event: threading.Event) -> None:
+        monitor = self._watchdog_monitor_factory()
+        interval = max(0.05, float(getattr(settings, "WATCHDOG_INTERVAL_S", 3.0)))
+        while not stop_event.wait(interval):
+            try:
+                self.watchdog_tick(monitor=monitor)
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"  ! Watchdog 线程异常（已隔离，继续巡检）：{type(exc).__name__}: {exc}")
+
+    def start_watchdog(self, *, force: bool = False) -> bool:
+        """启动独立 Watchdog 线程（实盘/模拟盘默认自动启动；纸面模式仅在 force 或测试时启动）。"""
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            return False
+        if not force:
+            if not bool(getattr(settings, "WATCHDOG_ENABLED", True)):
+                return False
+            if not any(getattr(c, "live", False) for c in self.clients.values()):
+                return False
+        self._watchdog_stop = threading.Event()
+        t = threading.Thread(target=self._watchdog_loop, args=(self._watchdog_stop,),
+                             name="arb-watchdog", daemon=True)
+        self._watchdog_thread = t
+        t.start()
+        self._log(f"🛡 Watchdog 独立风控线程已启动（间隔 {float(settings.WATCHDOG_INTERVAL_S):g}s，"
+                  f"主线程停滞阈值 {float(settings.WATCHDOG_MAIN_STALE_S):g}s）")
+        self._audit_event("WATCHDOG_STARTED", {
+            "interval_s": float(settings.WATCHDOG_INTERVAL_S),
+            "main_stale_s": float(settings.WATCHDOG_MAIN_STALE_S),
+            "delever_trigger_pct": float(settings.DELEVER_TRIGGER_CONSUMED_PCT),
+            "delta_close_pct": float(settings.HEDGE_DELTA_CLOSE_PCT),
+        })
+        return True
+
+    def stop_watchdog(self, timeout: float | None = None) -> bool:
+        t = self._watchdog_thread
+        if t is None:
+            return False
+        self._watchdog_stop.set()
+        if t.is_alive():
+            t.join(timeout=float(settings.WATCHDOG_EXIT_TIMEOUT_S) if timeout is None else float(timeout))
+        alive = t.is_alive()
+        self._watchdog_thread = None
+        self._log("🛡 Watchdog 线程已停止" + ("（join 超时，线程将自行退出）" if alive else ""))
+        self._audit_event("WATCHDOG_STOPPED", {"joined": not alive})
+        return not alive
+
+    def watchdog_status(self) -> dict:
+        t = self._watchdog_thread
+        return {
+            "enabled": bool(getattr(settings, "WATCHDOG_ENABLED", True)),
+            "alive": bool(t is not None and t.is_alive()),
+            "emergency_flag": bool(self.emergency_flag),
+            "trigger_count": int(self._watchdog_trigger_count),
+            "interval_s": float(settings.WATCHDOG_INTERVAL_S),
+            "main_stale_s": float(settings.WATCHDOG_MAIN_STALE_S),
+        }
+
+    # ------------------------------------------------------------------ 运行期持仓对账（防外部篡改/幽灵仓）
+    def _cached_min_lot(self, client, symbol: str) -> float:
+        key = (str(getattr(client, "name", "") or "").lower(), str(symbol))
+        if key in self._min_lot_cache:
+            return self._min_lot_cache[key]
+        val = 0.0
+        try:
+            rules = client.instrument(symbol)
+            val = float(getattr(rules, "min_qty", 0.0) or 0.0)
+        except Exception:  # noqa: BLE001
+            val = 0.0
+        if val > 0:
+            self._min_lot_cache[key] = val
+        return val
+
+    def runtime_reconcile(self, now: float, *, force: bool = False):
+        """每轮/每 60s 轻量对账：只查账本两腿 symbol 的真实持仓，发现外部变动立即停机。"""
+        if self.store.halted or not bool(getattr(settings, "RUNTIME_RECONCILE_ENABLED", True)):
+            return None
+        if not any(getattr(c, "live", False) for c in self.clients.values()):
+            return None
+        interval = max(0.1, float(getattr(settings, "RUNTIME_RECONCILE_INTERVAL_S", 60.0)))
+        if (not force and self._last_runtime_reconcile_ts > 0
+                and now - self._last_runtime_reconcile_ts < interval):
+            return None
+        self._last_runtime_reconcile_ts = now
+        res = reconcile_positions_runtime(
+            self.store, self.clients,
+            min_lot_qty=float(getattr(settings, "RUNTIME_RECONCILE_MIN_LOT_QTY", 0.0) or 0.0),
+            min_lot_fn=self._cached_min_lot,
+            log_fn=self._log,
+        )
+        if res.skipped:
+            return res
+        if res.tampered:
+            closed_reports: list[CloseReport] = []
+            if res.residuals:
+                hit_ids = {str(r.get("position_id") or "") for r in res.residuals}
+                for pos in [p for p in self.store.positions if p.status == "OPEN"]:
+                    if pos.id not in hit_ids:
+                        continue
+                    rep = self._emergency_close(
+                        pos, now,
+                        f"运行期对账检测外部持仓变动，立即市价平掉残余仓位：{'；'.join(res.issues)[:300]}",
+                    )
+                    closed_reports.append(rep)
+            self._handle_external_tamper(
+                res.issues, res.mismatches, res.residuals, now,
+                source="runtime_reconcile", closed_reports=closed_reports,
+            )
+        elif res.query_errors:
+            msg = "；".join(res.query_errors)[:300]
+            self._log(f"  ! 运行期对账查询失败（本轮不据此停机，巡检继续保护，下轮重试）：{msg}")
+            self._audit_event("RUNTIME_RECONCILE_ERROR", {"errors": res.query_errors},
+                              event_id=f"recon-err-{int(now)}")
+        return res
+
+    def _external_tamper_evidence(self, pos: Position, chk: HedgeCheck) -> dict | None:
+        """从巡检快照识别账本外/非预期持仓变动（阈值：交易所最小变动量或 RECONCILE_TOL_PCT）。"""
+        if not chk.data_ok or chk.actual_long_base is None or chk.actual_short_base is None:
+            return None
+        m_l = float(pos.qty_mult_long or pos.price_mult_long or 1.0) or 1.0
+        m_s = float(pos.qty_mult_short or pos.price_mult_short or 1.0) or 1.0
+        exp_l_base = abs(float(chk.expected_long_base or 0.0))
+        exp_s_base = abs(float(chk.expected_short_base or 0.0))
+        act_l_base = float(chk.actual_long_base)
+        act_s_base = float(chk.actual_short_base)
+        exp_l_n = exp_l_base / m_l
+        exp_s_n = exp_s_base / m_s
+        act_l_n = act_l_base / m_l
+        act_s_n = act_s_base / m_s
+        eps = 1e-9
+        legs = (
+            ("多腿", "long", pos.long_exchange, pos.long_symbol, act_l_n, +exp_l_n, exp_l_base, m_l),
+            ("空腿", "short", pos.short_exchange, pos.short_symbol, act_s_n, -exp_s_n, exp_s_base, m_s),
+        )
+        both_zero = abs(act_l_base) <= eps and abs(act_s_base) <= eps and (exp_l_base > eps or exp_s_base > eps)
+        issues: list[str] = []
+        mismatches: list[dict] = []
+        residuals: list[dict] = []
+        if both_zero:
+            issue = (f"两腿实际持仓均为 0（可能已被强平/交易所平仓/人工操作），账本仍为 OPEN："
+                     f"多@{pos.long_exchange} {pos.long_symbol} 账本 {exp_l_base:g} 币 / "
+                     f"空@{pos.short_exchange} {pos.short_symbol} 账本 {exp_s_base:g} 币")
+            issues.append(issue)
+            for label, side, ex, sym, act_n, exp_n, exp_base, mult in legs:
+                mismatches.append({
+                    "kind": "missing", "exchange": str(ex).lower(), "symbol": sym,
+                    "expected_qty": exp_n, "actual_qty": act_n, "diff_qty": abs(act_n - exp_n),
+                    "threshold": None, "min_lot": None, "position_id": pos.id,
+                    "coin": pos.coin, "side": side, "detail": issue,
+                })
+            return {"issues": issues, "mismatches": mismatches, "residuals": residuals}
+        for label, side, ex, sym, act_n, exp_n, exp_base, mult in legs:
+            exp_abs_n = abs(exp_n)
+            diff_n = abs(act_n - exp_n)
+            if diff_n <= eps:
+                continue
+            client = self.clients.get(str(ex).lower())
+            min_lot = float(getattr(settings, "RUNTIME_RECONCILE_MIN_LOT_QTY", 0.0) or 0.0)
+            if min_lot <= 0 and client is not None:
+                min_lot = self._cached_min_lot(client, sym)
+            if min_lot > 0:
+                threshold = max(eps, min_lot)
+                triggered = diff_n + eps >= threshold
+            else:
+                threshold = max(eps, exp_abs_n * float(settings.RECONCILE_TOL_PCT) / 100.0)
+                triggered = diff_n > threshold
+            if not triggered:
+                continue
+            if exp_abs_n <= eps:
+                kind = "orphan"
+                issue = (f"{label} {ex} {sym} 发现账本外孤立持仓：实际 {act_n:+g} 张"
+                         f"（{act_n * mult:+g} 币），账本应为 0")
+            elif abs(act_n) <= eps:
+                kind = "missing"
+                issue = (f"{label} {ex} {sym} 实际无持仓，账本应为 {exp_n:+g} 张"
+                         f"（Δ {diff_n:g} 张 ≥ 阈值 {threshold:g}，疑似强平/ADL/人工平仓）")
+            else:
+                kind = "mismatch"
+                issue = (f"{label} {ex} {sym} 持仓不一致：实际 {act_n:+g} 张 / 账本 {exp_n:+g} 张"
+                         f"（Δ {diff_n:g} 张 ≥ 最小变动阈值 {threshold:g}，外部篡改/非预期变动）")
+            issues.append(issue)
+            rec = {
+                "kind": kind, "exchange": str(ex).lower(), "symbol": sym,
+                "expected_qty": exp_n, "actual_qty": act_n, "diff_qty": diff_n,
+                "threshold": threshold, "min_lot": (min_lot if min_lot > 0 else None),
+                "position_id": pos.id, "coin": pos.coin, "side": side, "detail": issue,
+                "actual_base": act_n * mult, "expected_base": exp_n * mult,
+            }
+            mismatches.append(rec)
+            if abs(act_n) > eps:
+                residuals.append({
+                    "exchange": str(ex).lower(), "symbol": sym, "actual_qty": act_n,
+                    "expected_qty": exp_n, "side": side, "position_id": pos.id,
+                    "coin": pos.coin, "kind": kind,
+                })
+        if not issues:
+            return None
+        have = {(r.get("exchange"), r.get("symbol")) for r in residuals}
+        for label, side, ex, sym, act_n, exp_n, exp_base, mult in legs:
+            exn = str(ex).lower()
+            if (exn, sym) not in have and abs(act_n) > eps:
+                residuals.append({
+                    "exchange": exn, "symbol": sym, "actual_qty": act_n,
+                    "expected_qty": exp_n, "side": side, "position_id": pos.id,
+                    "coin": pos.coin, "kind": "residual_leg",
+                })
+                have.add((exn, sym))
+        return {"issues": issues, "mismatches": mismatches, "residuals": residuals}
+
+    def _handle_external_tamper(self, issues: list[str], mismatches: list[dict],
+                                residuals: list[dict], now: float, *, source: str,
+                                closed_reports: list[CloseReport] | None = None) -> None:
+        """统一处置外部持仓篡改：审计 + 停机 + 残余孤立持仓 CRITICAL 告警。"""
+        closed_reports = list(closed_reports or [])
+        res_txt = "；".join(
+            f"{r.get('side') or '?'} {r.get('exchange')} {r.get('symbol')} 实际 "
+            f"{float(r.get('actual_qty') or 0.0):+g} 张（账本 {float(r.get('expected_qty') or 0.0):+g}）"
+            for r in residuals
+        ) or "无残余数量（两腿实际均为 0 或未返回）"
+        closed_txt = ""
+        if closed_reports:
+            parts = []
+            for rep in closed_reports:
+                parts.append(
+                    f"{rep.state}（残余 多 {rep.residual_long:+g} / 空 {rep.residual_short:+g} 张）"
+                )
+            closed_txt = "；已立即市价平掉残余：" + "；".join(parts)
+        reason = f"外部持仓篡改/非预期变动（{source}）：{'；'.join(issues)}"
+        positions_snap = [{
+            "id": p.id, "coin": p.coin, "status": p.status,
+            "long_exchange": p.long_exchange, "long_symbol": p.long_symbol,
+            "short_exchange": p.short_exchange, "short_symbol": p.short_symbol,
+            "qty_long": p.qty_long, "qty_short": p.qty_short, "qty": p.qty,
+        } for p in self.store.positions]
+        self._audit_event("EXTERNAL_POSITION_TAMPERED", {
+            "source": source,
+            "reason": reason,
+            "issues": list(issues),
+            "mismatches": mismatches,
+            "residual_orphans": residuals,
+            "positions": positions_snap,
+            "closed_by_emergency": [{
+                "state": rep.state, "closed": rep.closed,
+                "residual_long": rep.residual_long, "residual_short": rep.residual_short,
+                "detail": rep.detail,
+            } for rep in closed_reports],
+        }, event_id=f"external-tampered-{int(now * 1000)}-{source}")
+        self._set_state(rs.HALTED, reason, now)
+        alert = (f"❗检测到外部持仓篡改/非预期变动（{source}），引擎已停机：{'；'.join(issues)}"
+                 f" | 残余孤立持仓：{res_txt}{closed_txt}")
+        self._notify(alert, key="external-position-tampered", level="CRITICAL", force=True)
+        self._log(alert)
+
     def run_once(self) -> dict:
         now = self._now()
         self._begin_run(now)
@@ -1762,12 +2111,32 @@ class ArbEngine:
             return {"ts": now, "halted": True, "actions": [], "reports": [], "kept": 0,
                     "state": rs.HALTED}
 
+        if self.emergency_flag:
+            why = "Watchdog 最高优先风控已触发：打断主线程常规策略，本轮不拉信号/不开仓/不轮换"
+            self._log(why)
+            return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
+                    "reports": [], "kept": 0, "watchdog_interrupted": True,
+                    "state": self._runtime_state()}
+
+        # ---------- 0.0 运行期轻量对账（防外部孤立持仓/幽灵仓，发现非预期变动立即停机） ----------
+        recon = self.runtime_reconcile(now)
+        if self.store.halted:
+            self._log_status(now)
+            return {"ts": now, "halted": True, "actions": [], "reports": [], "kept": 0,
+                    "reconcile": recon, "state": rs.HALTED}
+
         # ---------- 0. 持仓维护巡检（极端风险优先处理，不等 60s 轮询） ----------
         guard = self.run_guard_once(now)
         if self.store.halted:
             self._log_status(now)
             return {"ts": now, "halted": True, "actions": [], "reports": [], "kept": 0,
                     "guard": guard, "state": rs.HALTED}
+        if self.emergency_flag:
+            why = "Watchdog 最高优先风控已触发：打断主线程巡检后的常规策略，本轮不拉信号/不开仓/不轮换"
+            self._log(why)
+            return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
+                    "reports": [], "kept": 0, "guard": guard, "watchdog_interrupted": True,
+                    "state": self._runtime_state()}
         guard_results = guard.get("results") or []
         guard_incomplete = any(not c.data_ok for c in guard_results)
         if self._data_stale_paused or guard_incomplete:
@@ -1804,6 +2173,13 @@ class ArbEngine:
         # ---------- 1. 拉信号（资费 + 价差双模式） ----------
         res = self.listener.poll_all(pages=self.pages)
         self._log(f"信号：{res.summary()}")
+        if self.emergency_flag:
+            why = "Watchdog 最高优先风控已触发：信号拉取后立即中断，本轮不做决策/开仓/轮换"
+            self._log(why)
+            self._log_status(now)
+            return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
+                    "reports": [], "kept": 0, "guard": guard, "watchdog_interrupted": True,
+                    "state": self._runtime_state()}
         for err in res.errors:
             self._log(f"  ! {err}")
         res.opportunities[:] = self._filter_sandbox_tradable(res.opportunities, now)
@@ -1827,6 +2203,8 @@ class ArbEngine:
 
         # ---------- 2. 持仓盯市 ----------
         self._refresh_positions(now)
+        # ---------- 2.5 结算点真实资金费流水同步（仅结算点前进后延迟触发一次；失败保留估算重试） ----------
+        self._sync_funding_income(now)
 
         # ---------- 3. 决策 ----------
         positions = list(self.store.positions)
@@ -1843,6 +2221,9 @@ class ArbEngine:
         # ---------- 4. 执行 ----------
         reports: list = []
         for act in actions:
+            if self.emergency_flag:
+                self._log("Watchdog 最高优先风控已触发：中断剩余策略动作执行")
+                break
             if act.type in ("HOLD", "NONE"):
                 prefix = f"{act.coin} " if act.coin else ""
                 self._log(f"决策 {act.type}：{prefix}{act.reason}")
@@ -1985,7 +2366,7 @@ class ArbEngine:
                         self.store.save()
                         continue
                     if chosen is not act.candidate:
-                        hourly = self.policy.expected_hourly_net_usd(chosen, pos.notional_usd)
+                        hourly = self.policy.expected_hourly_net_usd(chosen, pos.notional_usd, now=now)
                         chosen_desc = f"{chosen.coin}({chosen.long.exchange}/{chosen.short.exchange})"
                         self._log(
                             f"轮换备选：首选 {act.candidate.coin}"
@@ -2274,7 +2655,17 @@ class ArbEngine:
         except Exception:  # noqa: BLE001
             return float(o.apr_pct or 0.0)
 
-    def _audit_opp(self, o: Opportunity, *, include_raw: bool = False) -> dict:
+    def _audit_opp(self, o: Opportunity, *, include_raw: bool = False,
+                   now: float | None = None) -> dict:
+        t_ref = self._now() if now is None else float(now)
+        try:
+            cf = self.policy.funding_cashflow_metrics(
+                o, now=t_ref, notional_usd=settings.per_leg_notional_usd())
+            rank_score = self.policy.ranking_score(
+                o, now=t_ref, notional_usd=settings.per_leg_notional_usd())
+        except Exception:  # noqa: BLE001
+            cf = {}
+            rank_score = None
         d = {
             "coin": o.coin, "mode": o.mode, "source": o.source, "key": o.key,
             "long_exchange": o.long.exchange, "long_symbol": o.long.symbol,
@@ -2291,6 +2682,17 @@ class ArbEngine:
             "price_gap_pct": o.price_gap_pct,
             "expected_net_pct": self._safe_expected(o),
             "annualized_net_pct": self._safe_annualized(o),
+            "ranking_score": rank_score,
+            "cashflow_ranking_source": cf.get("ranking_source"),
+            "cashflow_score_1h_usd": cf.get("score_1h_usd"),
+            "cashflow_ttf_s": cf.get("ttf_s"),
+            "cashflow_next_funding_usd": cf.get("next_funding_usd"),
+            "cashflow_roundtrip_friction_usd": cf.get("roundtrip_friction_usd"),
+            "cashflow_effective_horizon_h": cf.get("effective_holding_hours"),
+            "cashflow_effective_hourly_usd": cf.get("effective_hourly_cashflow_usd"),
+            "cashflow_boost_applied": cf.get("boost_applied"),
+            "cashflow_boosted_annualized_pct": cf.get("boosted_annualized_pct"),
+            "cashflow_scheduled_funding_usd": cf.get("scheduled_funding_usd"),
             "realized_24h_pct": o.realized_24h_pct, "realized_7d_pct": o.realized_7d_pct,
             "realized_30d_pct": o.realized_30d_pct, "payback_h": o.payback_h,
             "transfer": o.transfer, "signal_ts": o.ts, "note": o.note,
@@ -2340,6 +2742,11 @@ class ArbEngine:
         raw_n = max(0, int(getattr(settings, "AUDIT_RAW_TOP_N", 10)))
         funding = sorted([o for o in opps if (o.mode or "funding") == "funding"],
                          key=self._safe_annualized, reverse=True)
+        funding_cashflow = sorted(
+            [o for o in opps if (o.mode or "funding") == "funding"],
+            key=lambda o: self.policy.ranking_score(
+                o, now=now, notional_usd=settings.per_leg_notional_usd()),
+            reverse=True)
         price_by_gap = sorted([o for o in opps if o.mode == "price"],
                               key=lambda o: float(o.price_gap_pct or 0.0), reverse=True)
         price_by_annual = sorted([o for o in opps if o.mode == "price"],
@@ -2354,7 +2761,7 @@ class ArbEngine:
             for i, o in enumerate(items[:limit], 1):
                 d = self._audit_opp(o, include_raw=(
                     (o.mode, o.coin.upper(), o.long.exchange, o.long.symbol,
-                     o.short.exchange, o.short.symbol) in raw_keys))
+                     o.short.exchange, o.short.symbol) in raw_keys), now=now)
                 d["rank"] = i
                 out.append(d)
             return out
@@ -2364,6 +2771,7 @@ class ArbEngine:
             "horizon_h": self.policy.horizon_h,
             "fee_bps": dict(self.fee_bps),
             "funding_ranked": _ranked(funding, top_n),
+            "funding_cashflow_ranked": _ranked(funding_cashflow, top_n),
             "price_gap_ranked": _ranked(price_by_gap, top_n),
             "price_annual_ranked": _ranked(price_by_annual, top_n),
         }
@@ -2418,6 +2826,209 @@ class ArbEngine:
             "positions": [{"id": p.id, "coin": p.coin, "mode": p.mode} for p in positions],
             "actions": rows,
         })
+
+    # ------------------------------------------------------------------ 结算流水校准
+    def _income_sync_retry(self, ev: dict, now: float, why: str, *, exchange: str,
+                           symbol: str, position_id: str, context: str = "open") -> None:
+        retry_s = max(0.0, float(getattr(settings, "FUNDING_INCOME_SYNC_RETRY_S", 60.0)))
+        max_attempts = max(1, int(getattr(settings, "FUNDING_INCOME_SYNC_MAX_ATTEMPTS", 10)))
+        attempts = int(ev.get("history_sync_attempts") or 0) + 1
+        ev["history_sync_attempts"] = attempts
+        ev["history_sync_last_error"] = str(why)[:160]
+        if attempts >= max_attempts:
+            ev["history_sync_status"] = "failed"
+            self._audit_event("FUNDING_INCOME_SYNC", {
+                "position_id": position_id, "exchange": exchange, "symbol": symbol,
+                "side": ev.get("side"), "settled_ts": ev.get("ts"),
+                "status": "failed_keep_estimate", "attempts": attempts,
+                "estimated_usd": ev.get("estimated_usd", ev.get("actual_usd")),
+                "reason": str(why)[:160], "source": "exchange_income_history",
+            }, trade_id=position_id)
+            self._log(
+                f"  ! 资金费真实流水校准失败（{exchange} {symbol} 结算 {ev.get('ts')}）："
+                f"{why}；已重试 {attempts} 次，保留估算值 ${float(ev.get('actual_usd') or 0.0):+.4f}"
+            )
+            return
+        ev["history_sync_next_ts"] = round(float(now) + retry_s, 3)
+        self._log(
+            f"  ! 资金费真实流水暂不可用（{exchange} {symbol}）：{why}；"
+            f"保留估算值，{retry_s:g}s 后重试（{attempts}/{max_attempts}）"
+        )
+
+    def _apply_closed_income_calibration(self, item: dict, ev: dict, delta: float) -> None:
+        """已平仓仓位的结算事件拿到真实流水后，校准累计账本与该笔成交记录。"""
+        trade_id = str(item.get("trade_id") or ev.get("position_id") or "")
+        trade = None
+        for t in getattr(self.store, "trades", []) or []:
+            if str(t.get("id") or "") == trade_id:
+                trade = t
+                break
+        self.store.funding_usd += delta
+        self.store.realized_usd += delta
+        if trade is not None:
+            trade["funding_est_usd"] = round(float(trade.get("funding_est_usd") or 0.0) + delta, 5)
+            trade["realized_funding_pnl_usd"] = round(
+                float(trade.get("realized_funding_pnl_usd") or 0.0) + delta, 5)
+            trade["total_est_usd"] = round(float(trade.get("total_est_usd") or 0.0) + delta, 5)
+            trade["final_net_usd"] = round(float(trade.get("final_net_usd") or 0.0) + delta, 5)
+            if trade.get("final_net_pct_on_notional") is not None:
+                notional = float(trade.get("notional_usd") or 0.0)
+                if notional > 0:
+                    trade["final_net_pct_on_notional"] = round(
+                        float(trade["final_net_usd"]) / notional * 100.0, 5)
+            trade["funding_used_in_total_usd"] = round(
+                float(trade.get("funding_used_in_total_usd") or 0.0) + delta, 5)
+            legs = list(trade.get("funding_settlements") or [])
+            settled_ts = float(ev.get("ts") or 0.0)
+            for i, leg in enumerate(legs):
+                if (isinstance(leg, dict) and leg.get("exchange") == ev.get("exchange")
+                        and leg.get("side") == ev.get("side")
+                        and abs(float(leg.get("ts") or 0.0) - settled_ts) <= 1.0):
+                    legs[i] = dict(ev)
+                    break
+            else:
+                legs.append(dict(ev))
+            trade["funding_settlements"] = legs
+            summary = summarize_settlements(legs)
+            trade["funding_settlements_summary"] = summary
+            trade["funding_observed_usd"] = summary.get("actual_usd")
+            trade["funding_predicted_usd"] = summary.get("predicted_usd")
+            trade["funding_settlements_count"] = summary.get("count")
+            trade["actual_funding_income_usd"] = summary.get("income_usd")
+            trade["actual_funding_expense_usd"] = summary.get("expense_usd")
+            trade["actual_funding_net_usd"] = summary.get("actual_usd")
+
+    def _sync_funding_income(self, now: float) -> list[dict]:
+        """结算点前进后延迟 1~2 分钟拉取真实资金费流水，校准估算并写入审计链。
+
+        仅在已登记的 pending 结算事件到期时触发；每个事件成功后标记 synced，不重复校准。
+        纸面/不支持接口的客户端直接标记 unsupported 保留估算；查询失败保留估算并有限重试。
+        """
+        if not bool(getattr(settings, "FUNDING_INCOME_SYNC_ENABLED", True)):
+            return []
+        tol = max(0.0, float(getattr(settings, "FUNDING_INCOME_SYNC_MATCH_TOL_S", 900.0)))
+        done: list[dict] = []
+        used: set = set()
+
+        def client_for(exchange: str):
+            c = self.clients.get(str(exchange or "").lower())
+            if c is None:
+                c = self.clients.get(str(exchange or ""))
+            return c
+
+        def sync_event(ev: dict, *, exchange: str, symbol: str, position_id: str,
+                       context: str, on_applied) -> None:
+            if ev.get("history_sync_status") != "pending":
+                return
+            if now < float(ev.get("history_sync_next_ts") or ev.get("history_sync_due_ts") or 0.0):
+                return
+            client = client_for(exchange)
+            method = getattr(client, "funding_income_history", None)
+            if client is None or not getattr(client, "live", False) or method is None:
+                ev["history_sync_status"] = "unsupported"
+                return
+            settled_ts = float(ev.get("ts") or 0.0)
+            start_ts = max(0.0, settled_ts - tol)
+            end_ts = max(float(now), settled_ts) + 60.0
+            try:
+                rows = method(symbol, start_ts, end_ts, limit=100)
+            except Exception as exc:  # noqa: BLE001
+                self._income_sync_retry(ev, now, f"接口异常:{exc}", exchange=exchange,
+                                        symbol=symbol, position_id=position_id, context=context)
+                return
+            if rows is None:
+                ev["history_sync_status"] = "unsupported"
+                return
+            matched = match_income_record(rows, settled_ts=settled_ts, tol_s=tol, used=used)
+            if matched is None:
+                self._income_sync_retry(ev, now, "流水未出账或未匹配到结算点", exchange=exchange,
+                                        symbol=symbol, position_id=position_id, context=context)
+                return
+            rec, key, diff_s = matched
+            used.add(key)
+            delta = apply_actual_income(
+                ev, float(rec.get("income") or 0.0),
+                income_ts=float(rec.get("ts") or 0.0),
+                income_id=str(rec.get("income_id") or ""), now=now)
+            on_applied(delta)
+            payload = {
+                "position_id": position_id, "exchange": exchange, "symbol": symbol,
+                "side": ev.get("side"), "settled_ts": settled_ts,
+                "status": "synced", "basis": "exchange_income_history",
+                "source": ev.get("source"),
+                "estimated_usd": ev.get("estimated_usd"),
+                "actual_usd": ev.get("actual_usd"),
+                "predicted_usd": ev.get("predicted_usd"),
+                "diff_usd": ev.get("diff_usd"),
+                "calibration_delta_usd": round(delta, 6),
+                "income_ts": ev.get("income_ts"), "income_id": ev.get("income_id"),
+                "match_diff_s": round(float(diff_s), 3),
+                "ledger_scope": "position_funding_est" if context == "open" else "closed_store_ledger",
+                "attempts": int(ev.get("history_sync_attempts") or 0) + 1,
+                "raw_type": str(rec.get("type") or ""),
+            }
+            self._audit_event("FUNDING_INCOME_SYNC", payload, trade_id=position_id)
+            self._log(
+                f"  资金费真实流水校准 {position_id} {ev.get('side')}腿 {exchange} {symbol}："
+                f"估算 ${float(ev.get('estimated_usd') or 0.0):+.4f} → 实际 "
+                f"${float(ev.get('actual_usd') or 0.0):+.4f}（校准差额 ${delta:+.4f}，"
+                f"流水时间差 {diff_s:.1f}s，来源 {ev.get('source')}）"
+            )
+            done.append(payload)
+
+        # 未平仓：事件挂在 pos.cashflow_settlements 上，差额直接校准 pos.funding_est_usd
+        for pos in list(getattr(self.store, "positions", []) or []):
+            settlements = getattr(pos, "cashflow_settlements", None)
+            if not isinstance(settlements, list):
+                continue
+            for ev in settlements:
+                if not isinstance(ev, dict):
+                    continue
+                side = str(ev.get("side") or "")
+                if side == "long":
+                    exchange, symbol = pos.long_exchange, pos.long_symbol
+                elif side == "short":
+                    exchange, symbol = pos.short_exchange, pos.short_symbol
+                else:
+                    continue
+
+                def _apply_open(delta: float, _pos=pos) -> None:
+                    _pos.funding_est_usd += delta
+
+                sync_event(ev, exchange=exchange, symbol=symbol, position_id=pos.id,
+                           context="open", on_applied=_apply_open)
+
+        # 已平仓：结算后 1~2 分钟内部位已关闭的，差额直接校准累计账本与成交记录
+        pending = getattr(self.store, "pending_income_sync", None)
+        if isinstance(pending, list):
+            keep: list[dict] = []
+            changed = False
+            for item in pending:
+                if not isinstance(item, dict) or not isinstance(item.get("event"), dict):
+                    changed = True
+                    continue
+                ev = item["event"]
+                if ev.get("history_sync_status") != "pending":
+                    changed = True
+                    continue
+                exchange = str(item.get("exchange") or ev.get("exchange") or "")
+                symbol = str(item.get("symbol") or "")
+                trade_id = str(item.get("trade_id") or "")
+                applied = {"done": False}
+
+                def _apply_closed(delta: float, _item=item, _ev=ev, _flag=applied) -> None:
+                    self._apply_closed_income_calibration(_item, _ev, delta)
+                    _flag["done"] = True
+
+                sync_event(ev, exchange=exchange, symbol=symbol, position_id=trade_id,
+                           context="closed", on_applied=_apply_closed)
+                if applied["done"] or ev.get("history_sync_status") in ("failed", "unsupported"):
+                    changed = True  # 已校准/终态：从待同步队列移除（保留估算）或删除已应用项
+                    continue
+                keep.append(item)
+            if changed:
+                self.store.pending_income_sync = keep
+        return done
 
     # ------------------------------------------------------------------ 盯市
     def _refresh_positions(self, now: float) -> None:
@@ -2567,16 +3178,22 @@ class ArbEngine:
                     "forecast": forecast, "settlements_summary": summary,
                     "note": "第一阶段仅展示/审计，不参与开仓/轮换决策",
                 }, trade_id=pos.id)
+            income_delay = max(0.0, float(getattr(settings, "FUNDING_INCOME_SYNC_DELAY_S", 90.0)))
+            income_sync_on = bool(getattr(settings, "FUNDING_INCOME_SYNC_ENABLED", True))
             for ev in settled_events:
+                if income_sync_on:
+                    schedule_income_sync(ev, now=now, delay_s=income_delay)
                 self._audit_event("FUNDING_SETTLEMENT", {
                     "position_id": pos.id, "coin": pos.coin, **ev,
                 }, trade_id=pos.id)
                 pred_txt = ("无对应预测" if ev.get("predicted_usd") is None
                             else f"预测 ${ev['predicted_usd']:+.4f}，差异 ${ev['diff_usd']:+.4f}")
+                tail = (f"实际流水将于 {income_delay:g}s 后拉取校准" if income_sync_on
+                        else "流水同步已关闭，仅保留估算")
                 self._log(
                     f"  资金费结算观测 {pos.coin} {'多' if ev['side'] == 'long' else '空'}腿 "
                     f"{ev['exchange']}：{ev['actual_usd']:+.4f} USD（{pred_txt}；"
-                    f"来源 {ev['source']}，实际账单待接入交易所收入流水后替换）"
+                    f"来源 {ev['source']}；{tail}）"
                 )
             pos.last_quote_ts = now
             if pos.mode == "price":
@@ -2943,6 +3560,10 @@ class ArbEngine:
 
     # ------------------------------------------------------------------ 开仓
     def _open(self, cand: Opportunity, now: float) -> ScaleInReport:
+        with self._exec_lock:
+            return self._open_unlocked(cand, now)
+
+    def _open_unlocked(self, cand: Opportunity, now: float) -> ScaleInReport:
         lx, sx = cand.long.exchange.lower(), cand.short.exchange.lower()
         mode = cand.mode or "funding"
         mode_txt = "价差" if mode == "price" else "资费"
@@ -2950,6 +3571,15 @@ class ArbEngine:
         self._sync_mark(sx, cand.short.symbol, cand.short.price)
         notional = settings.per_leg_notional_usd()
         ann_pct = self.policy.annualized_net_pct(cand)
+        cf_open = self.policy.funding_cashflow_metrics(cand, now=now, notional_usd=notional)
+        cf_open_txt = ""
+        if cf_open.get("ranking_source") == "cashflow_1h":
+            cf_open_txt = (f" | Score_1h ${cf_open['score_1h_usd']:+.3f}"
+                           f"（TTF {cf_open['ttf_s'] / 60.0:.1f} 分钟，有效持有期 "
+                           f"{cf_open['effective_holding_hours'] * 60.0:.1f} 分钟，有效时薪 "
+                           f"${cf_open['effective_hourly_cashflow_usd']:.4f}/h"
+                           + (f"，Cashflow Boost ×{cf_open['boost_mult']:g}"
+                              if cf_open.get("boost_applied") else "") + "）")
         conv_txt = ""
         if mode == "price" and cand.conv_checked and cand.conv_hours and cand.conv_speed_pct_h:
             conv_txt = (f" | {settings.PRICE_CONV_WINDOW_H:g}h历史收敛：均速 {cand.conv_speed_pct_h:.3f}%/h、"
@@ -2961,6 +3591,7 @@ class ArbEngine:
             + (f" 盘口价差 {cand.price_gap_pct:+.3f}%" if cand.price_gap_pct is not None else "")
             + conv_txt
             + f" | 净期望 {self.policy.expected_net_pct(cand):+.3f}% 年化 {ann_pct:,.0f}%"
+            + cf_open_txt
             + f" | 每腿 ${notional:g}（{self.leverage:g}x，保证金≈${notional / self.leverage:.2f}/边，"
             f"{settings.ENTRY_BATCHES} 批分批）"
         )
@@ -3116,6 +3747,19 @@ class ArbEngine:
                 "short_next_funding_ts": pos.next_funding_short_ts,
                 "expected_net_pct": pos.entry_expected_net_pct,
                 "expected_annualized_net_pct": self._safe_annualized(cand),
+                "ranking_score": self.policy.ranking_score(
+                    cand, now=now, notional_usd=notional),
+                "cashflow_ranking": {
+                    k: cf_open.get(k) for k in (
+                        "ranking_source", "ttf_s", "next_funding_ts", "next_funding_usd",
+                        "roundtrip_friction_usd", "score_1h_usd", "in_final_window",
+                        "covers_friction", "boost_applied", "boost_mult",
+                        "effective_holding_hours", "effective_hourly_cashflow_usd",
+                        "boosted_hourly_cashflow_usd", "effective_annualized_pct",
+                        "boosted_annualized_pct", "scheduled_funding_usd",
+                        "scheduled_window_net_usd",
+                    )
+                },
                 "conv_note": pos.entry_conv_note,
                 "entry_cost_pct": entry_cost_pct_val,
                 "entry_fee_usd": round(entry_fee, 6),
@@ -3252,6 +3896,11 @@ class ArbEngine:
     # ------------------------------------------------------------------ 平仓
     def _close(self, pos: Position, now: float, reason: str, *,
                limit_first: bool | None = None) -> CloseReport:
+        with self._exec_lock:
+            return self._close_unlocked(pos, now, reason, limit_first=limit_first)
+
+    def _close_unlocked(self, pos: Position, now: float, reason: str, *,
+                        limit_first: bool | None = None) -> CloseReport:
         use_limit = bool(settings.CLOSE_LIMIT_FIRST) if limit_first is None else bool(limit_first)
         mode_txt = ("限价IOC优先/市价兜底" if use_limit else "纯市价")
         self._log(
@@ -3443,6 +4092,19 @@ class ArbEngine:
             **basis_compact,
             "reason": reason,
         }
+        pending_sync = getattr(self.store, "pending_income_sync", None)
+        if isinstance(pending_sync, list) and settlements:
+            for ev in settlements:
+                if isinstance(ev, dict) and ev.get("history_sync_status") == "pending":
+                    symbol = (pos.long_symbol if ev.get("side") == "long"
+                              else pos.short_symbol)
+                    pending_sync.append({
+                        "trade_id": pos.id, "coin": pos.coin,
+                        "exchange": ev.get("exchange") or (pos.long_exchange if ev.get("side") == "long"
+                                                           else pos.short_exchange),
+                        "symbol": symbol, "settled_ts": ev.get("ts"),
+                        "side": ev.get("side"), "event": dict(ev),
+                    })
         self.store.record_trade(trade)
         ledger_close = dict(trade)
         ledger_close.update({
@@ -3933,6 +4595,11 @@ class ArbEngine:
         return task
 
     def _delever_partial(self, pos: Position, chk: HedgeCheck, now: float,
+                         *args, **kwargs) -> dict:
+        with self._exec_lock:
+            return self._delever_partial_unlocked(pos, chk, now, *args, **kwargs)
+
+    def _delever_partial_unlocked(self, pos: Position, chk: HedgeCheck, now: float,
                          consumed_info: tuple[float | None, float | None, float | None, str]):
         max_cons = consumed_info[2] or 0.0
         leg = consumed_info[3]
@@ -4126,6 +4793,10 @@ class ArbEngine:
         return self._restore_position(pos, chk, now)
 
     def _restore_position(self, pos: Position, chk: HedgeCheck, now: float):
+        with self._exec_lock:
+            return self._restore_position_unlocked(pos, chk, now)
+
+    def _restore_position_unlocked(self, pos: Position, chk: HedgeCheck, now: float):
         """资金到账且风险稳定后，按 5x/可用保证金恢复原目标名义，保持两腿币数一致。"""
         lx, sx = pos.long_exchange.lower(), pos.short_exchange.lower()
         c_l, c_s = self.clients.get(lx), self.clients.get(sx)
@@ -4412,6 +5083,25 @@ class ArbEngine:
                 pos.basis_warn_until = 0.0
                 any_state_changed = True
 
+            tamper = self._external_tamper_evidence(pos, chk)
+            if tamper is not None:
+                closed_reports: list[CloseReport] = []
+                if tamper["residuals"]:
+                    rep = self._emergency_close(
+                        pos, now,
+                        f"巡检发现外部持仓变动，立即市价平掉残余仓位：{'；'.join(tamper['issues'])[:300]}",
+                        chk,
+                    )
+                    closed.append({"coin": pos.coin, "report": rep})
+                    closed_reports.append(rep)
+                    self._guard_log.pop(pos.id, None)
+                self._handle_external_tamper(
+                    tamper["issues"], tamper["mismatches"], tamper["residuals"], now,
+                    source="guard_monitor", closed_reports=closed_reports,
+                )
+                any_state_changed = True
+                break
+
             if chk.level == LEVEL_EMERGENCY:
                 reason = "；".join(chk.issues)
                 rep = self._emergency_close(pos, now, reason, chk)
@@ -4558,6 +5248,11 @@ class ArbEngine:
 
     def _emergency_close(self, pos: Position, now: float, reason: str,
                          check: HedgeCheck | None = None) -> CloseReport:
+        with self._exec_lock:
+            return self._emergency_close_unlocked(pos, now, reason, check)
+
+    def _emergency_close_unlocked(self, pos: Position, now: float, reason: str,
+                                  check: HedgeCheck | None = None) -> CloseReport:
         self._log(f"❗紧急风控触发 {pos.coin}：{reason}")
         self._notify(f"紧急风控触发 {pos.coin}，立即双腿市价平仓：{reason}",
                      key=f"emergency-{pos.coin}", level="CRITICAL")
@@ -4636,6 +5331,7 @@ class ArbEngine:
             self._log(f"维护模式：仅维护 {len(self.store.positions)} 个现有持仓（每 {guard_interval:g}s 巡检 + "
                       f"每 {interval:g}s 盯市/离场策略，禁止新开空仓；持仓清零或停机后退出）")
         self._heartbeat_write(mode="start")
+        self.start_watchdog()
         try:
             while iterations is None or n < iterations or maintain_only:
                 now_m = time.monotonic()
@@ -4678,6 +5374,12 @@ class ArbEngine:
                         except Exception:  # noqa: BLE001
                             pass
                         self._heartbeat_write(mode="cycle_error")
+                        if self.emergency_flag:
+                            self._log("主线程响应 Watchdog 紧急标志（run_once 异常路径）：已中断本轮")
+                            self._audit_event("WATCHDOG_ACK", {
+                                "context": "run_once_error", "trigger_count": self._watchdog_trigger_count,
+                            })
+                            self.acknowledge_watchdog()
                         if maintain_only and not self.store.positions:
                             self._log("维护模式：持仓已清零，退出")
                             exit_reason = "maintain_flat"
@@ -4687,6 +5389,13 @@ class ArbEngine:
                     self._hb_errors = 0
                     self._hb_last_cycle_ts = self._now()
                     self._heartbeat_write(mode="cycle_done")
+                    if self.emergency_flag:
+                        self._log("主线程响应 Watchdog 紧急标志（run_once）：本轮策略已中断；"
+                                  "清除标志后按冷却/风险暂停状态继续下一轮巡检")
+                        self._audit_event("WATCHDOG_ACK", {
+                            "context": "run_once", "trigger_count": self._watchdog_trigger_count,
+                        })
+                        self.acknowledge_watchdog()
                     if out.get("halted") or self.store.halted:
                         self._log("引擎已停机：人工排查后加 --clear-halt 再启动")
                         exit_reason = "halted"
@@ -4748,6 +5457,12 @@ class ArbEngine:
                     else:
                         self._hb_errors = 0
                         self._hb_last_guard_ts = self._now()
+                        if self.emergency_flag:
+                            self._log("主线程响应 Watchdog 紧急标志（guard_once）：本轮巡检后停止策略")
+                            self._audit_event("WATCHDOG_ACK", {
+                                "context": "guard_once", "trigger_count": self._watchdog_trigger_count,
+                            })
+                            self.acknowledge_watchdog()
                         if guard.get("halted") or self.store.halted:
                             self._log("引擎已停机：人工排查后加 --clear-halt 再启动")
                             exit_reason = "halted"
@@ -4758,6 +5473,7 @@ class ArbEngine:
                 remaining = max(0.0, next_cycle - time.monotonic())
                 time.sleep(min(guard_interval, remaining) if remaining > 0 else 0.05)
         finally:
+            self.stop_watchdog()
             self._heartbeat_write(running=False, mode="stopped", exit_reason=exit_reason)
 
 

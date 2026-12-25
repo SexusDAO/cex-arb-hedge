@@ -1,7 +1,7 @@
 """直连白名单划转状态机（期货→现货→提现→到账→现货→期货）。
 
-当前只完整模拟纸面客户端；真实客户端的划转/提现/到账方法默认安全失败，
-等正式 API Key 开通内部划转 + 提现权限并配置白名单后再接入。
+五所真实客户端已实现内部划转/提现/状态查询/充值到账核对；纸面客户端完整模拟。
+真实提现采用「提交前落盘 in-flight + 结果不明禁止重试 + 明确终态才失败」的安全语义。
 """
 from __future__ import annotations
 
@@ -79,6 +79,7 @@ class FundingRouter:
             "updated_ts": float(now),
             "completed_ts": 0.0,
             "withdraw_id": "",
+            "withdraw_submitted_ts": 0.0,
             "withdraw_inflight": False,
             "ambiguous": False,
             "deposited": False,
@@ -178,6 +179,7 @@ class FundingRouter:
                 continue
 
             if state == TRANSFER_FUTURES_TO_SPOT:
+                task["withdraw_submitted_ts"] = float(now)
                 task["withdraw_inflight"] = True
                 save()   # 先落盘 in-flight，再提交提现，防止崩溃后重复提现
                 try:
@@ -228,6 +230,12 @@ class FundingRouter:
                     task["updated_ts"] = float(now)
                     break
                 if not res.ok:
+                    if getattr(res, "final", False):
+                        return self._fail(
+                            task,
+                            f"提现被交易所明确终止：{res.error}（资金按交易所规则退回，需人工核对）",
+                            now,
+                        )
                     task["last_error"] = f"提现状态查询失败（保持待确认，避免重复提现）：{res.error}"
                     task["updated_ts"] = float(now)
                     break
@@ -247,16 +255,27 @@ class FundingRouter:
 
             if state == TRANSFER_WITHDRAW_DONE:
                 net = float(task.get("net_amount") or max(0.0, amount - float(task.get("fee_usd") or 0.0)))
+                since = float(task.get("withdraw_submitted_ts") or 0.0) or None
                 try:
-                    res = dst.credit_spot_deposit(net)
+                    res = dst.credit_spot_deposit(net, since_ts=since, gross_amount=amount)
                 except Exception as exc:  # noqa: BLE001
-                    return self._fail(task, f"目标所到账异常：{exc}", now)
+                    # 到账查询异常不代表未到账；保持待确认，下轮重试，绝不跳过核对直接划转
+                    task["last_error"] = f"目标所到账查询异常（保持待确认）：{exc}"
+                    task["updated_ts"] = float(now)
+                    break
                 if not res.ok:
-                    return self._fail(task, f"目标所到账失败：{res.error}", now)
+                    if getattr(res, "final", False):
+                        return self._fail(task, f"目标所到账失败：{res.error}", now)
+                    task["last_error"] = f"目标所到账待确认：{res.error}"
+                    task["updated_ts"] = float(now)
+                    break
+                if res.net_amount and float(res.net_amount) > 0:
+                    task["net_amount"] = float(res.net_amount)
                 task["deposited"] = True
+                task["last_error"] = ""
                 task["state"] = TRANSFER_DEPOSIT_CREDITED
                 task["updated_ts"] = float(now)
-                task["events"].append(f"{now:.0f} 目标所现货到账 ${net:.2f}")
+                task["events"].append(f"{now:.0f} 目标所现货到账 ${task['net_amount']:.2f}")
                 save()
                 changed = True
                 continue

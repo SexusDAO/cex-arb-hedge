@@ -344,7 +344,11 @@ class RiskInfo:
 
 @dataclass
 class TransferResult:
-    """内部划转 / 提现 / 到账模拟结果；真实客户端未接入前默认安全失败。"""
+    """内部划转 / 提现 / 到账结果。
+
+    final=True 表示交易所已给出明确终态（如提现被取消/拒绝/失败），
+    路由可据此终结任务；final=False 的 ok=False 视为暂不可确认（保持待确认并重试）。
+    """
     ok: bool
     exchange: str = ""
     action: str = ""
@@ -355,6 +359,34 @@ class TransferResult:
     status: str = TRANSFER_FAILED
     error: str = ""
     raw: dict = field(default_factory=dict)
+    final: bool = False
+
+
+#: 到账记录匹配的时间回看缓冲（覆盖本地时钟快于交易所及入账处理延迟）
+DEPOSIT_MATCH_LOOKBACK_S = 600.0
+
+
+def map_transfer_chain(network: str, table: dict[str, str], *, lower: bool = False) -> str:
+    """把统一配置的网络名（TRC20/ERC20/BEP20）映射为交易所链名。"""
+    raw = str(network or "").strip()
+    key = raw.upper()
+    out = table.get(key) or raw
+    return out.lower() if lower else out.upper()
+
+
+def deposit_amount_matches(credited: float, net: float, gross: float | None = None) -> bool:
+    """判断充值记录金额是否与本笔提现匹配（兼容实际手续费与预估不同）。"""
+    try:
+        c = float(credited)
+    except (TypeError, ValueError):
+        return False
+    if c <= 0:
+        return False
+    net_v = max(0.0, float(net or 0.0))
+    gross_v = max(net_v, float(gross or net_v))
+    lo = net_v - max(2.0, 0.03 * gross_v)
+    hi = gross_v + max(0.05, 0.005 * gross_v)
+    return lo <= c <= hi
 
 
 class TradingClient(ABC):
@@ -460,6 +492,25 @@ class TradingClient(ABC):
         """账户全部非零持仓 {symbol: 带符号原生张数}；不支持/查询失败返回 None（实盘对账将 fail-closed）。"""
         return None
 
+    def get_positions(self, symbols: list[str] | None = None) -> dict[str, float] | None:
+        """只读查询指定 symbol 的非零持仓 {symbol: 带符号原生张数}；None=全量/查询失败。
+
+        默认实现复用 open_positions 后按 symbols 过滤；真实客户端应覆写为按 symbol 轻量查询。
+        """
+        rows = self.open_positions()
+        if rows is None or symbols is None:
+            return rows
+        wanted = {str(s) for s in symbols}
+        return {str(sym): float(qty) for sym, qty in rows.items() if str(sym) in wanted}
+
+    def funding_income_history(self, symbol: str, start_ts: float, end_ts: float,
+                               limit: int = 100) -> list[dict] | None:
+        """只读查询资金费收支流水（统一格式 [{"ts","income","symbol","type"}]）。
+
+        income 带符号（正=收到，负=支付），单位 USD；不支持/纸面客户端返回 None。
+        """
+        return None
+
     def query_order(self, client_order_id: str, symbol: str) -> OrderState | None:
         """按幂等单号查单。不支持/无记录返回 None，查无此单返回 OrderState(found=False)。"""
         return None
@@ -472,26 +523,27 @@ class TradingClient(ABC):
         """1 张合约 = 多少个币（instrument() 之后可调用）。"""
         return 1.0
 
-    # ---- 直连白名单划转 / 提现（纸面完整模拟；真实客户端待正式 API 权限接入）----
+    # ---- 直连白名单划转 / 提现（五所真实客户端均已覆盖；未覆盖的默认安全失败）----
     def transfer_futures_to_spot(self, amount: float) -> TransferResult:
         return TransferResult(False, self.name, "futures_to_spot", float(amount),
-                              error="实盘内部划转待接入（正式 API Key 开通划转/提现权限后启用）")
+                              error="该客户端未实现实盘内部划转")
 
     def transfer_spot_to_futures(self, amount: float) -> TransferResult:
         return TransferResult(False, self.name, "spot_to_futures", float(amount),
-                              error="实盘内部划转待接入（正式 API Key 开通划转/提现权限后启用）")
+                              error="该客户端未实现实盘内部划转")
 
     def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
         return TransferResult(False, self.name, "withdraw", float(amount),
-                              error="实盘提现待接入（正式 API Key 开通提现权限并配置白名单后启用）")
+                              error="该客户端未实现实盘提现")
 
     def withdraw_status(self, transfer_id: str) -> TransferResult:
         return TransferResult(False, self.name, "withdraw_status",
-                              error="实盘提现状态查询待接入")
+                              error="该客户端未实现实盘提现状态查询")
 
-    def credit_spot_deposit(self, amount: float) -> TransferResult:
+    def credit_spot_deposit(self, amount: float, since_ts: float | None = None,
+                            gross_amount: float | None = None) -> TransferResult:
         return TransferResult(False, self.name, "deposit_credit", float(amount),
-                              error="实盘充值到账核对待接入")
+                              error="该客户端未实现实盘充值到账核对")
 
     # ---- 复用逻辑 ----
     def qty_for_notional(self, symbol: str, usd: float, price: float, mult: float = 1.0) -> tuple[float, InstrumentRules]:

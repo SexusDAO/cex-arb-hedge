@@ -78,11 +78,11 @@ def scenario_single_leg_missing(results: list[bool]) -> None:
         expect(results, "巡检识别单腿缺失 → EMERGENCY",
                chk.level == LEVEL_EMERGENCY and any("单腿缺失" in s for s in chk.issues),
                f"{chk.level} {chk.issues}")
-        expect(results, "剩余多腿已市价平掉、仓位清零、记录为紧急风控",
+        expect(results, "剩余多腿已市价平掉、仓位清零、记录为紧急风控并因外部篡改停机",
                len(store.positions) == 0 and is_flat(clients) and len(store.trades) == 1
                and store.trades[0]["reason"].startswith("紧急风控")
-               and not store.halted,
-               f"positions={len(store.positions)} trades={store.trades}")
+               and store.halted and "外部持仓篡改" in (store.halt_reason or ""),
+               f"positions={len(store.positions)} halted={store.halted} reason={store.halt_reason}")
         pause_need = settings.EMERGENCY_PAUSE_MIN * 60.0
         cd_need = settings.EMERGENCY_COOLDOWN_MIN * 60.0
         expect(results, "紧急平仓后同币冷却更长 + 全局风险暂停",
@@ -725,15 +725,51 @@ def scenario_funding_final_hour_guard(results: list[bool]) -> None:
            d4_out and abs(u4_out - (nxt4 - 3600.0)) < 1e-6 and "4h 周期" in w4_out
            and not d4_in, f"out={d4_out}/{w4_out} in={d4_in}/{w4_in}")
 
-    # 两腿周期不同：只要 >1h 腿还没入窗就拦截；1h 腿本身不受限
+    # 两腿周期不同：≤1h 短周期腿为收款腿时可提前入场；为付费腿时仍按 >1h 腿窗口拦截
     mix = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
                    long_interval_h=1.0, long_next_ts=BASE_T + 3000.0,
                    short_interval_h=8.0, short_next_ts=nxt)
     d_mix, why_mix, until_mix = entry_funding_timing_guard(mix, BASE_T)
-    expect(results, "混合周期：1h 腿不限制，但 8h 腿距结算 7h → 整对拦截",
-           d_mix and "空腿 bybit" in why_mix and "多腿" not in why_mix
-           and abs(until_mix - (nxt - 3600.0)) < 1e-6,
+    expect(results, "混合周期（1h 多腿负费率收款 + 8h 空腿距结算 7h）：1h 腿收款 → 放行提前进场",
+           not d_mix and why_mix == "" and until_mix == 0.0,
            f"deferred={d_mix} until={until_mix - BASE_T:.0f}s {why_mix}")
+    mix4 = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                    long_interval_h=1.0, long_next_ts=BASE_T + 3000.0,
+                    short_interval_h=4.0, short_next_ts=BASE_T + 2 * 3600.0)
+    d_mix4, why_mix4, _ = entry_funding_timing_guard(mix4, BASE_T)
+    expect(results, "混合周期（1h 多腿收款 + 4h 空腿距结算 2h）：同样放行",
+           not d_mix4 and why_mix4 == "", f"deferred={d_mix4} {why_mix4}")
+    mix_short = make_opp("A", "binance", 0.0, "bybit", 1.0, price=1.0, price_gap=-0.1,
+                         long_interval_h=8.0, long_next_ts=nxt,
+                         short_interval_h=1.0, short_next_ts=BASE_T + 3000.0)
+    d_ms, why_ms, _ = entry_funding_timing_guard(mix_short, BASE_T)
+    expect(results, "混合周期（8h 多腿距结算 7h + 1h 空腿正费率收款）：1h 空腿收款 → 放行",
+           not d_ms and why_ms == "", f"deferred={d_ms} {why_ms}")
+    mix_pay = make_opp("A", "binance", 1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                       long_interval_h=1.0, long_next_ts=BASE_T + 3000.0,
+                       short_interval_h=8.0, short_next_ts=nxt)
+    d_mp, why_mp, until_mp = entry_funding_timing_guard(mix_pay, BASE_T)
+    expect(results, "混合周期（1h 多腿正费率付费 + 8h 空腿距结算 7h）：短周期腿非收款 → 仍拦截",
+           d_mp and "空腿 bybit" in why_mp and abs(until_mp - (nxt - 3600.0)) < 1e-6,
+           f"deferred={d_mp} until={until_mp - BASE_T:.0f}s {why_mp}")
+    mix_pay_s = make_opp("A", "binance", 0.0, "bybit", -1.0, price=1.0, price_gap=-0.1,
+                         long_interval_h=8.0, long_next_ts=nxt,
+                         short_interval_h=1.0, short_next_ts=BASE_T + 3000.0)
+    d_mps, why_mps, _ = entry_funding_timing_guard(mix_pay_s, BASE_T)
+    expect(results, "混合周期（8h 多腿距结算 7h + 1h 空腿负费率付费）：短周期腿非收款 → 仍拦截",
+           d_mps and "多腿 binance" in why_mps, f"deferred={d_mps} {why_mps}")
+    mix_zero = make_opp("A", "binance", 0.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                        long_interval_h=1.0, long_next_ts=BASE_T + 3000.0,
+                        short_interval_h=8.0, short_next_ts=nxt)
+    d_mz, why_mz, _ = entry_funding_timing_guard(mix_zero, BASE_T)
+    expect(results, "混合周期（1h 腿费率 0 非收款）：仍拦截",
+           d_mz and "空腿 bybit" in why_mz, f"deferred={d_mz} {why_mz}")
+    both_slow = make_opp("A", "binance", -1.0, "bybit", 1.0, price=1.0, price_gap=-0.1,
+                         long_interval_h=4.0, long_next_ts=BASE_T + 2 * 3600.0,
+                         short_interval_h=8.0, short_next_ts=nxt)
+    d_bs, why_bs, _ = entry_funding_timing_guard(both_slow, BASE_T)
+    expect(results, "两腿均 >1h：即使都是收款腿，仍按各自最后窗口拦截",
+           d_bs and "多腿 binance" in why_bs and "空腿 bybit" in why_bs, f"{d_bs} {why_bs}")
     only1h = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
                       long_interval_h=1.0, long_next_ts=BASE_T + 3000.0,
                       short_interval_h=1.0, short_next_ts=BASE_T + 3000.0)
@@ -798,6 +834,38 @@ def scenario_funding_final_hour_guard(results: list[bool]) -> None:
         expect(results, "1h 结算候选：不受最后 1h 窗口限制，立即开仓",
                len(store.positions) == 1 and store.positions[0].coin == "A",
                f"positions={[p.coin for p in store.positions]} logs={[l for l in logs if '入场' in l]}")
+
+    # 集成：混合周期（1h 收款多腿 + 8h 空腿距结算 7h）允许提前开仓；1h 付费腿仍拦截
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        nxt1 = BASE_T + 3000.0
+        mix_opp = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1,
+                           long_interval_h=1.0, long_next_ts=nxt1,
+                           short_interval_h=8.0, short_next_ts=nxt)
+        src.opps = [mix_opp]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0, 1.0, 1.0, nxt1),
+                                             ("bybit", 0.0, 1.0, 1.0, 8.0, nxt)])]}
+        out = eng.run_once()
+        expect(results, "混合周期 1h 收款腿：8h 空腿距结算 7h 也允许立即开仓",
+               len(store.positions) == 1 and store.positions[0].coin == "A",
+               f"positions={[p.coin for p in store.positions]} logs={[l for l in logs if '入场' in l]}")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        nxt1 = BASE_T + 3000.0
+        pay_opp = make_opp("A", "binance", 0.5, "bybit", 1.5, price=1.0, price_gap=-0.1,
+                           long_interval_h=1.0, long_next_ts=nxt1,
+                           short_interval_h=8.0, short_next_ts=nxt)
+        src.opps = [pay_opp]
+        src.quotes = {"A": [make_quote("A", [("binance", 0.5, 1.0, 1.0, 1.0, nxt1),
+                                             ("bybit", 1.5, 1.0, 1.0, 8.0, nxt)])]}
+        out = eng.run_once()
+        expect(results, "混合周期 1h 付费腿：8h 空腿未入窗 → 仍被保护拦截，不下单",
+               len(store.positions) == 0 and total_calls(clients) == 0
+               and any("入场保护" in l and "最后入场窗口" in l for l in logs),
+               f"positions={[p.coin for p in store.positions]} calls={total_calls(clients)} "
+               f"logs={[l for l in logs if '入场' in l]}")
 
     # 集成：轮换候选在窗口外 → 暂缓轮换、保留原仓、不平旧仓；到窗口内再轮换
     with tempfile.TemporaryDirectory() as tmp:

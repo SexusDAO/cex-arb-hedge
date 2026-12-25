@@ -10,14 +10,17 @@ import hashlib
 import hmac
 import json
 import time
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
-                                   OrderResult, OrderState, RiskInfo, TradingClient,
-                                   is_uncertain_error, make_client_order_id,
+from executor.clients.base import (BUY, DEPOSIT_MATCH_LOOKBACK_S, HttpGetRetryable, InstrumentRules,
+                                   LiveClientUnavailable, OrderResult, OrderState, RiskInfo,
+                                   TRANSFER_FAILED, TRANSFER_PENDING, TRANSFER_SUCCESS, TradingClient,
+                                   TransferResult, deposit_amount_matches, is_uncertain_error,
+                                   make_client_order_id, normalize_exchange_ts,
                                    request_get_with_retry, retry_after_seconds)
 
 
@@ -27,6 +30,13 @@ class OkxClient(TradingClient):
     live_tested = False
     BASE = "https://www.okx.com"
     PUBLIC_MARKET_PATHS = frozenset({"/api/v5/market/ticker", "/api/v5/market/books"})
+    NETWORK_CHAINS = {
+        "TRC20": "USDT-TRC20", "TRON": "USDT-TRC20", "TRX": "USDT-TRC20",
+        "ERC20": "USDT-ERC20", "ETH": "USDT-ERC20", "ETHEREUM": "USDT-ERC20",
+        "BEP20": "USDT-BEP20", "BSC": "USDT-BEP20", "BNB": "USDT-BEP20",
+    }
+    FUNDING_ACCOUNT = "6"
+    TRADING_ACCOUNT = "18"
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
                  proxies: dict | None = None, timeout: float = 5.0,
@@ -51,6 +61,9 @@ class OkxClient(TradingClient):
         self._fees: dict[str, float] = {}
         self._mult: dict[str, float] = {}
         self._pos_mode: str | None = None
+        self._claimed_deposit_ids: set[str] = set()
+        self._deposit_to_account: dict[str, str] = {}
+        self._last_deposit_chain: str = ""
 
     # ---------------- 基础 ----------------
     @staticmethod
@@ -399,3 +412,244 @@ class OkxClient(TradingClient):
             if sym and abs(qty) > 1e-12:
                 out[sym] = out.get(sym, 0.0) + qty
         return out
+
+    def funding_income_history(self, symbol: str, start_ts: float, end_ts: float,
+                               limit: int = 100) -> list[dict] | None:
+        # OKX 账单 type=8 即资金费；balChg 带符号（正=收到，负=支付）
+        rows = self._request("GET", "/api/v5/account/bills", query={
+            "instId": symbol,
+            "type": "8",
+            "begin": int(float(start_ts) * 1000),
+            "end": int(float(end_ts) * 1000),
+            "limit": int(limit),
+        }, signed=True)
+        out: list[dict] = []
+        for r in rows if isinstance(rows, list) else []:
+            if not isinstance(r, dict):
+                continue
+            raw_inc = r.get("balChg")
+            if raw_inc in (None, ""):
+                raw_inc = r.get("pnl") if r.get("pnl") not in (None, "") else r.get("sz")
+            try:
+                inc = float(raw_inc or 0.0)
+            except (TypeError, ValueError):
+                continue
+            ts = normalize_exchange_ts(r.get("ts"))
+            if ts <= 0:
+                continue
+            out.append({"ts": ts, "income": inc,
+                        "symbol": str(r.get("instId") or symbol),
+                        "type": str(r.get("type") or "8"), "asset": str(r.get("ccy") or ""),
+                        "income_id": str(r.get("billId") or "")})
+        out.sort(key=lambda x: x["ts"])
+        return out
+
+    def get_positions(self, symbols: list[str] | None = None) -> dict[str, float] | None:
+        if symbols is None:
+            return self.open_positions()
+        out: dict[str, float] = {}
+        try:
+            for sym in [str(s) for s in symbols]:
+                rows = self._request("GET", "/api/v5/account/positions",
+                                     query={"instId": sym}, signed=True) or []
+                for r in rows:
+                    s = str(r.get("instId") or sym)
+                    qty = self._signed_position(r)
+                    if s and abs(qty) > 1e-12:
+                        out[s] = out.get(s, 0.0) + qty
+        except Exception:  # noqa: BLE001
+            return None
+        return out
+
+    # ---------------- 直连划转 / 提现 / 到账 ----------------
+    @staticmethod
+    def _fmt(amount: float) -> str:
+        return f"{float(amount):.8f}".rstrip("0").rstrip(".")
+
+    def _chain(self, network: str) -> str:
+        raw = str(network or "").strip().upper()
+        if raw.startswith("USDT-"):
+            return raw
+        return self.NETWORK_CHAINS.get(raw) or (f"USDT-{raw}" if raw else "")
+
+    def _transfer_asset(self, amount: float, from_acct: str, to_acct: str,
+                        action: str) -> TransferResult:
+        amount = float(amount)
+        cid = uuid.uuid4().hex
+        body = {"ccy": "USDT", "amt": self._fmt(amount), "from": from_acct, "to": to_acct,
+                "clientId": cid}
+        try:
+            data = self._request("POST", "/api/v5/asset/transfer", body=body, signed=True) or []
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, action, amount,
+                                  error=f"okx {action} 失败：{str(exc)[:180]}")
+        row = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else (
+            data if isinstance(data, dict) else {})
+        raw = dict(row)
+        trans_id = str(raw.get("transId") or "")
+        state = ""
+        if trans_id:
+            try:
+                st = self._request("GET", "/api/v5/asset/transfer-state",
+                                   query={"transId": trans_id}, signed=True) or []
+                srow = st[0] if isinstance(st, list) and st and isinstance(st[0], dict) else (
+                    st if isinstance(st, dict) else {})
+                state = str(srow.get("state") or "").lower()
+            except Exception:  # noqa: BLE001
+                state = ""
+        raw["state"] = state
+        if state == "failed":
+            return TransferResult(False, self.name, action, amount,
+                                  error=f"okx {action} 划转状态 failed transId={trans_id}", raw=raw)
+        return TransferResult(True, self.name, action, amount, net_amount=amount,
+                              transfer_id=trans_id, status=TRANSFER_SUCCESS, raw=raw)
+
+    def transfer_futures_to_spot(self, amount: float) -> TransferResult:
+        # OKX 交易账户(18) → 资金账户(6)，提现只能从资金账户发起
+        return self._transfer_asset(amount, self.TRADING_ACCOUNT, self.FUNDING_ACCOUNT,
+                                    "futures_to_spot")
+
+    def transfer_spot_to_futures(self, amount: float) -> TransferResult:
+        # 充值若直接进入交易账户(18)则无需划转；否则从资金账户(6)划入交易账户(18)
+        to_acct = self._deposit_to_account.get(self._last_deposit_chain, "")
+        if to_acct == self.TRADING_ACCOUNT:
+            amount = float(amount)
+            return TransferResult(True, self.name, "spot_to_futures", amount, net_amount=amount,
+                                  status=TRANSFER_SUCCESS,
+                                  raw={"account_to": to_acct, "chain": self._last_deposit_chain})
+        return self._transfer_asset(amount, self.FUNDING_ACCOUNT, self.TRADING_ACCOUNT,
+                                    "spot_to_futures")
+
+    def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
+        amount = float(amount)
+        chain = self._chain(network)
+        try:
+            rows = self._request("GET", "/api/v5/asset/currencies",
+                                 query={"ccy": "USDT"}, signed=True) or []
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"okx 提现手续费查询失败：{str(exc)[:180]}")
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("chain") or "").upper() == chain), None)
+        if row is None:
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"okx 未找到 USDT 链 {chain} 的提现配置")
+        can_wd = row.get("canWd")
+        if can_wd is False or str(can_wd).strip().lower() == "false":
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"okx 链 {chain} 当前暂停提现")
+        fee = float(row.get("fee") or row.get("minFee") or 0.0)
+        amt = amount - fee
+        if amt <= 0:
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error="提现金额不足以覆盖 OKX 提现手续费")
+        cid = uuid.uuid4().hex
+        body = {"ccy": "USDT", "amt": self._fmt(amt), "dest": "4", "chain": chain,
+                "toAddr": f"{address}:{memo}" if memo else address, "clientId": cid}
+        try:
+            data = self._request("POST", "/api/v5/asset/withdrawal", body=body, signed=True) or []
+        except Exception as exc:  # noqa: BLE001
+            if is_uncertain_error(exc):
+                raise
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"okx 提现被拒绝：{str(exc)[:180]}")
+        wrow = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else (
+            data if isinstance(data, dict) else {})
+        raw = dict(wrow)
+        return TransferResult(True, self.name, "withdraw", amount, fee_usd=fee, net_amount=amt,
+                              transfer_id=str(raw.get("wdId") or ""),
+                              status=TRANSFER_PENDING, raw=raw)
+
+    def withdraw_status(self, transfer_id: str) -> TransferResult:
+        try:
+            rows = self._request("GET", "/api/v5/asset/withdrawal-history",
+                                 query={"wdId": transfer_id}, signed=True) or []
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error=f"okx 提现状态查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = rows if isinstance(rows, list) else []
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("wdId") or "") == str(transfer_id)), None)
+        if row is None and rows and isinstance(rows[0], dict):
+            row = rows[0]
+        if row is None:
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error="okx 暂未查询到提现记录", status=TRANSFER_PENDING)
+        state = str(row.get("state") or "").strip()
+        amt = float(row.get("amt") or 0.0)
+        fee = float(row.get("fee") or 0.0)
+        raw = dict(row)
+        if state == "2":
+            return TransferResult(True, self.name, "withdraw_status", amt, fee_usd=fee,
+                                  net_amount=amt, transfer_id=transfer_id,
+                                  status=TRANSFER_SUCCESS, raw=raw)
+        if state in ("-1", "-2"):
+            return TransferResult(False, self.name, "withdraw_status", amt, fee_usd=fee,
+                                  transfer_id=transfer_id, status=TRANSFER_FAILED, final=True,
+                                  error=f"okx 提现失败/取消 state={state}", raw=raw)
+        return TransferResult(True, self.name, "withdraw_status", amt, fee_usd=fee,
+                              net_amount=amt, transfer_id=transfer_id,
+                              status=TRANSFER_PENDING, raw=raw)
+
+    def _load_deposit_destinations(self) -> None:
+        try:
+            rows = self._request("GET", "/api/v5/asset/deposit-address",
+                                 query={"ccy": "USDT"}, signed=True) or []
+        except Exception:  # noqa: BLE001
+            return
+        for a in rows if isinstance(rows, list) else []:
+            if isinstance(a, dict) and a.get("chain"):
+                self._deposit_to_account[str(a["chain"])] = str(a.get("to") or "")
+
+    def credit_spot_deposit(self, amount: float, since_ts: float | None = None,
+                            gross_amount: float | None = None) -> TransferResult:
+        amount = float(amount)
+        now = time.time()
+        since = float(since_ts) if since_ts else now - 3600.0
+        start_s = max(0.0, since - DEPOSIT_MATCH_LOOKBACK_S)
+        start_ms = int(start_s * 1000)
+        end_ms = int((now + 60.0) * 1000)
+        try:
+            rows = self._request("GET", "/api/v5/asset/deposit-history", query={
+                "ccy": "USDT", "before": str(start_ms), "after": str(end_ms), "limit": "100",
+            }, signed=True) or []
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error=f"okx 充值记录查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = rows if isinstance(rows, list) else []
+        candidates: list[tuple[float, dict]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("state") or "").strip() != "2":
+                continue
+            if str(r.get("ccy") or "USDT").upper() != "USDT":
+                continue
+            rid = str(r.get("depId") or r.get("txId") or "")
+            if rid and rid in self._claimed_deposit_ids:
+                continue
+            ts = normalize_exchange_ts(r.get("ts"))
+            if ts and ts < start_s - 60.0:
+                continue
+            credited = float(r.get("amt") or 0.0)
+            if not deposit_amount_matches(credited, amount, gross_amount):
+                continue
+            candidates.append((ts, r))
+        if not candidates:
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error="okx 尚未查询到匹配的 USDT 充值到账记录",
+                                  status=TRANSFER_PENDING)
+        candidates.sort(key=lambda x: x[0])
+        row = candidates[0][1]
+        rid = str(row.get("depId") or row.get("txId") or "")
+        if rid:
+            self._claimed_deposit_ids.add(rid)
+        self._last_deposit_chain = str(row.get("chain") or "")
+        if self._last_deposit_chain and self._last_deposit_chain not in self._deposit_to_account:
+            self._load_deposit_destinations()
+        credited = float(row.get("amt") or 0.0)
+        return TransferResult(True, self.name, "deposit_credit", amount, fee_usd=0.0,
+                              net_amount=credited, transfer_id=str(row.get("txId") or rid),
+                              status=TRANSFER_SUCCESS, raw=dict(row))

@@ -1130,10 +1130,11 @@ def scenario_6_ledger(results: list[bool]) -> None:
         events = _read_jsonl(aud / EVENTS_FILE)
         close_rec = trades[1] if len(trades) > 1 else {}
         cdata = close_rec.get("data") or {}
-        expect(results, "单腿缺失紧急平仓：仍正常平仓清仓（账本写入不阻塞风控）",
+        expect(results, "单腿缺失紧急平仓：残余已平掉并因外部持仓篡改停机（账本写入不阻塞风控）",
                len(store.positions) == 0 and is_flat(clients) and len(store.trades) == 1
-               and not store.halted and gout["state"] == "NORMAL",
-               f"pos={len(store.positions)} state={gout['state']}")
+               and store.halted and gout["state"] == "HALTED"
+               and any(e["type"] == "EXTERNAL_POSITION_TAMPERED" for e in events),
+               f"pos={len(store.positions)} state={gout['state']} halted={store.halted}")
         expect(results, "CLOSE 交易终态：成交价/费用/资金费/基差/最终净利/轮换原因齐全",
                len(trades) == 2 and close_rec["type"] == "CLOSE"
                and close_rec["trade_id"] == pos.id
@@ -1150,11 +1151,11 @@ def scenario_6_ledger(results: list[bool]) -> None:
                f"close_keys={sorted(cdata)[:12] if cdata else None}")
         em = [e for e in events if e["type"] == "EMERGENCY_CLOSE"]
         tr = [e for e in events if e["type"] == "STATE_TRANSITION"]
-        expect(results, "事件链：EMERGENCY_CLOSE(closed=True) + 状态转换 NORMAL→EMERGENCY→NORMAL",
+        expect(results, "事件链：EMERGENCY_CLOSE(closed=True) + 状态转换 NORMAL→EMERGENCY→HALTED",
                len(em) == 1 and em[0]["data"].get("closed") is True
                and em[0]["data"].get("position_id") == pos.id
                and any(e["data"].get("from") == "NORMAL" and e["data"].get("to") == "EMERGENCY" for e in tr)
-               and any(e["data"].get("from") == "EMERGENCY" and e["data"].get("to") == "NORMAL" for e in tr),
+               and any(e["data"].get("from") == "NORMAL" and e["data"].get("to") == "HALTED" for e in tr),
                f"em={len(em)} tr={[(e['data'].get('from'), e['data'].get('to')) for e in tr]}")
         ver = led.verify()
         expect(results, "健康路径全链路哈希链校验通过", ver["ok"], str(ver.get("issues")))
@@ -1172,14 +1173,14 @@ def scenario_6_ledger(results: list[bool]) -> None:
                f"calls={boom.calls}")
         clients["bybit"].positions[pos.short_symbol] = 0.0
         gout = eng.run_guard_once()
-        expect(results, "账本写入抛异常：不影响紧急平仓与成交记录，状态可恢复 NORMAL",
+        expect(results, "账本写入抛异常：不影响紧急平仓与成交记录，外部篡改后正常停机",
                len(store.positions) == 0 and is_flat(clients) and len(store.trades) == 1
-               and not store.halted and gout["state"] == "NORMAL",
+               and store.halted and gout["state"] == "HALTED",
                f"positions={len(store.positions)} state={gout['state']}")
         rep = eng.status_report()
         expect(results, "status_report 容错：ledger 返回 error 对象、ledger_verify 为 None、查询正常",
                rep["ledger"] == {"error": "ledger boom summary"}
-               and rep["ledger_verify"] is None and rep["state"]["state"] == "NORMAL"
+               and rep["ledger_verify"] is None and rep["state"]["state"] == "HALTED"
                and rep["trades"] == 1, str(rep["ledger"]))
 
     # ---- CLI：--ledger-verify / --backup-ledger ----

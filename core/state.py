@@ -143,6 +143,7 @@ class StateStore:
         self.realized_usd: float = 0.0               # 已实现（预估）累计盈亏
         self.funding_usd: float = 0.0                # 已实现（预估）累计资费
         self.risk_pause_until: float = 0.0           # 紧急风控后全局暂停开新仓截止时间
+        self.pending_income_sync: list[dict[str, Any]] = []  # 已平仓但尚未用交易所流水校准的结算事件
         # 运行状态机（NORMAL/DEGRADED/RECOVERING/EMERGENCY/HALTED）
         self.runtime_state: str = rs.NORMAL
         self.state_reason: str = ""
@@ -168,6 +169,8 @@ class StateStore:
         self.realized_usd = float(data.get("realized_usd", 0.0))
         self.funding_usd = float(data.get("funding_usd", 0.0))
         self.risk_pause_until = float(data.get("risk_pause_until", 0.0))
+        self.pending_income_sync = [dict(x) for x in (data.get("pending_income_sync") or [])
+                                    if isinstance(x, dict)]
         self.state_reason = str(data.get("state_reason", ""))
         self.state_changed_ts = float(data.get("state_changed_ts", 0.0))
         self.state_history = [dict(h) for h in (data.get("state_history") or []) if isinstance(h, dict)][-100:]
@@ -198,6 +201,7 @@ class StateStore:
             "realized_usd": round(self.realized_usd, 6),
             "funding_usd": round(self.funding_usd, 6),
             "risk_pause_until": round(self.risk_pause_until, 3),
+            "pending_income_sync": self.pending_income_sync[-200:],
             "runtime_state": self.runtime_state,
             "state_reason": self.state_reason,
             "state_changed_ts": round(self.state_changed_ts, 3),

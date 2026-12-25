@@ -18,9 +18,12 @@ import engine as engine_mod
 from config import settings
 from config.console import ensure_utf8_stdout
 from core.alerts import AlertManager
+from core.cashflow import record_settlement, schedule_income_sync
 from core.ledger import LEDGER_FILE, AuditLedger
-from core.maintenance import profit_leg_ttf_guard, reconcile_state_on_startup
-from core.policy import funding_both_legs_settled
+from core.maintenance import (HedgeCheck, profit_leg_ttf_guard, reconcile_positions_runtime,
+                              reconcile_state_on_startup)
+from core.policy import (RotationPolicy, funding_both_legs_settled,
+                         scheduled_funding_income_usd)
 from core.state import Position, StateStore
 from engine import depth_vwap_impact_bps
 from executor.clients.base import (BUY, SELL, LiveClientUnavailable, OrderResult, OrderState,
@@ -32,7 +35,7 @@ from executor.clients.bybit import BybitClient
 from executor.clients.gate import GateClient
 from executor.clients.okx import OkxClient
 from executor.clients.paper import PaperClient
-from executor.atomic_order import (AtomicHedgeExecutor, CLOSE_NAKED, CLOSED,
+from executor.atomic_order import (AtomicHedgeExecutor, CLOSE_NAKED, CLOSED, CloseReport,
                                    PARTIAL_UNCERTAIN)
 from executor.scale_in import (B_UNCERTAIN, HEDGED, NAKED, UNCERTAIN, ScaleInReport,
                                ScaledHedgeExecutor)
@@ -417,6 +420,573 @@ def scenario_reconcile_direct(results: list[bool]) -> None:
 
 
 # ====================================================================== 6 启动对账（main）
+class FakeSymbolLive(FakeLive):
+    """支持轻量指定 symbol 查询的运行期对账假客户端。"""
+
+    def __init__(self, name: str, positions=None, *, error: Exception | None = None,
+                 get_result=None) -> None:
+        super().__init__(name, positions, error=error)
+        self.get_calls: list[list[str]] = []
+        self.get_error = error
+        self.get_result = get_result
+
+    def get_positions(self, symbols=None):
+        self.get_calls.append(list(symbols or []))
+        if self.get_error is not None:
+            raise self.get_error
+        if self.get_result is not None:
+            return self.get_result
+        return {s: float((self.positions or {}).get(s, 0.0)) for s in (symbols or [])}
+
+
+def scenario_runtime_reconcile(results: list[bool]) -> None:
+    print("\n优化 5.1：运行期持续对账（轻量指定 symbol 扫描外部孤立持仓/幽灵仓 + 立即停机告警）")
+    with settings_override(RECONCILE_TOL_PCT=0.01, RUNTIME_RECONCILE_MIN_LOT_QTY=0.0,
+                           RUNTIME_RECONCILE_ENABLED=True,
+                           RUNTIME_RECONCILE_INTERVAL_S=60.0), tempfile.TemporaryDirectory() as tmp:
+        store = StateStore(Path(tmp) / "state.json")
+        store.add_position(make_position("A", "binance", "bybit", qty_long=100.0, qty_short=100.0))
+        b = FakeSymbolLive("binance", {"AUSDT": 100.0})
+        y = FakeSymbolLive("bybit", {"AUSDT": -100.0})
+        lfn = lambda client, sym: 0.01
+        res = reconcile_positions_runtime(store, {"binance": b, "bybit": y}, min_lot_fn=lfn)
+        expect(results, "两腿实际与账本一致：运行期对账通过且仅按腿 symbol 轻量查询",
+               res.ok and not res.skipped and res.mode == "runtime" and not res.tampered
+               and b.get_calls == [["AUSDT"]] and y.get_calls == [["AUSDT"]]
+               and "运行期对账通过" in res.summary(),
+               f"{res.summary()} calls={b.get_calls}/{y.get_calls}")
+
+        b_small = FakeSymbolLive("binance", {"AUSDT": 100.005})
+        res_small = reconcile_positions_runtime(
+            store, {"binance": b_small, "bybit": FakeSymbolLive("bybit", {"AUSDT": -100.0})},
+            min_lot_qty=0.01)
+        expect(results, "差异小于 Min_Lot_Size：视为正常取整残差，不误杀",
+               res_small.ok and not res_small.tampered, res_small.summary())
+
+        b_bad = FakeSymbolLive("binance", {"AUSDT": 90.0})
+        res_bad = reconcile_positions_runtime(
+            store, {"binance": b_bad, "bybit": FakeSymbolLive("bybit", {"AUSDT": -100.0})},
+            min_lot_qty=0.01)
+        expect(results, "Δ 超过 Min_Lot_Size：判外部篡改，残余孤立持仓涵盖两腿实际持仓",
+               (not res_bad.ok) and res_bad.tampered and len(res_bad.mismatches) == 1
+               and any("持仓不一致" in x for x in res_bad.issues)
+               and {r["side"] for r in res_bad.residuals} == {"long", "short"}
+               and "运行期对账异常" in res_bad.summary(),
+               f"{res_bad.issues} residuals={res_bad.residuals}")
+
+        b_none = FakeSymbolLive("binance", {"AUSDT": 100.0})
+        y_none = FakeSymbolLive("bybit", {"AUSDT": -100.0}, get_result=None)
+        y_none.get_error = RuntimeError("query timeout")
+        res_err = reconcile_positions_runtime(store, {"binance": b_none, "bybit": y_none}, min_lot_fn=lfn)
+        expect(results, "查询异常/返回 None：仅记 query_errors，不误判为篡改",
+               (not res_err.tampered) and res_err.query_errors and not res_err.mismatches
+               and res_err.checked_legs == 2, res_err.summary())
+
+        res_skip = reconcile_positions_runtime(store, {"binance": PaperClient("binance"), "bybit": PaperClient("bybit")})
+        expect(results, "纸面模式（无 live 客户端）：直接跳过运行期对账",
+               res_skip.ok and res_skip.skipped and not res_skip.tampered, res_skip.summary())
+
+        # 引擎接入：run_once 开头对账发现单腿消失 → 立即市价平残余 + HALTED + 审计 + CRITICAL 告警，不再拉信号
+        clock = Clock()
+        eng, src, paper, store2, logs = build_engine(tmp, clock)
+        pos = make_position("A", "binance", "bybit", qty_long=100.0, qty_short=100.0)
+        store2.add_position(pos)
+        paper["binance"].positions["AUSDT"] = 100.0
+        paper["bybit"].positions["AUSDT"] = 0.0
+        eng.clients = {
+            "binance": FakeSymbolLive("binance", {"AUSDT": 100.0}),
+            "bybit": FakeSymbolLive("bybit", {"AUSDT": 0.0}),
+        }
+        alerts = FakeAlerts()
+        eng.alerts = alerts
+        led_dir = Path(tmp) / "ledger_rt"
+        eng.ledger = AuditLedger(led_dir, enabled=True, clock=clock.now)
+        polled: list[int] = []
+        orig_poll = eng.listener.poll_all
+
+        def _poll(*a, **k):
+            polled.append(1)
+            return orig_poll(*a, **k)
+
+        eng.listener.poll_all = _poll
+        out = eng.run_once()
+        ev = [json.loads(line) for line in eng.ledger.event_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()]
+        ev = [e for e in ev if e.get("type") == "EXTERNAL_POSITION_TAMPERED"]
+        expect(results, "run_once 对账发现单腿消失：HALTED + EXTERNAL_POSITION_TAMPERED + 残余告警",
+               out.get("halted") and store2.halted
+               and "外部持仓篡改" in (store2.halt_reason or "")
+               and len(ev) == 1 and ev[0]["data"].get("source") == "runtime_reconcile"
+               and any("residual_orphans" in ev[0]["data"] and ev[0]["data"]["residual_orphans"])
+               and any(k == "external-position-tampered" and lv == "CRITICAL"
+                       and "残余孤立持仓" in txt and "long binance AUSDT" in txt
+                       for k, lv, txt in alerts.items),
+               f"halted={store2.halted} reason={store2.halt_reason} alerts={alerts.items}")
+        expect(results, "对账停机后不进入策略信号拉取；残余多腿已立即市价平掉",
+               not polled and len(store2.positions) == 0
+               and abs(paper["binance"].positions.get("AUSDT", 0.0)) < 1e-9,
+               f"polled={len(polled)} positions={len(store2.positions)} paper={paper['binance'].positions}")
+
+
+class FakeWatchdogMonitor:
+    """只返回预设巡检快照的 Watchdog 假监控（验证双线程隔离/触发条件，不触网）。"""
+
+    def __init__(self, chk: HedgeCheck) -> None:
+        self.chk = chk
+        self.calls = 0
+
+    def check(self, pos, now: float) -> HedgeCheck:
+        self.calls += 1
+        return self.chk
+
+
+def scenario_watchdog(results: list[bool]) -> None:
+    print("\n优化 5.2：独立 Watchdog 线程（单腿/净敞口异常或强平消耗超阈值 → 标志位 + 直接市价全平）")
+
+    def _mk_chk(actual_short: float = -100.0, liq_l: float = 12.0, liq_s: float = 15.0) -> HedgeCheck:
+        return HedgeCheck(position_id="pos-A-1", coin="A", ts=BASE_T, data_ok=True,
+                          actual_long_base=100.0, actual_short_base=actual_short,
+                          expected_long_base=100.0, expected_short_base=-100.0,
+                          liq_dist_long_pct=liq_l, liq_dist_short_pct=liq_s,
+                          mark_long=1.0, mark_short=1.0, current_gap_pct=0.0, entry_gap_pct=0.0)
+
+    base_kw = dict(WATCHDOG_ENABLED=True, WATCHDOG_INTERVAL_S=0.05, WATCHDOG_MAIN_STALE_S=12.0,
+                   DELEVER_ENABLED=True, DELEVER_TRIGGER_CONSUMED_PCT=30.0,
+                   DELEVER_MAX_STEPS=3, HEDGE_DELTA_CLOSE_PCT=1.0)
+    with settings_override(**base_kw), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        eng.alerts = FakeAlerts()
+        led_dir = Path(tmp) / "ledger_wd"
+        eng.ledger = AuditLedger(led_dir, enabled=True, clock=clock.now)
+        clients["binance"].positions["AUSDT"] = 100.0
+        clients["bybit"].positions["AUSDT"] = -100.0
+        now = clock.now()
+        pos = make_position("A", "binance", "bybit", qty_long=100.0, qty_short=100.0,
+                            init_liq_dist_long_pct=20.0, init_liq_dist_short_pct=20.0,
+                            last_monitor_ts=now - 1.0)
+        store.add_position(pos)
+        chk = _mk_chk()
+
+        # 主线程巡检新鲜（1s 前）：消耗 40% 仍交给主线程 30% 分级减仓，Watchdog 不抢跑
+        why = eng._watchdog_risk_reason(pos, chk, now)
+        fired = eng.watchdog_tick(monitor=FakeWatchdogMonitor(chk), now=now)
+        expect(results, "主线程巡检新鲜：消耗 40% 不抢跑（保留 30% 分级减仓语义），不误触发全平",
+               why == "" and not fired and not eng.emergency_flag and len(store.positions) == 1
+               and abs(clients["binance"].positions["AUSDT"] - 100.0) < 1e-9,
+               f"why={why} fired={len(fired)} flag={eng.emergency_flag}")
+
+        # 主线程巡检停滞（20s 前）：消耗 40% ≥ 30% → Watchdog 直接全平
+        stale_pos = store.positions[0]
+        stale_pos.last_monitor_ts = now - 20.0
+        fired = eng.watchdog_tick(monitor=FakeWatchdogMonitor(chk), now=now)
+        ev = [json.loads(line) for line in eng.ledger.event_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()]
+        wd_ev = [e for e in ev if e.get("type") == "WATCHDOG_TRIGGER"]
+        expect(results, "主线程停滞且强平消耗 ≥ DELEVER_TRIGGER_CONSUMED_PCT：标志位+直接市价全平+审计告警",
+               len(fired) == 1 and fired[0]["closed"] and not store.positions
+               and abs(clients["binance"].positions["AUSDT"]) < 1e-9
+               and abs(clients["bybit"].positions["AUSDT"]) < 1e-9
+               and eng.emergency_flag and bool(getattr(store, "emergency_flag", False))
+               and eng.watchdog_status()["trigger_count"] == 1
+               and len(wd_ev) == 1 and "强平缓冲消耗" in wd_ev[0]["data"]["reason"]
+               and any("Watchdog 最高优先风控" in l for l in logs),
+               f"fired={fired and fired[0]['reason']} flag={eng.emergency_flag} ev={len(wd_ev)}")
+
+        polled: list[int] = []
+        orig_poll = eng.listener.poll_all
+        eng.listener.poll_all = lambda *a, **k: (polled.append(1), orig_poll(*a, **k))[1]
+        out = eng.run_once()
+        expect(results, "主线程检查到 emergency_flag：立即中断本轮，不拉信号/不决策/不开仓",
+               out.get("watchdog_interrupted") and out["actions"][0].type == "NONE"
+               and not polled and eng.emergency_flag,
+               f"out={out.get('watchdog_interrupted')} polled={len(polled)}")
+        eng.acknowledge_watchdog()
+        expect(results, "主线程确认后清除紧急标志位（下一轮按冷却/暂停恢复）",
+               not eng.emergency_flag and not bool(getattr(store, "emergency_flag", True)))
+
+    # 单腿消失：即使主线程巡检新鲜也立即全平（暴风骤雨式净敞口）
+    with settings_override(**base_kw), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        eng.alerts = FakeAlerts()
+        now = clock.now()
+        pos = make_position("A", "binance", "bybit", qty_long=100.0, qty_short=100.0,
+                            init_liq_dist_long_pct=20.0, init_liq_dist_short_pct=20.0,
+                            last_monitor_ts=now - 1.0)
+        store.add_position(pos)
+        clients["binance"].positions["AUSDT"] = 100.0
+        clients["bybit"].positions["AUSDT"] = 0.0
+        fired = eng.watchdog_tick(monitor=FakeWatchdogMonitor(_mk_chk(actual_short=0.0)), now=now)
+        expect(results, "单腿缺失（净敞口 200%）→ Watchdog 无需等待主线程，立即市价平掉残余腿",
+               len(fired) == 1 and fired[0]["closed"] and not store.positions
+               and "单腿/净敞口异常" in fired[0]["reason"]
+               and abs(clients["binance"].positions["AUSDT"]) < 1e-9
+               and eng.emergency_flag, f"fired={fired and fired[0]['reason']} pend={len(store.positions)}")
+
+    # 独立线程生命周期：启动 → 自动巡检触发 → 停止/join 干净
+    with settings_override(**base_kw), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        eng.alerts = FakeAlerts()
+        now = clock.now()
+        pos = make_position("A", "binance", "bybit", qty_long=100.0, qty_short=100.0,
+                            init_liq_dist_long_pct=20.0, init_liq_dist_short_pct=20.0,
+                            last_monitor_ts=now - 30.0)
+        store.add_position(pos)
+        clients["binance"].positions["AUSDT"] = 100.0
+        clients["bybit"].positions["AUSDT"] = -100.0
+        mon = FakeWatchdogMonitor(_mk_chk())
+        eng._watchdog_monitor_factory = lambda: mon
+        started = eng.start_watchdog(force=True)
+        deadline = time.time() + 1.5
+        while time.time() < deadline and not eng.emergency_flag:
+            time.sleep(0.02)
+        alive_before = eng.watchdog_status()["alive"]
+        stopped = eng.stop_watchdog(timeout=1.0)
+        after = eng.watchdog_status()
+        expect(results, "Watchdog 独立线程：后台自动巡检触发紧急平仓，退出时 join 干净无残留线程",
+               started and alive_before and mon.calls >= 1
+               and not after["alive"] and stopped and len(store.positions) == 0,
+               f"started={started} alive_before={alive_before} after={after} stopped={stopped} calls={mon.calls}")
+
+
+class FakeIncomeLive:
+    """只读资金费流水假客户端（live=True，可设置失败/返回行；不触网）。"""
+
+    live = True
+    live_tested = True
+
+    def __init__(self, name: str, rows=None, error: Exception | None = None) -> None:
+        self.name = name
+        self.rows = list(rows or [])
+        self.error = error
+        self.calls: list[dict] = []
+
+    def funding_income_history(self, symbol: str, start_ts: float, end_ts: float,
+                               limit: int = 100):
+        self.calls.append({"symbol": symbol, "start_ts": float(start_ts),
+                           "end_ts": float(end_ts), "limit": int(limit)})
+        if self.error is not None:
+            raise self.error
+        return list(self.rows)
+
+
+def _income_row(ts: float, income: float, symbol: str = "AUSDT", iid: str = "") -> dict:
+    return {"ts": float(ts), "income": float(income), "symbol": symbol,
+            "type": "FUNDING_FEE", "income_id": iid}
+
+
+def scenario_income_sync(results: list[bool]) -> None:
+    print("\n优化 5.4：结算点真实资金费流水（五所只读接口 + 延迟 1~2 分钟触发一次 + 校准账本/审计）")
+    # ---------- 1) 五所流水接口解析统一格式 ----------
+    b = FakeBinance("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def b_inc(method, path, params, signed, timeout):
+        if path == "/fapi/v1/income":
+            return [
+                {"symbol": "AUSDT", "incomeType": "FUNDING_FEE", "income": "0.35",
+                 "asset": "USDT", "time": 1800000600000, "tranId": "b1"},
+                {"symbol": "AUSDT", "incomeType": "FUNDING_FEE", "income": "-0.12",
+                 "asset": "USDT", "time": 1800000605000, "tranId": "b2"},
+            ]
+        raise AssertionError(path)
+
+    b.handler = b_inc
+    b_rows = b.funding_income_history("AUSDT", 1800000000.0, 1800001000.0, limit=50)
+    b_req = b.reqs[-1]
+    expect(results, "Binance /fapi/v1/income 解析 FUNDING_FEE 收支并带毫秒窗口/limit",
+           b_rows and len(b_rows) == 2
+           and abs(b_rows[0]["ts"] - 1800000600.0) < 1e-6 and abs(b_rows[0]["income"] - 0.35) < 1e-9
+           and abs(b_rows[1]["income"] + 0.12) < 1e-9
+           and b_req["params"].get("incomeType") == "FUNDING_FEE"
+           and b_req["params"].get("startTime") == 1800000000000
+           and b_req["params"].get("endTime") == 1800001000000
+           and b_req["params"].get("limit") == 50 and b_req["signed"] is True,
+           f"rows={b_rows} req={b_req['params']}")
+
+    by = FakeBybit("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def by_inc(method, path, params, timeout):
+        if path == "/v5/account/transaction-log":
+            return {"list": [
+                {"id": "y1", "symbol": "AUSDT", "transactionTime": "1800000600000",
+                 "type": "SETTLEMENT", "funding": "0.28", "currency": "USDT"},
+                {"id": "y2", "symbol": "AUSDT", "transactionTime": "1800000610000",
+                 "type": "TRADE", "funding": "99", "currency": "USDT"},
+                {"id": "y3", "symbol": "AUSDT", "transactionTime": "1800000620000",
+                 "type": "SETTLEMENT", "funding": "", "currency": "USDT"},
+            ]}
+        raise AssertionError(path)
+
+    by.handler = by_inc
+    by_rows = by.funding_income_history("AUSDT", 1800000000.0, 1800001000.0, limit=50)
+    by_req = by.calls[-1]
+    expect(results, "Bybit transaction-log 仅取资金费结算行（funding 字段带符号）",
+           len(by_rows) == 1 and abs(by_rows[0]["income"] - 0.28) < 1e-9
+           and abs(by_rows[0]["ts"] - 1800000600.0) < 1e-6
+           and by_req["params"].get("category") == "linear"
+           and by_req["params"].get("symbol") == "AUSDT"
+           and by_req["params"].get("startTime") == 1800000000000,
+           f"rows={by_rows} req={by_req['params']}")
+
+    gt = FakeGate("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def gt_inc(method, path, query, body, signed, timeout):
+        if path.endswith("/account_book"):
+            return [{"id": 1, "time": 1800000600.5, "change": "0.15", "type": "fund",
+                     "contract": "A_USDT", "asset": "USDT"}]
+        raise AssertionError(path)
+
+    gt.handler = gt_inc
+    gt_rows = gt.funding_income_history("A_USDT", 1800000000.0, 1800001000.0, limit=50)
+    gt_req = gt.reqs[-1]
+    expect(results, "Gate account_book(type=fund) 解析 change 带符号资金费",
+           len(gt_rows) == 1 and abs(gt_rows[0]["income"] - 0.15) < 1e-9
+           and gt_req["query"].get("type") == "fund"
+           and gt_req["query"].get("contract") == "A_USDT"
+           and gt_req["query"].get("from") == 1800000000
+           and gt_req["query"].get("to") == 1800001000,
+           f"rows={gt_rows} req={gt_req['query']}")
+
+    bg = FakeBitget("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
+
+    def bg_inc(method, path, query, body, signed, timeout):
+        if path == "/api/v3/account/bills":
+            return {"list": [
+                {"billId": "g1", "symbol": "AUSDT", "billType": "funding_fee",
+                 "income": "-0.07", "cTime": "1800000600000", "coin": "USDT"},
+                {"billId": "g2", "symbol": "AUSDT", "billType": "trade",
+                 "income": "88", "cTime": "1800000610000", "coin": "USDT"},
+            ]}
+        raise AssertionError(path)
+
+    bg.handler = bg_inc
+    bg_rows = bg.funding_income_history("AUSDT", 1800000000.0, 1800001000.0, limit=50)
+    bg_req = bg.reqs[-1]
+    expect(results, "Bitget account/bills 仅解析资金费类账单（忽略 trade 行）",
+           len(bg_rows) == 1 and abs(bg_rows[0]["income"] + 0.07) < 1e-9
+           and bg_req["query"].get("category") == "USDT-FUTURES"
+           and bg_req["query"].get("symbol") == "AUSDT"
+           and bg_req["query"].get("startTime") == 1800000000000,
+           f"rows={bg_rows} req={bg_req['query']}")
+
+    ox = _okx_client()
+
+    def ox_inc(method, path, query, body, signed, timeout):
+        if path == "/api/v5/account/bills":
+            return [{"billId": "o1", "instId": "A-USDT-SWAP", "ts": "1800000600000",
+                     "balChg": "0.11", "type": "8", "ccy": "USDT"}]
+        raise AssertionError(path)
+
+    ox.handler = ox_inc
+    ox_rows = ox.funding_income_history("A-USDT-SWAP", 1800000000.0, 1800001000.0, limit=50)
+    ox_req = ox.reqs[-1]
+    expect(results, "OKX account/bills(type=8) 解析 balChg 带符号资金费",
+           len(ox_rows) == 1 and abs(ox_rows[0]["income"] - 0.11) < 1e-9
+           and ox_req["query"].get("type") == "8"
+           and ox_req["query"].get("instId") == "A-USDT-SWAP"
+           and ox_req["query"].get("begin") == 1800000000000
+           and ox_req["query"].get("end") == 1800001000000,
+           f"rows={ox_rows} req={ox_req['query']}")
+
+    sync_kw = dict(FUNDING_INCOME_SYNC_ENABLED=True, FUNDING_INCOME_SYNC_DELAY_S=90.0,
+                   FUNDING_INCOME_SYNC_RETRY_S=60.0, FUNDING_INCOME_SYNC_MAX_ATTEMPTS=3,
+                   FUNDING_INCOME_SYNC_MATCH_TOL_S=900.0)
+
+    def _prep(tmp: str, clock: Clock):
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        eng.ledger = AuditLedger(Path(tmp) / "ledger_inc", enabled=True, clock=clock.now)
+        settle_ts = BASE_T + 600.0
+        pos = make_position("A", "binance", "bybit", qty_long=100.0, qty_short=100.0,
+                            entry_ts=BASE_T, notional_usd=100.0,
+                            next_funding_long_ts=settle_ts, next_funding_short_ts=settle_ts,
+                            funding_interval_long_h=8.0, funding_interval_short_h=8.0,
+                            funding_accrued_until=BASE_T,
+                            last_gap_8h_pct=1.5, last_apr_pct=164.25,
+                            last_long_rate_8h_pct=-2.0, last_short_rate_8h_pct=-0.5,
+                            last_settlement_long_ts=0.0, last_settlement_short_ts=0.0)
+        store.add_position(pos)
+        detect_now = settle_ts + 5.0
+        clock.t = detect_now
+        src.quotes = {"A": [make_quote("A", [
+            ("binance", -2.0, 1.0, 1.0, 8.0, settle_ts + 28800.0),
+            ("bybit", -0.5, 1.0, 1.0, 8.0, settle_ts + 28800.0),
+        ])]}
+        eng._refresh_positions(detect_now)
+        return eng, store, pos, logs, settle_ts, detect_now
+
+    # ---------- 2) 结算点前进 → 延迟 90s 只触发一次；真实流水替换估算 + 校准持仓估算 ----------
+    with settings_override(**sync_kw), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, store, pos, logs, settle_ts, detect_now = _prep(tmp, clock)
+        sts = pos.cashflow_settlements
+        expect(results, "结算点前进即登记 2 笔待校准事件（状态 pending、90s 后到期、保留估算值）",
+               len(sts) == 2 and all(e.get("history_sync_status") == "pending" for e in sts)
+               and all(abs(float(e.get("history_sync_due_ts") or 0.0) - (detect_now + 90.0)) < 1e-6
+                       for e in sts)
+               and abs(sts[0]["estimated_usd"] - 2.0) < 1e-6
+               and abs(sts[1]["estimated_usd"] + 0.5) < 1e-6
+               and any("实际流水将于 90s 后拉取校准" in l for l in logs),
+               f"sts={sts}")
+        fund_before = pos.funding_est_usd
+        fb = FakeIncomeLive("binance", [_income_row(settle_ts + 2.0, 2.10, iid="b1")])
+        fy = FakeIncomeLive("bybit", [_income_row(settle_ts + 1.0, -0.42, iid="y1")])
+        eng.clients = {"binance": fb, "bybit": fy}
+
+        clock.t = detect_now + 30.0
+        eng._sync_funding_income(clock.now())
+        expect(results, "到期前（结算后 35s）不触发拉取，仍保留估算",
+               not fb.calls and not fy.calls
+               and all(e.get("history_sync_status") == "pending" for e in sts)
+               and abs(pos.funding_est_usd - fund_before) < 1e-9,
+               f"calls={len(fb.calls)}/{len(fy.calls)} funding={pos.funding_est_usd}")
+
+        clock.t = detect_now + 95.0
+        done = eng._sync_funding_income(clock.now())
+        expect(results, "到期（结算后约 100s）触发一次：两腿各拉一次真实流水，按腿 symbol 查询",
+               len(done) == 2 and len(fb.calls) == 1 and len(fy.calls) == 1
+               and fb.calls[0]["symbol"] == "AUSDT" and fy.calls[0]["symbol"] == "AUSDT"
+               and fb.calls[0]["start_ts"] <= settle_ts <= fb.calls[0]["end_ts"],
+               f"done={len(done)} calls={fb.calls}/{fy.calls}")
+        expect(results, "估算结算被真实流水替换：actual_usd/estimated_usd/source/差额字段齐全",
+               all(e.get("history_sync_status") == "synced" for e in sts)
+               and all(e.get("source") == "exchange_income_history" for e in sts)
+               and abs(sts[0]["actual_usd"] - 2.10) < 1e-6
+               and abs(sts[0]["estimated_usd"] - 2.0) < 1e-6
+               and abs(sts[0]["calibration_delta_usd"] - 0.10) < 1e-6
+               and abs(sts[1]["actual_usd"] + 0.42) < 1e-6
+               and abs(sts[1]["estimated_usd"] + 0.5) < 1e-6
+               and abs(sts[1]["calibration_delta_usd"] - 0.08) < 1e-6
+               and sts[0]["kind"] == "income" and sts[1]["kind"] == "expense",
+               f"sts={sts}")
+        expect(results, "持仓账本 funding_est_usd 按真实差额校准（+0.10 +0.08 = +0.18）",
+               abs(pos.funding_est_usd - (fund_before + 0.18)) < 1e-6,
+               f"before={fund_before} after={pos.funding_est_usd}")
+        evs = [json.loads(line) for line in eng.ledger.event_path.read_text(encoding="utf-8").splitlines()
+               if line.strip()]
+        sync_ev = [e for e in evs if e.get("type") == "FUNDING_INCOME_SYNC"]
+        expect(results, "真实收入作为基准事件写入审计链：FUNDING_INCOME_SYNC 2 条含估算/实际/校准差额/来源",
+               len(sync_ev) == 2 and all(
+                   e["trade_id"] == pos.id and e["data"].get("status") == "synced"
+                   and e["data"].get("basis") == "exchange_income_history"
+                   and e["data"].get("source") == "exchange_income_history"
+                   and e["data"].get("estimated_usd") is not None
+                   and e["data"].get("actual_usd") is not None
+                   and e["data"].get("calibration_delta_usd") is not None
+                   and e["data"].get("ledger_scope") == "position_funding_est"
+                   for e in sync_ev)
+               and any("资金费真实流水校准 pos-A-1" in l and "估算" in l for l in logs)
+               and eng.ledger.verify().get("ok"),
+               f"n={len(sync_ev)} verify={eng.ledger.verify()}")
+
+        clock.t = detect_now + 190.0
+        eng._sync_funding_income(clock.now())
+        expect(results, "已同步事件不重复拉取/不重复校准（只触发一次）",
+               len(fb.calls) == 1 and len(fy.calls) == 1
+               and abs(pos.funding_est_usd - (fund_before + 0.18)) < 1e-6,
+               f"calls={len(fb.calls)}/{len(fy.calls)} funding={pos.funding_est_usd}")
+
+    # ---------- 3) 查询失败：保留估算并重试；恢复后补齐校准 ----------
+    with settings_override(**sync_kw), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, store, pos, logs, settle_ts, detect_now = _prep(tmp, clock)
+        sts = pos.cashflow_settlements
+        fund_before = pos.funding_est_usd
+        fb = FakeIncomeLive("binance", [_income_row(settle_ts + 2.0, 2.10, iid="b1")])
+        fy = FakeIncomeLive("bybit", error=RuntimeError("bybit timeout"))
+        eng.clients = {"binance": fb, "bybit": fy}
+        clock.t = detect_now + 95.0
+        due = clock.now()
+        eng._sync_funding_income(due)
+        expect(results, "单腿流水拉取失败：另一腿正常校准，失败腿保留估算并 60s 后重试（1/3）",
+               sts[0].get("history_sync_status") == "synced"
+               and sts[1].get("history_sync_status") == "pending"
+               and int(sts[1].get("history_sync_attempts") or 0) == 1
+               and abs(float(sts[1].get("history_sync_next_ts") or 0.0) - (due + 60.0)) < 1e-3
+               and abs(sts[1]["actual_usd"] + 0.5) < 1e-6
+               and abs(pos.funding_est_usd - (fund_before + 0.10)) < 1e-6
+               and any("保留估算值，60s 后重试（1/3）" in l for l in logs),
+               f"sts={sts} funding={pos.funding_est_usd}")
+        fy.error = None
+        fy.rows = [_income_row(settle_ts + 1.0, -0.42, iid="y1")]
+        clock.t = due + 61.0
+        eng._sync_funding_income(clock.now())
+        expect(results, "重试成功补齐该腿真实收入并校准（总差额 +0.18），不重复拉取已同步腿",
+               sts[1].get("history_sync_status") == "synced"
+               and abs(sts[1]["actual_usd"] + 0.42) < 1e-6
+               and abs(pos.funding_est_usd - (fund_before + 0.18)) < 1e-6
+               and len(fb.calls) == 1 and len(fy.calls) == 2,
+               f"sts={sts} funding={pos.funding_est_usd} calls={len(fb.calls)}/{len(fy.calls)}")
+
+    # ---------- 4) 纸面客户端：标记 unsupported，保留估算且不发请求 ----------
+    with settings_override(**sync_kw), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, store, pos, logs, settle_ts, detect_now = _prep(tmp, clock)
+        fund_before = pos.funding_est_usd
+        clock.t = detect_now + 95.0
+        eng._sync_funding_income(clock.now())
+        expect(results, "纸面模式无真实流水接口：事件标记 unsupported，保留估算、不报错不触网",
+               all(e.get("history_sync_status") == "unsupported" for e in pos.cashflow_settlements)
+               and abs(pos.funding_est_usd - fund_before) < 1e-9,
+               f"sts={pos.cashflow_settlements}")
+
+    # ---------- 5) 结算后~同步前已平仓：校准累计账本与成交记录 ----------
+    with settings_override(**sync_kw), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, store, pos, logs, settle_ts, detect_now = _prep(tmp, clock)
+        pos.qty_long = 100.0
+        pos.qty_short = 100.0
+        pos.qty_long_base = 100.0
+        pos.qty_short_base = 100.0
+        pos.qty_mult_long = 1.0
+        pos.qty_mult_short = 1.0
+        fund_before = pos.funding_est_usd
+        rep = CloseReport(state=CLOSED, coin="A", long_exchange="binance", short_exchange="bybit",
+                          long_symbol=pos.long_symbol, short_symbol=pos.short_symbol,
+                          long_close=OrderResult(ok=True, exchange="binance", symbol=pos.long_symbol,
+                                                 side=SELL, qty=100.0, filled_qty=100.0, avg_price=1.0),
+                          short_close=OrderResult(ok=True, exchange="bybit", symbol=pos.short_symbol,
+                                                  side=BUY, qty=100.0, filled_qty=100.0, avg_price=1.0))
+        eng._realize(pos, rep, detect_now + 10.0, "测试平仓")
+        store.positions.clear()
+        trade = store.trades[-1]
+        expect(results, "平仓时把待校准结算事件移入持久化待同步队列（成交先按估算入账）",
+               len(store.pending_income_sync) == 2
+               and abs(store.funding_usd - fund_before) < 1e-6
+               and abs(trade["funding_est_usd"] - fund_before) < 1e-6,
+               f"pending={len(store.pending_income_sync)} store_funding={store.funding_usd} "
+               f"trade_funding={trade['funding_est_usd']}")
+        store_funding_old = store.funding_usd
+        store_realized_old = store.realized_usd
+        trade_funding_old = trade["funding_est_usd"]
+        trade_total_old = trade["total_est_usd"]
+        fb = FakeIncomeLive("binance", [_income_row(settle_ts + 2.0, 2.10, iid="b1")])
+        fy = FakeIncomeLive("bybit", [_income_row(settle_ts + 1.0, -0.42, iid="y1")])
+        eng.clients = {"binance": fb, "bybit": fy}
+        clock.t = detect_now + 95.0
+        eng._sync_funding_income(clock.now())
+        legs = trade.get("funding_settlements") or []
+        expect(results, "已平仓结算流水校准：store 累计 funding/realized 与成交记录同步 +0.18",
+               not store.pending_income_sync
+               and abs(store.funding_usd - (store_funding_old + 0.18)) < 1e-6
+               and abs(store.realized_usd - (store_realized_old + 0.18)) < 1e-6
+               and abs(trade["funding_est_usd"] - (trade_funding_old + 0.18)) < 1e-6
+               and abs(trade["total_est_usd"] - (trade_total_old + 0.18)) < 1e-6
+               and len(legs) == 2
+               and all(x.get("source") == "exchange_income_history" for x in legs),
+               f"store_f={store.funding_usd} old={store_funding_old} store_r={store.realized_usd} "
+               f"old_r={store_realized_old} trade={trade['funding_est_usd']}/{trade['total_est_usd']} legs={legs}")
+        evs = [json.loads(line) for line in eng.ledger.event_path.read_text(encoding="utf-8").splitlines()
+               if line.strip()]
+        sync_ev = [e for e in evs if e.get("type") == "FUNDING_INCOME_SYNC"]
+        expect(results, "已平仓校准写入审计链（ledger_scope=closed_store_ledger）且哈希链校验通过",
+               len(sync_ev) == 2 and all(e["data"].get("ledger_scope") == "closed_store_ledger"
+                                         and e["data"].get("status") == "synced" for e in sync_ev)
+               and eng.ledger.verify().get("ok"),
+               f"n={len(sync_ev)} verify={eng.ledger.verify()}")
+
+
 def scenario_main_reconcile(results: list[bool]) -> None:
     print("\n优化 6：main 启动强对账 —— --reconcile 仅复检、正常启动不一致 fail-closed 停机、纸面跳过")
     saved_build = engine_mod.build_clients
@@ -2061,6 +2631,224 @@ def scenario_quote_quality(results: list[bool]) -> None:
 
 
 
+# ====================================================================== 需求 5：最后窗口现金流排序
+def scenario_cashflow_score(results: list[bool]) -> None:
+    print("\n需求 5：Score_1h / 有效现金流时薪 / <=45min Cashflow Boost / 4h·8h 最后窗口估值")
+    FEE = {"binance": 5.0, "bybit": 5.5, "gate": 5.0}
+
+    def cf_policy(**kw) -> RotationPolicy:
+        base = dict(
+            fee_bps=dict(FEE), slippage_bps=2.0, horizon_h=24.0, cost_mult=1.5,
+            exit_min_apr=60.0, exit_confirm_cycles=2, min_hold_min=0.0,
+            max_positions=1, max_opens_per_day=12,
+            rotate_min_advantage_usd=0.0, rotate_min_advantage_pct=0.0,
+            basis_decision_enabled=False,
+            cashflow_rank_enabled=True, cashflow_score_window_s=3600.0,
+            cashflow_boost_window_s=2700.0, cashflow_boost_mult=1.35,
+            cashflow_min_horizon_s=60.0,
+        )
+        base.update(kw)
+        return RotationPolicy(**base)
+
+    now = BASE_T
+    n = 250.0
+    pol = cf_policy()
+    fast = make_opp("FAST", "binance", -4.0, "bybit", 0.0,
+                    long_next_ts=now + 1800, short_next_ts=now + 1800)
+    m = pol.funding_cashflow_metrics(fast, now=now, notional_usd=n)
+    friction = pol.roundtrip_cost_pct(fast) / 100.0 * n
+    expect(results, "Score_1h 公式精确：Next_Funding - Roundtrip_Friction",
+           abs(friction - 0.725) < 1e-9
+           and abs(m["next_funding_usd"] - 10.0) < 1e-9
+           and abs(m["roundtrip_friction_usd"] - friction) < 1e-9
+           and abs(m["score_1h_usd"] - 9.275) < 1e-9,
+           f"next={m['next_funding_usd']} friction={m['roundtrip_friction_usd']} score={m['score_1h_usd']}")
+    expect(results, "旧指标不破：expected_net_pct / net_horizon_pct = 11.71，annualized_net_pct = 4274.15",
+           abs(pol.expected_net_pct(fast) - 11.71) < 1e-9
+           and abs(pol.net_horizon_pct(fast, now=now) - 11.71) < 1e-9
+           and abs(pol.annualized_net_pct(fast) - 4274.15) < 1e-6,
+           f"exp={pol.expected_net_pct(fast):.6f} ann={pol.annualized_net_pct(fast):.6f}")
+    expect(results, "有效持有期 = TTF（0.5h），有效时薪 = Score/持有期 = 18.55/h",
+           m["ranking_source"] == "cashflow_1h" and m["in_final_window"] and m["covers_friction"]
+           and abs(m["ttf_s"] - 1800.0) < 1e-9
+           and abs(m["effective_holding_hours"] - 0.5) < 1e-9
+           and abs(m["effective_hourly_cashflow_usd"] - 18.55) < 1e-9
+           and abs(m["effective_annualized_pct"] - 64999.2) < 1e-6,
+           f"hour={m['effective_hourly_cashflow_usd']} ann={m['effective_annualized_pct']}")
+    expect(results, "TTF <= 45min 命中 Cashflow Boost：排行分 = 未加成排行分 × 1.35；展示时薪不加成",
+           m["boost_applied"] is True and abs(m["boost_mult"] - 1.35) < 1e-9
+           and abs(m["boosted_hourly_cashflow_usd"] - 18.55 * 1.35) < 1e-9
+           and abs(pol.ranking_score(fast, now=now, notional_usd=n) - 64999.2 * 1.35) < 1e-6
+           and abs(pol.expected_hourly_net_usd(fast, n, now=now) - 18.55) < 1e-9,
+           f"rank={pol.ranking_score(fast, now=now, notional_usd=n):.2f} hourly={pol.expected_hourly_net_usd(fast, n, now=now):.4f}")
+
+    p_base = cf_policy(cashflow_boost_mult=1.0)
+    edge = make_opp("EDGE", "binance", -4.0, "bybit", 0.0,
+                    long_next_ts=now + 2700, short_next_ts=now + 2700)
+    over = make_opp("OVER", "binance", -4.0, "bybit", 0.0,
+                    long_next_ts=now + 2701, short_next_ts=now + 2701)
+    m_edge = pol.funding_cashflow_metrics(edge, now=now, notional_usd=n)
+    m_over = pol.funding_cashflow_metrics(over, now=now, notional_usd=n)
+    expect(results, "Boost 阈值精确：TTF=2700s 命中且排行分 ×1.35；2701s 不命中且无加成",
+           m_edge["boost_applied"] is True and m_over["boost_applied"] is False
+           and abs(pol.ranking_score(edge, now=now, notional_usd=n)
+                   - p_base.ranking_score(edge, now=now, notional_usd=n) * 1.35) < 1e-6
+           and abs(pol.ranking_score(over, now=now, notional_usd=n)
+                   - p_base.ranking_score(over, now=now, notional_usd=n)) < 1e-6,
+           f"edge={m_edge['boost_applied']} over={m_over['boost_applied']}")
+
+    low = make_opp("LOW", "binance", -0.2, "bybit", 0.0,
+                   long_next_ts=now + 1500, short_next_ts=now + 1500)
+    m_low = pol.funding_cashflow_metrics(low, now=now, notional_usd=n)
+    expect(results, "窗口内但 Score_1h<0（未覆盖摩擦）不 Boost，严格退化旧年化排序",
+           m_low["ranking_source"] == "annualized_fallback"
+           and m_low["in_final_window"] is True and m_low["covers_friction"] is False
+           and m_low["boost_applied"] is False
+           and abs(m_low["score_1h_usd"] + 0.225) < 1e-9
+           and abs(pol.ranking_score(low, now=now, notional_usd=n)
+                   - pol.annualized_net_pct(low)) < 1e-9,
+           f"score={m_low['score_1h_usd']:.3f} rank={pol.ranking_score(low, now=now, notional_usd=n):.2f}")
+
+    slow = make_opp("SLOWHI", "binance", -4.0, "bybit", 0.0,
+                    long_next_ts=now + 3601, short_next_ts=now + 3601)
+    m_slow = pol.funding_cashflow_metrics(slow, now=now, notional_usd=n)
+    expect(results, "TTF=3601s > 1h：不入现金流排序（Score_1h=-摩擦），退化旧年化",
+           m_slow["ranking_source"] == "annualized_fallback" and not m_slow["in_final_window"]
+           and abs(m_slow["score_1h_usd"] + friction) < 1e-9
+           and abs(pol.ranking_score(slow, now=now, notional_usd=n)
+                   - pol.annualized_net_pct(slow)) < 1e-9
+           and abs(pol.expected_hourly_net_usd(slow, n, now=now)
+                   - pol.expected_net_usd(slow, n) / 24.0) < 1e-9,
+           f"rank={pol.ranking_score(slow, now=now, notional_usd=n):.2f}")
+
+    long_term = make_opp("LONGX", "binance", -5.0, "bybit", 0.0,
+                         long_next_ts=now + 7200, short_next_ts=now + 7200)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = StateStore(Path(tmp) / "state.json")
+        order = [o.coin for o in pol.eligible_candidates([long_term, fast], [], store, now)]
+        expect(results, "候选排序：FAST 旧年化(4274%) < LONGX(5369%)，但最后窗口现金流排序 FAST 优先",
+               pol.annualized_net_pct(fast) < pol.annualized_net_pct(long_term)
+               and pol.ranking_score(fast, now=now) > pol.ranking_score(long_term, now=now)
+               and order == ["FAST", "LONGX"],
+               f"old_ann={pol.annualized_net_pct(fast):.1f}/{pol.annualized_net_pct(long_term):.1f} "
+               f"new_rank={pol.ranking_score(fast, now=now):.1f}/{pol.ranking_score(long_term, now=now):.1f} order={order}")
+
+        none4 = make_opp("N4", "binance", -4.0, "bybit", 0.0)
+        none5 = make_opp("N5", "binance", -5.0, "bybit", 0.0)
+        order_none = [o.coin for o in pol.eligible_candidates([none4, none5], [], store, now)]
+        expect(results, "缺 next_ts 候选退化旧年化：N5 优先于 N4",
+               order_none == ["N5", "N4"]
+               and pol.funding_cashflow_metrics(none4, now=now)["ranking_source"] == "annualized_fallback",
+               f"order={order_none}")
+
+        p_off = cf_policy(cashflow_rank_enabled=False)
+        order_off = [o.coin for o in p_off.eligible_candidates([fast, long_term], [], store, now)]
+        expect(results, "关闭现金流排序开关：完全退化旧年化，LONGX 优先于 FAST",
+               order_off == ["LONGX", "FAST"]
+               and abs(p_off.ranking_score(fast, now=now) - p_off.annualized_net_pct(fast)) < 1e-9,
+               f"order={order_off}")
+
+    # 4h/8h 最后 1 小时：按真实结算点计入完整一笔资费，而非平均时薪线性外推
+    fast4h = make_opp("FAST4H", "binance", -1.0, "bybit", 0.0,
+                      long_interval_h=4.0, short_interval_h=4.0,
+                      long_next_ts=now + 1800, short_next_ts=now + 1800)
+    sched8 = scheduled_funding_income_usd(
+        long_rate_8h_pct=fast.long.rate_8h_pct, short_rate_8h_pct=fast.short.rate_8h_pct,
+        notional_usd=n, long_next_ts=fast.long.next_funding_ts,
+        short_next_ts=fast.short.next_funding_ts,
+        long_interval_h=8.0, short_interval_h=8.0, horizon_h=1.0, now=now)
+    sched4 = scheduled_funding_income_usd(
+        long_rate_8h_pct=fast4h.long.rate_8h_pct, short_rate_8h_pct=fast4h.short.rate_8h_pct,
+        notional_usd=n, long_next_ts=fast4h.long.next_funding_ts,
+        short_next_ts=fast4h.short.next_funding_ts,
+        long_interval_h=4.0, short_interval_h=4.0, horizon_h=1.0, now=now)
+    old_linear_1h = fast4h.gap_8h_pct * 1.0 / 8.0 / 100.0 * n
+    expect(results, "8h/4h 最后 1h 入场：窗口内吃到完整下一笔结算（8h=$10、4h=$1.25），远高于旧线性 $0.3125",
+           abs(sched8 - 10.0) < 1e-9 and abs(sched4 - 1.25) < 1e-9
+           and abs(old_linear_1h - 0.3125) < 1e-9 and sched4 > old_linear_1h * 3.0,
+           f"8h={sched8} 4h={sched4} old_linear={old_linear_1h}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = StateStore(Path(tmp) / "state.json")
+        pos = make_position("HOLDX", "binance", "bybit", qty_long=250.0, notional_usd=250.0)
+        sw1 = pol.switch_window_usd(pos, fast, horizon_h=1.0, now=now)
+        sw24 = pol.switch_window_usd(pos, fast, horizon_h=24.0, now=now)
+        expect(results, "轮换估值：最后窗口按真实结算表（1h=9.275、24h=29.275），不再用线性外推",
+               abs(sw1 - 9.275) < 1e-9 and abs(sw24 - 29.275) < 1e-9,
+               f"sw1={sw1} sw24={sw24}")
+        expect(results, "effective_horizon_h：最后窗口资费候选按有效持有期 0.5h；普通候选仍 24h",
+               abs(pol.effective_horizon_h(fast, now=now) - 0.5) < 1e-9
+               and abs(pol.effective_horizon_h(slow, now=now) - 24.0) < 1e-9,
+               f"fast={pol.effective_horizon_h(fast, now=now)} slow={pol.effective_horizon_h(slow, now=now)}")
+
+        # 轮换 Boost 优先级：B 真实窗口增量更高，但 A 命中 <=45min Boost，排序优先 A；展示仍为真实 adv
+        pos.last_quote_ts = now
+        pos.entry_ts = now - 3600.0
+        pos.last_long_rate_8h_pct = -1.0
+        pos.last_short_rate_8h_pct = 0.0
+        pos.last_gap_8h_pct = 1.0
+        pos.last_apr_pct = 400.0
+        boost_a = make_opp("BOOSTA", "binance", -4.0, "bybit", 0.0,
+                           long_next_ts=now + 1500, short_next_ts=now + 1500)
+        slow_b = make_opp("SLOWB", "binance", -4.1, "bybit", 0.0,
+                          long_next_ts=now + 3000, short_next_ts=now + 3000)
+        hold = pol.hold_window_usd(pos, now=now)
+        adv_a = pol.rotate_advantage_usd(pos, boost_a, now=now)
+        adv_b = pol.rotate_advantage_usd(pos, slow_b, now=now)
+        acts = pol.decide([pos], [slow_b, boost_a], store, now)
+        rot = next((a for a in acts if a.type == "ROTATE"), None)
+        expect(results, "轮换 Cashflow Boost：A 真实增量(22.14) 略低于 B(22.89)，但 A 命中 Boost(×1.35) 优先被选",
+               adv_b > adv_a > 0
+               and rot is not None and rot.candidate is not None and rot.candidate.coin == "BOOSTA"
+               and abs((rot.advantage_usd or 0.0) - adv_a) < 1e-4
+               and rot.cashflow_boost_applied is True,
+               f"hold={hold:.4f} advA={adv_a:.4f} advB={adv_b:.4f} "
+               f"cand={getattr(rot.candidate, 'coin', None) if rot else None}")
+        p_plain = cf_policy(cashflow_boost_mult=1.0)
+        acts_plain = p_plain.decide([pos], [slow_b, boost_a], store, now)
+        rot_plain = next((a for a in acts_plain if a.type == "ROTATE"), None)
+        expect(results, "关闭 Boost（mult=1.0）：无权重加成时按真实增量选 B",
+               rot_plain is not None and rot_plain.candidate is not None
+               and rot_plain.candidate.coin == "SLOWB",
+               f"cand={getattr(rot_plain.candidate, 'coin', None) if rot_plain else None}")
+
+    # 引擎空仓 OPEN：按新排序选 FAST，Action/日志带 Score_1h 与 Boost
+    with settings_override(**ENTRY_DEFAULTS), tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(
+            tmp, clock, basis_decision_enabled=False,
+            cashflow_rank_enabled=True, cashflow_score_window_s=3600.0,
+            cashflow_boost_window_s=2700.0, cashflow_boost_mult=1.35,
+            cashflow_min_horizon_s=60.0)
+        t0 = clock.now()
+        fast_e = make_opp("FAST", "binance", -4.0, "bybit", 0.0,
+                          long_next_ts=t0 + 1800, short_next_ts=t0 + 1800)
+        long_e = make_opp("LONGX", "binance", -5.0, "bybit", 0.0,
+                          long_next_ts=t0 + 7200, short_next_ts=t0 + 7200)
+        src.opps = [long_e, fast_e]
+        src.quotes = {
+            "FAST": [make_quote("FAST", [("binance", -4.0, 1.0, 1.0, 8.0, t0 + 1800),
+                                         ("bybit", 0.0, 1.0, 1.0, 8.0, t0 + 1800)])],
+            "LONGX": [make_quote("LONGX", [("binance", -5.0, 1.0, 1.0, 8.0, t0 + 7200),
+                                           ("bybit", 0.0, 1.0, 1.0, 8.0, t0 + 7200)])],
+        }
+        out = eng.run_once()
+        opens = [a for a in out.get("actions") or [] if a.type == "OPEN"]
+        act = opens[0] if opens else None
+        joined = "\n".join(logs)
+        expect(results, "引擎空仓：FAST 优先级高于 LONGX 并开仓，Action 携带 Score_1h/时薪/TTF/Boost/有效持有期",
+               act is not None and act.candidate is not None and act.candidate.coin == "FAST"
+               and abs((act.score_1h_usd or 0.0) - 9.275) < 1e-6
+               and abs((act.effective_hourly_usd or 0.0) - 18.55) < 1e-6
+               and abs((act.cashflow_ttf_s or 0.0) - 1800.0) < 1e-6
+               and act.cashflow_boost_applied is True
+               and abs((act.effective_horizon_h or 0.0) - 0.5) < 1e-6
+               and "Score_1h" in joined and "Cashflow Boost" in joined
+               and len(store.positions) == 1 and store.positions[0].coin == "FAST",
+               f"act={act.type if act else None}/{getattr(act.candidate, 'coin', None) if act else None} "
+               f"score={getattr(act, 'score_1h_usd', None)} hourly={getattr(act, 'effective_hourly_usd', None)}")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -2070,6 +2858,10 @@ def main() -> int:
     scenario_engine_open_alerts(results)
     scenario_reconcile_direct(results)
     scenario_main_reconcile(results)
+    scenario_runtime_reconcile(results)
+    scenario_watchdog(results)
+    scenario_income_sync(results)
+    scenario_cashflow_score(results)
     scenario_alerts(results)
     scenario_ttf_guard(results)
     scenario_legacy_settlement_infer(results)

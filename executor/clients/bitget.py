@@ -11,13 +11,16 @@ import hashlib
 import hmac
 import json
 import time
+import uuid
 from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
-                                   OrderResult, OrderState, RiskInfo, TradingClient,
-                                   is_uncertain_error, make_client_order_id,
+from executor.clients.base import (BUY, DEPOSIT_MATCH_LOOKBACK_S, HttpGetRetryable, InstrumentRules,
+                                   LiveClientUnavailable, OrderResult, OrderState, RiskInfo,
+                                   TRANSFER_FAILED, TRANSFER_PENDING, TRANSFER_SUCCESS, TradingClient,
+                                   TransferResult, deposit_amount_matches, is_uncertain_error,
+                                   make_client_order_id, map_transfer_chain, normalize_exchange_ts,
                                    request_get_with_retry, retry_after_seconds)
 
 
@@ -29,6 +32,11 @@ class BitgetClient(TradingClient):
     CATEGORY = "USDT-FUTURES"
     ANCHOR = "BTCUSDT"
     PUBLIC_MARKET_PATHS = frozenset({"/api/v3/market/tickers", "/api/v3/market/orderbook"})
+    NETWORK_CHAINS = {
+        "TRC20": "trc20", "TRON": "trc20", "TRX": "trc20",
+        "ERC20": "erc20", "ETH": "erc20", "ETHEREUM": "erc20",
+        "BEP20": "bep20", "BSC": "bep20", "BNB": "bep20",
+    }
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
                  proxies: dict | None = None, timeout: float = 5.0,
@@ -53,6 +61,7 @@ class BitgetClient(TradingClient):
         self._fees: dict[str, float] = {}
         self._mult: dict[str, float] = {}
         self._cid_oid: dict[str, str] = {}
+        self._claimed_deposit_ids: set[str] = set()
 
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
@@ -439,3 +448,230 @@ class BitgetClient(TradingClient):
                 continue
             out[sym] = out.get(sym, 0.0) + signed
         return out
+
+    def funding_income_history(self, symbol: str, start_ts: float, end_ts: float,
+                               limit: int = 100) -> list[dict] | None:
+        data = self._request("GET", "/api/v3/account/bills", query={
+            "category": self.CATEGORY,
+            "symbol": symbol,
+            "startTime": int(float(start_ts) * 1000),
+            "endTime": int(float(end_ts) * 1000),
+            "limit": int(limit),
+        }, signed=True)
+        if isinstance(data, dict):
+            rows = data.get("list") or data.get("bills") or data.get("rows") or []
+        elif isinstance(data, list):
+            rows = data
+        else:
+            rows = []
+        out: list[dict] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            typ = str(r.get("billType") or r.get("type") or r.get("bizType") or "")
+            typ_l = typ.lower()
+            if typ and not any(k in typ_l for k in ("fund", "settle")):
+                continue
+            raw_inc = None
+            for key in ("income", "amount", "balChg", "balanceChange", "change", "sz"):
+                if r.get(key) not in (None, ""):
+                    raw_inc = r.get(key)
+                    break
+            if raw_inc is None:
+                continue
+            try:
+                inc = float(raw_inc)
+            except (TypeError, ValueError):
+                continue
+            ts = normalize_exchange_ts(r.get("cTime") or r.get("ts") or r.get("time")
+                                       or r.get("createTime") or r.get("uTime"))
+            if ts <= 0:
+                continue
+            out.append({"ts": ts, "income": inc,
+                        "symbol": str(r.get("symbol") or symbol),
+                        "type": typ or "funding", "asset": str(r.get("coin") or ""),
+                        "income_id": str(r.get("billId") or r.get("id") or "")})
+        out.sort(key=lambda x: x["ts"])
+        return out
+
+    def get_positions(self, symbols: list[str] | None = None) -> dict[str, float] | None:
+        if symbols is None:
+            return self.open_positions()
+        out: dict[str, float] = {}
+        try:
+            for sym in [str(s) for s in symbols]:
+                for r in self._positions(sym):
+                    s = str(r.get("symbol") or sym)
+                    signed = self._signed_qty(r)
+                    if s and abs(signed) > 1e-12:
+                        out[s] = out.get(s, 0.0) + signed
+        except Exception:  # noqa: BLE001
+            return None
+        return out
+
+    # ---------------- 直连划转 / 提现 / 到账 ----------------
+    def _chain(self, network: str) -> str:
+        return map_transfer_chain(network, self.NETWORK_CHAINS, lower=True)
+
+    def _uta_usdt_available(self) -> float:
+        try:
+            d = self._request("GET", "/api/v3/account/assets", signed=True) or {}
+        except Exception:  # noqa: BLE001
+            return 0.0
+        if isinstance(d, list):
+            d = d[0] if d else {}
+        for a in (d.get("assets") or []) if isinstance(d, dict) else []:
+            if str(a.get("coin", "")).upper() == "USDT":
+                return max(float(a.get("available") or 0), float(a.get("equity") or 0))
+        return 0.0
+
+    def transfer_futures_to_spot(self, amount: float) -> TransferResult:
+        # UTA 统一账户现货/合约共享余额，提现直接从 UTA 扣款，无需内部划转
+        amount = float(amount)
+        return TransferResult(True, self.name, "futures_to_spot", amount, net_amount=amount,
+                              status=TRANSFER_SUCCESS, raw={"uta_noop": True})
+
+    def transfer_spot_to_futures(self, amount: float) -> TransferResult:
+        amount = float(amount)
+        try:
+            funding = self._request("GET", "/api/v3/account/funding-assets",
+                                    query={"coin": "USDT"}, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "spot_to_futures", amount,
+                                  error=f"bitget 资金账户查询失败：{str(exc)[:180]}")
+        funding_avail = 0.0
+        for row in funding if isinstance(funding, list) else []:
+            if isinstance(row, dict) and str(row.get("coin") or "").upper() == "USDT":
+                funding_avail += float(row.get("available") or 0.0)
+        if funding_avail + 1e-9 >= amount:
+            cid = uuid.uuid4().hex
+            try:
+                data = self._request("POST", "/api/v3/account/transfer", body={
+                    "fromType": "spot", "toType": "uta",
+                    "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+                    "coin": "USDT", "clientOid": cid,
+                }, signed=True)
+            except Exception as exc:  # noqa: BLE001
+                return TransferResult(False, self.name, "spot_to_futures", amount,
+                                      error=f"bitget spot→UTA 划转失败：{str(exc)[:180]}")
+            raw = data if isinstance(data, dict) else {}
+            return TransferResult(True, self.name, "spot_to_futures", amount, net_amount=amount,
+                                  transfer_id=str(raw.get("transferId") or cid),
+                                  status=TRANSFER_SUCCESS, raw=dict(raw))
+        if self._uta_usdt_available() + 1e-9 >= amount:
+            return TransferResult(True, self.name, "spot_to_futures", amount, net_amount=amount,
+                                  status=TRANSFER_SUCCESS, raw={"uta_noop": True})
+        return TransferResult(False, self.name, "spot_to_futures", amount,
+                              error="bitget 资金账户与 UTA 可用 USDT 均不足，无法划转")
+
+    def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
+        amount = float(amount)
+        body = {
+            "coin": "USDT",
+            "transferType": "on_chain",
+            "address": address,
+            "size": f"{amount:.8f}".rstrip("0").rstrip("."),
+            "chain": self._chain(network),
+            "clientOid": uuid.uuid4().hex,
+            "accountType": "uta",
+        }
+        if memo:
+            body["tag"] = memo
+        try:
+            data = self._request("POST", "/api/v3/account/withdrawal", body=body, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if is_uncertain_error(exc):
+                raise
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"bitget 提现被拒绝：{str(exc)[:180]}")
+        raw = data if isinstance(data, dict) else {}
+        return TransferResult(True, self.name, "withdraw", amount,
+                              transfer_id=str(raw.get("orderId") or ""),
+                              status=TRANSFER_PENDING, raw=dict(raw))
+
+    def withdraw_status(self, transfer_id: str) -> TransferResult:
+        now_ms = int(time.time() * 1000)
+        start_ms = now_ms - 7 * 86400 * 1000
+        try:
+            data = self._request("GET", "/api/v3/account/withdrawal-records", query={
+                "startTime": str(start_ms), "endTime": str(now_ms), "coin": "USDT",
+                "orderId": transfer_id, "limit": "20",
+            }, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error=f"bitget 提现状态查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = data if isinstance(data, list) else []
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("orderId") or "") == str(transfer_id)), None)
+        if row is None and rows and isinstance(rows[0], dict):
+            row = rows[0]
+        if row is None:
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error="bitget 暂未查询到提现记录", status=TRANSFER_PENDING)
+        status_txt = str(row.get("status") or "").strip().lower()
+        amount = float(row.get("size") or 0.0)
+        fee = float(row.get("fee") or 0.0)
+        net = max(0.0, amount - fee) if amount > 0 else 0.0
+        raw = dict(row)
+        if status_txt == "success":
+            return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  net_amount=net, transfer_id=transfer_id,
+                                  status=TRANSFER_SUCCESS, raw=raw)
+        if status_txt in ("fail", "cancel"):
+            return TransferResult(False, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  transfer_id=transfer_id, status=TRANSFER_FAILED, final=True,
+                                  error=f"bitget 提现失败/取消 status={row.get('status')}", raw=raw)
+        return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                              net_amount=net, transfer_id=transfer_id,
+                              status=TRANSFER_PENDING, raw=raw)
+
+    def credit_spot_deposit(self, amount: float, since_ts: float | None = None,
+                            gross_amount: float | None = None) -> TransferResult:
+        amount = float(amount)
+        now = time.time()
+        since = float(since_ts) if since_ts else now - 3600.0
+        start_s = max(0.0, since - DEPOSIT_MATCH_LOOKBACK_S)
+        start_ms = int(start_s * 1000)
+        end_ms = int((now + 60.0) * 1000)
+        try:
+            data = self._request("GET", "/api/v3/account/deposit-records", query={
+                "startTime": str(start_ms), "endTime": str(end_ms),
+                "coin": "USDT", "limit": "100",
+            }, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error=f"bitget 充值记录查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = data if isinstance(data, list) else []
+        candidates: list[tuple[float, dict]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("status") or "").strip().lower() != "success":
+                continue
+            if str(r.get("coin") or "USDT").upper() != "USDT":
+                continue
+            rid = str(r.get("recordId") or r.get("orderId") or "")
+            if rid and rid in self._claimed_deposit_ids:
+                continue
+            ts = normalize_exchange_ts(r.get("updatedTime") or r.get("createdTime"))
+            if ts and ts < start_s - 60.0:
+                continue
+            credited = float(r.get("size") or 0.0)
+            if not deposit_amount_matches(credited, amount, gross_amount):
+                continue
+            candidates.append((ts, r))
+        if not candidates:
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error="bitget 尚未查询到匹配的 USDT 充值到账记录",
+                                  status=TRANSFER_PENDING)
+        candidates.sort(key=lambda x: x[0])
+        row = candidates[0][1]
+        rid = str(row.get("recordId") or row.get("orderId") or "")
+        if rid:
+            self._claimed_deposit_ids.add(rid)
+        credited = float(row.get("size") or 0.0)
+        return TransferResult(True, self.name, "deposit_credit", amount, fee_usd=0.0,
+                              net_amount=credited, transfer_id=str(row.get("orderId") or rid),
+                              status=TRANSFER_SUCCESS, raw=dict(row))

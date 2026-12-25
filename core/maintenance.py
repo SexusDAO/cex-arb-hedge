@@ -104,6 +104,17 @@ def entry_settlement_guard(
     ], now, pre_s=pre_s, post_s=post_s)
 
 
+def _leg_receives_funding(leg, side: str) -> bool:
+    """该腿在本次结算中是否为资金费收款方（多头负费率收钱，空头正费率收钱）。"""
+    rate = getattr(leg, "rate_8h_pct", None)
+    if rate is None:
+        raw = float(getattr(leg, "funding_rate", 0.0) or 0.0)
+        iv = float(getattr(leg, "funding_interval_h", 8.0) or 8.0)
+        rate = raw * 100.0 * (8.0 / iv)
+    rate = float(rate or 0.0)
+    return rate < 0.0 if side == "long" else rate > 0.0
+
+
 def entry_funding_timing_guard(
     cand: "Opportunity",
     now: float,
@@ -113,8 +124,10 @@ def entry_funding_timing_guard(
 ) -> tuple[bool, str, float]:
     """资费套利入场时点：>1h 结算腿只在最后 window 秒窗口内允许新开/轮换开仓。
 
-    仅针对 funding 模式；1h 及以下周期腿随时可开；price 模式与缺少 next_funding_ts 的
-    数据直接放行。返回 (是否延后, 原因, 可再评估时间)；到窗口开启时刻后可再评估。
+    仅针对 funding 模式；1h 及以下周期腿随时可开；混合周期时若 ≤1h 短周期腿为收款腿
+    （多头负费率 / 空头正费率），允许在 >1h 腿尚未进入最后窗口时提前入场，吃短周期
+    收款结算；短周期腿为付费腿或两腿均 >1h 时仍按最后窗口拦截。price 模式与缺少
+    next_funding_ts 的数据直接放行。返回 (是否延后, 原因, 可再评估时间)。
     """
     window = (settings.FUNDING_ENTRY_FINAL_WINDOW_S
               if window_s is None else float(window_s))
@@ -123,10 +136,19 @@ def entry_funding_timing_guard(
     if getattr(cand, "mode", "funding") != "funding":
         return False, "", 0.0
 
+    legs = (("多腿", "long", cand.long), ("空腿", "short", cand.short))
+    fast_receiver = any(
+        float(leg.funding_interval_h or 8.0) <= max_interval_h + 1e-9
+        and _leg_receives_funding(leg, side)
+        for _, side, leg in legs
+    )
+
     blocked: list[tuple[str, float, float, float]] = []
-    for label, leg in (("多腿", cand.long), ("空腿", cand.short)):
+    for label, side, leg in legs:
         iv = float(leg.funding_interval_h or 8.0)
         if iv <= max_interval_h + 1e-9:
+            continue
+        if fast_receiver:
             continue
         up = _upcoming_ts(float(leg.next_funding_ts or 0.0), iv, now)
         if up is None:
@@ -553,8 +575,23 @@ class ReconcileResult:
     checked_exchanges: list[str] = field(default_factory=list)
     checked_legs: int = 0
     issues: list[str] = field(default_factory=list)
+    mode: str = "startup"
+    mismatches: list[dict] = field(default_factory=list)
+    residuals: list[dict] = field(default_factory=list)
+    query_errors: list[str] = field(default_factory=list)
+
+    @property
+    def tampered(self) -> bool:
+        return bool(self.mismatches)
 
     def summary(self) -> str:
+        if self.mode == "runtime":
+            if self.skipped:
+                return "运行期对账跳过：纸面模式（无真实客户端）"
+            if self.ok:
+                return (f"运行期对账通过：核对 {self.checked_legs} 条腿 / "
+                        f"{len(self.checked_exchanges)} 个交易所，账本与实际持仓一致")
+            return "运行期对账异常：" + "；".join(self.issues)
         if self.skipped:
             return "纸面模式（无真实客户端），跳过启动对账"
         if self.ok:
@@ -564,10 +601,10 @@ class ReconcileResult:
         return "启动对账失败：" + "；".join(self.issues)
 
 
-def _expected_legs(store) -> dict[str, dict[str, float]]:
-    """按账本计算各交易所应持有的带符号原生张数 {ex: {symbol: signed_qty}}。"""
+def _expected_legs_from_positions(positions) -> dict[str, dict[str, float]]:
+    """按账本持仓计算各交易所应持有的带符号原生张数 {ex: {symbol: signed_qty}}。"""
     expected: dict[str, dict[str, float]] = {}
-    for pos in getattr(store, "positions", []) or []:
+    for pos in positions or []:
         lx = str(getattr(pos, "long_exchange", "") or "").lower()
         sx = str(getattr(pos, "short_exchange", "") or "").lower()
         q_l = abs(float(getattr(pos, "qty_long", 0.0) or 0.0))
@@ -587,6 +624,10 @@ def _expected_legs(store) -> dict[str, dict[str, float]]:
             expected.setdefault(sx, {})[str(pos.short_symbol)] = (
                 expected.setdefault(sx, {}).get(str(pos.short_symbol), 0.0) - q_s)
     return expected
+
+
+def _expected_legs(store) -> dict[str, dict[str, float]]:
+    return _expected_legs_from_positions(getattr(store, "positions", []) or [])
 
 
 def reconcile_state_on_startup(
@@ -664,6 +705,188 @@ def reconcile_state_on_startup(
                 res.issues.append(
                     f"{ex} {sym} 持仓不一致：实际 {act_q:+g} 张 / 账本 {exp_q:+g} 张"
                     f"（差 {act_q - exp_q:+g} 张，容差 {tol:g}%）")
+    res.checked_legs = total_legs
+    res.ok = not res.issues
+    log(("✓ " if res.ok else "❗ ") + res.summary())
+    return res
+
+
+def _leg_owner(positions, ex: str, symbol: str) -> dict:
+    """按交易所/symbol 找到账本中对应腿的仓位与方向（仅用于告警/审计展示）。"""
+    for pos in positions or []:
+        if (str(getattr(pos, "long_exchange", "") or "").lower() == ex
+                and str(getattr(pos, "long_symbol", "") or "") == symbol):
+            return {"position_id": str(getattr(pos, "id", "")),
+                    "coin": str(getattr(pos, "coin", "")), "side": "long"}
+        if (str(getattr(pos, "short_exchange", "") or "").lower() == ex
+                and str(getattr(pos, "short_symbol", "") or "") == symbol):
+            return {"position_id": str(getattr(pos, "id", "")),
+                    "coin": str(getattr(pos, "coin", "")), "side": "short"}
+    return {"position_id": "", "coin": "", "side": "orphan"}
+
+
+def reconcile_positions_runtime(
+    store,
+    clients: dict[str, Any],
+    *,
+    tol_pct: float | None = None,
+    min_lot_qty: float | None = None,
+    min_lot_fn=None,
+    log_fn=None,
+) -> ReconcileResult:
+    """运行期轻量对账：按账本当前腿的 symbol 只查指定 symbol 的实际持仓并比对。
+
+    - 纸面模式（无 live 客户端）或无账本持仓：直接 skipped。
+    - 调 client.get_positions(symbols=[...]) 轻量查询（没有该方法时回退 open_positions 过滤）。
+    - 任一腿 |实际 - 账本| ≥ max(Min_Lot_Size, 1e-9) 判为非预期变动，写入 mismatches；
+      min_lot 优先取调用方传入的 min_lot_fn(client, symbol)（交易所最小下单量），
+      取不到时回退 RECONCILE_TOL_PCT 相对容差。
+    - 只读：不自动改仓/改账本，由调用方决定 HALT/告警/残余风险处置。
+    """
+    def log(msg: str) -> None:
+        if log_fn is not None:
+            try:
+                log_fn(msg)
+            except Exception:  # noqa: BLE001
+                pass
+
+    live_clients = {str(k).lower(): c for k, c in (clients or {}).items()
+                    if getattr(c, "live", False)}
+    positions = list(getattr(store, "positions", []) or [])
+    if not live_clients:
+        res = ReconcileResult(ok=True, skipped=True, mode="runtime")
+        return res
+    if not positions:
+        return ReconcileResult(ok=True, mode="runtime")
+
+    tol = settings.RECONCILE_TOL_PCT if tol_pct is None else float(tol_pct)
+    tol = max(0.0, tol)
+    expected = _expected_legs_from_positions(positions)
+    res = ReconcileResult(ok=True, mode="runtime")
+    res.checked_exchanges = sorted(set(live_clients) | set(expected))
+
+    for ex in sorted(expected):
+        if ex not in live_clients:
+            issue = f"{ex} 账本有持仓但缺少真实客户端，无法核对该腿"
+            res.issues.append(issue)
+            res.query_errors.append(issue)
+
+    total_legs = 0
+    observed: dict[str, dict[str, float]] = {}
+    for ex in sorted(live_clients):
+        client = live_clients[ex]
+        exp_map = expected.get(ex, {})
+        if not exp_map:
+            continue
+        total_legs += len(exp_map)
+        symbols = sorted(exp_map)
+        actual_map: dict[str, float] | None
+        try:
+            fn = getattr(client, "get_positions", None)
+            if callable(fn):
+                actual = fn(symbols)
+                if actual is not None:
+                    actual = {str(sym): float(qty) for sym, qty in actual.items()}
+                    wanted = set(symbols)
+                    actual = {sym: qty for sym, qty in actual.items() if sym in wanted}
+            else:
+                rows = client.open_positions()
+                if rows is None:
+                    actual = None
+                else:
+                    wanted = set(symbols)
+                    actual = {str(sym): float(qty) for sym, qty in rows.items()
+                              if str(sym) in wanted}
+            actual_map = actual
+        except Exception as exc:  # noqa: BLE001
+            actual_map = None
+            err = f"{ex} 实际持仓查询异常：{str(exc)[:120]}"
+        else:
+            err = ""
+        if actual_map is None:
+            issue = err or f"{ex} 不支持/无法获取指定 symbol 持仓（fail-closed，无法确认外部变动）"
+            res.issues.append(issue)
+            res.query_errors.append(issue)
+            continue
+        actual_map = {sym: float(q) for sym, q in actual_map.items() if abs(float(q)) > 1e-12}
+        observed[ex] = actual_map
+        for sym in sorted(set(exp_map) | set(actual_map)):
+            exp_q = float(exp_map.get(sym, 0.0))
+            act_q = float(actual_map.get(sym, 0.0))
+            diff = abs(act_q - exp_q)
+            if diff <= 1e-9:
+                continue
+            tol_q = max(1e-9, abs(exp_q) * tol / 100.0)
+            min_lot = float(min_lot_qty or 0.0)
+            if min_lot <= 0 and min_lot_fn is not None:
+                try:
+                    min_lot = float(min_lot_fn(client, sym) or 0.0)
+                except Exception:  # noqa: BLE001
+                    min_lot = 0.0
+            if min_lot > 0:
+                threshold = max(1e-9, min_lot)
+                triggered = diff + 1e-9 >= threshold
+            else:
+                threshold = tol_q
+                triggered = diff > threshold
+            if not triggered:
+                continue
+            owner = _leg_owner(positions, ex, sym)
+            side = owner.get("side") or ("long" if exp_q > 0 else "short" if exp_q < 0 else "orphan")
+            if abs(exp_q) <= 1e-9:
+                issue = (f"{ex} {sym} 发现孤立持仓：实际 {act_q:+g} 张，账本无此腿"
+                         f"（外部新增/残留，需人工核对处理）")
+            elif abs(act_q) <= 1e-9:
+                issue = (f"{ex} {sym} 实际无持仓，账本应为 {exp_q:+g} 张"
+                         f"（Δ {diff:g} ≥ 阈值 {threshold:g}，疑似强平/ADL/人工平仓）")
+            else:
+                issue = (f"{ex} {sym} 持仓不一致：实际 {act_q:+g} 张 / 账本 {exp_q:+g} 张"
+                         f"（Δ {diff:g} ≥ 阈值 {threshold:g}，外部篡改/非预期变动）")
+            res.issues.append(issue)
+            rec = {
+                "kind": "orphan" if abs(exp_q) <= 1e-9 else
+                        ("missing" if abs(act_q) <= 1e-9 else "mismatch"),
+                "exchange": ex, "symbol": sym,
+                "expected_qty": exp_q, "actual_qty": act_q, "diff_qty": diff,
+                "threshold": threshold, "min_lot": (min_lot if min_lot > 0 else None),
+                "position_id": owner.get("position_id", ""),
+                "coin": owner.get("coin", ""), "side": side,
+                "detail": issue,
+            }
+            res.mismatches.append(rec)
+            if abs(act_q) > 1e-9:
+                res.residuals.append({
+                    "exchange": ex, "symbol": sym, "actual_qty": act_q,
+                    "expected_qty": exp_q, "side": side,
+                    "position_id": owner.get("position_id", ""),
+                    "coin": owner.get("coin", ""), "kind": rec["kind"],
+                })
+    # 任一腿被外部篡改后，同一账本持仓的其余实际持仓腿也属于“残余孤立持仓”
+    if res.mismatches:
+        have = {(r.get("exchange"), r.get("symbol")) for r in res.residuals}
+        affected_ids = {str(m.get("position_id") or "") for m in res.mismatches}
+        for pos in positions:
+            pid = str(getattr(pos, "id", "") or "")
+            if affected_ids and pid not in affected_ids:
+                continue
+            for side, ex, sym in (
+                ("long", str(getattr(pos, "long_exchange", "") or "").lower(),
+                 str(getattr(pos, "long_symbol", "") or "")),
+                ("short", str(getattr(pos, "short_exchange", "") or "").lower(),
+                 str(getattr(pos, "short_symbol", "") or "")),
+            ):
+                if not ex or not sym or (ex, sym) in have:
+                    continue
+                act_q = float(observed.get(ex, {}).get(sym, 0.0) or 0.0)
+                if abs(act_q) <= 1e-9:
+                    continue
+                res.residuals.append({
+                    "exchange": ex, "symbol": sym, "actual_qty": act_q,
+                    "expected_qty": float(expected.get(ex, {}).get(sym, 0.0) or 0.0),
+                    "side": side, "position_id": pid,
+                    "coin": getattr(pos, "coin", "") or "", "kind": "residual_leg",
+                })
+                have.add((ex, sym))
     res.checked_legs = total_legs
     res.ok = not res.issues
     log(("✓ " if res.ok else "❗ ") + res.summary())

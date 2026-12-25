@@ -13,9 +13,11 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
-                                   OrderResult, OrderState, RiskInfo, TradingClient,
-                                   is_uncertain_error, make_client_order_id,
+from executor.clients.base import (BUY, DEPOSIT_MATCH_LOOKBACK_S, HttpGetRetryable, InstrumentRules,
+                                   LiveClientUnavailable, OrderResult, OrderState, RiskInfo,
+                                   TRANSFER_FAILED, TRANSFER_PENDING, TRANSFER_SUCCESS, TradingClient,
+                                   TransferResult, deposit_amount_matches, is_uncertain_error,
+                                   make_client_order_id, map_transfer_chain, normalize_exchange_ts,
                                    request_get_with_retry, retry_after_seconds)
 
 
@@ -25,6 +27,11 @@ class GateClient(TradingClient):
     live_tested = False
     BASE = "https://api.gateio.ws"
     SETTLE = "usdt"
+    NETWORK_CHAINS = {
+        "TRC20": "TRX", "TRON": "TRX", "TRX": "TRX",
+        "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
+        "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
+    }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
                  timeout: float = 5.0, base_url: str | None = None,
@@ -44,6 +51,7 @@ class GateClient(TradingClient):
         self._rules: dict[str, InstrumentRules] = {}
         self._fees: dict[str, float] = {}
         self._mult: dict[str, float] = {}
+        self._claimed_deposit_ids: set[str] = set()
 
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
@@ -342,3 +350,173 @@ class GateClient(TradingClient):
             if sym and abs(qty) > 1e-12:
                 out[sym] = out.get(sym, 0.0) + qty
         return out
+
+    def funding_income_history(self, symbol: str, start_ts: float, end_ts: float,
+                               limit: int = 100) -> list[dict] | None:
+        # Gate 合约账户流水 type=fund 即资金费（change 带符号：正=收到，负=支付）
+        rows = self._request("GET", f"/api/v4/futures/{self.SETTLE}/account_book",
+                             query={"contract": symbol, "type": "fund",
+                                    "from": int(float(start_ts)), "to": int(float(end_ts)),
+                                    "limit": int(limit)},
+                             signed=True)
+        if isinstance(rows, dict):
+            rows = rows.get("list") or rows.get("rows") or []
+        out: list[dict] = []
+        for r in rows if isinstance(rows, list) else []:
+            if not isinstance(r, dict):
+                continue
+            try:
+                inc = float(r.get("change") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            ts = normalize_exchange_ts(r.get("time"))
+            if ts <= 0:
+                continue
+            out.append({"ts": ts, "income": inc,
+                        "symbol": str(r.get("contract") or symbol),
+                        "type": str(r.get("type") or "fund"), "asset": str(r.get("asset") or ""),
+                        "income_id": str(r.get("id") or "")})
+        out.sort(key=lambda x: x["ts"])
+        return out
+
+    def get_positions(self, symbols: list[str] | None = None) -> dict[str, float] | None:
+        rows = self.open_positions()
+        if rows is None or symbols is None:
+            return rows
+        wanted = {str(s) for s in symbols}
+        return {sym: qty for sym, qty in rows.items() if sym in wanted}
+
+    # ---------------- 直连划转 / 提现 / 到账 ----------------
+    def _chain(self, network: str) -> str:
+        return map_transfer_chain(network, self.NETWORK_CHAINS)
+
+    def _wallet_transfer(self, amount: float, src_acct: str, dst_acct: str,
+                         action: str) -> TransferResult:
+        amount = float(amount)
+        body = {
+            "currency": "USDT",
+            "from": src_acct,
+            "to": dst_acct,
+            "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+            "settle": self.SETTLE,
+        }
+        try:
+            data = self._request("POST", "/api/v4/wallet/transfers", body=body, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, action, amount,
+                                  error=f"gate {action} 失败：{str(exc)[:180]}")
+        raw = data if isinstance(data, dict) else {}
+        tid = str(raw.get("tx_id") or raw.get("txId") or raw.get("id") or "")
+        return TransferResult(True, self.name, action, amount, net_amount=amount,
+                              transfer_id=tid, status=TRANSFER_SUCCESS, raw=dict(raw))
+
+    def transfer_futures_to_spot(self, amount: float) -> TransferResult:
+        return self._wallet_transfer(amount, "futures", "spot", "futures_to_spot")
+
+    def transfer_spot_to_futures(self, amount: float) -> TransferResult:
+        return self._wallet_transfer(amount, "spot", "futures", "spot_to_futures")
+
+    def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
+        amount = float(amount)
+        body = {
+            "currency": "USDT",
+            "address": address,
+            "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+            "chain": self._chain(network),
+        }
+        if memo:
+            body["memo"] = memo
+        try:
+            data = self._request("POST", "/api/v4/withdrawals", body=body, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if is_uncertain_error(exc):
+                raise
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"gate 提现被拒绝：{str(exc)[:180]}")
+        raw = data if isinstance(data, dict) else {}
+        wid = str(raw.get("id") or "")
+        fee = float(raw.get("fee") or 0.0)
+        return TransferResult(True, self.name, "withdraw", amount, fee_usd=fee,
+                              net_amount=max(0.0, amount - fee) if fee else 0.0,
+                              transfer_id=wid, status=TRANSFER_PENDING, raw=dict(raw))
+
+    def withdraw_status(self, transfer_id: str) -> TransferResult:
+        try:
+            rows = self._request("GET", "/api/v4/wallet/withdrawals",
+                                 query={"withdraw_id": transfer_id}, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error=f"gate 提现状态查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = rows if isinstance(rows, list) else []
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("id") or "") == str(transfer_id)), None)
+        if row is None and rows and isinstance(rows[0], dict):
+            row = rows[0]
+        if row is None:
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error="gate 暂未查询到提现记录", status=TRANSFER_PENDING)
+        status_txt = str(row.get("status") or "").strip().upper()
+        amount = float(row.get("amount") or 0.0)
+        fee = float(row.get("fee") or 0.0)
+        net = max(0.0, amount - fee) if amount > 0 else 0.0
+        raw = dict(row)
+        if status_txt == "DONE":
+            return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  net_amount=net, transfer_id=transfer_id,
+                                  status=TRANSFER_SUCCESS, raw=raw)
+        if status_txt in ("CANCEL", "FAIL", "INVALID"):
+            return TransferResult(False, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  transfer_id=transfer_id, status=TRANSFER_FAILED, final=True,
+                                  error=f"gate 提现失败/取消 status={row.get('status')}", raw=raw)
+        return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                              net_amount=net, transfer_id=transfer_id,
+                              status=TRANSFER_PENDING, raw=raw)
+
+    def credit_spot_deposit(self, amount: float, since_ts: float | None = None,
+                            gross_amount: float | None = None) -> TransferResult:
+        amount = float(amount)
+        now = time.time()
+        since = float(since_ts) if since_ts else now - 3600.0
+        start_s = max(0.0, since - DEPOSIT_MATCH_LOOKBACK_S)
+        end_s = now + 60.0
+        try:
+            rows = self._request("GET", "/api/v4/wallet/deposits", query={
+                "currency": "USDT", "from": int(start_s), "to": int(end_s), "limit": 100,
+            }, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error=f"gate 充值记录查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = rows if isinstance(rows, list) else []
+        candidates: list[tuple[float, dict]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("status") or "").strip().upper() != "DONE":
+                continue
+            if str(r.get("currency") or "USDT").upper() != "USDT":
+                continue
+            rid = str(r.get("id") or r.get("txid") or "")
+            if rid and rid in self._claimed_deposit_ids:
+                continue
+            ts = normalize_exchange_ts(r.get("timestamp"))
+            if ts and ts < start_s - 60.0:
+                continue
+            credited = float(r.get("amount") or 0.0)
+            if not deposit_amount_matches(credited, amount, gross_amount):
+                continue
+            candidates.append((ts, r))
+        if not candidates:
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error="gate 尚未查询到匹配的 USDT 充值到账记录",
+                                  status=TRANSFER_PENDING)
+        candidates.sort(key=lambda x: x[0])
+        row = candidates[0][1]
+        rid = str(row.get("id") or row.get("txid") or "")
+        if rid:
+            self._claimed_deposit_ids.add(rid)
+        credited = float(row.get("amount") or 0.0)
+        return TransferResult(True, self.name, "deposit_credit", amount, fee_usd=0.0,
+                              net_amount=credited, transfer_id=str(row.get("txid") or rid),
+                              status=TRANSFER_SUCCESS, raw=dict(row))

@@ -6,13 +6,16 @@ import hmac
 import json
 import re
 import time
+import uuid
 
 import requests
 
-from executor.clients.base import (HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
-                                   OrderResult, OrderState, TradingClient, is_uncertain_error,
-                                   make_client_order_id, request_get_with_retry,
-                                   retry_after_seconds)
+from executor.clients.base import (DEPOSIT_MATCH_LOOKBACK_S, HttpGetRetryable, InstrumentRules,
+                                   LiveClientUnavailable, OrderResult, OrderState, TRANSFER_FAILED,
+                                   TRANSFER_PENDING, TRANSFER_SUCCESS, TradingClient, TransferResult,
+                                   deposit_amount_matches, is_uncertain_error,
+                                   make_client_order_id, map_transfer_chain, normalize_exchange_ts,
+                                   request_get_with_retry, retry_after_seconds)
 
 
 class BybitClient(TradingClient):
@@ -22,6 +25,11 @@ class BybitClient(TradingClient):
     BASE = "https://api.bybit.com"
     RECV_WINDOW = "5000"
     PUBLIC_MARKET_PATHS = frozenset({"/v5/market/tickers", "/v5/market/orderbook"})
+    NETWORK_CHAINS = {
+        "TRC20": "TRX", "TRON": "TRX", "TRX": "TRX",
+        "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
+        "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
+    }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0,
                  base_url: str | None = None, order_timeout: float | None = None,
@@ -39,6 +47,7 @@ class BybitClient(TradingClient):
         self.session = requests.Session()
         self._rules: dict[str, InstrumentRules] = {}
         self._mult: dict[str, float] = {}
+        self._claimed_deposit_ids: set[str] = set()
         self._offset = 0.0
         self._sync_time()
 
@@ -400,3 +409,189 @@ class BybitClient(TradingClient):
             if sym and abs(qty) > 1e-12:
                 out[sym] = out.get(sym, 0.0) + qty
         return out
+
+    def funding_income_history(self, symbol: str, start_ts: float, end_ts: float,
+                               limit: int = 100) -> list[dict] | None:
+        # Bybit 统一交易账户流水：资金费体现在 funding 字段（正=收到，负=支付）
+        res = self._call("GET", "/v5/account/transaction-log", {
+            "accountType": "UNIFIED",
+            "category": "linear",
+            "symbol": symbol,
+            "startTime": int(float(start_ts) * 1000),
+            "endTime": int(float(end_ts) * 1000),
+            "limit": int(limit),
+        })
+        rows = (res.get("list") if isinstance(res, dict) else None) or []
+        out: list[dict] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            typ = str(r.get("type") or "")
+            typ_u = typ.upper()
+            raw_f = r.get("funding")
+            if raw_f in (None, ""):
+                continue
+            try:
+                inc = float(raw_f)
+            except (TypeError, ValueError):
+                continue
+            if abs(inc) <= 1e-12:
+                continue
+            if typ_u and not any(k in typ_u for k in ("FUND", "SETTLE")):
+                continue
+            ts = normalize_exchange_ts(r.get("transactionTime") or r.get("tradeTime"))
+            if ts <= 0:
+                continue
+            out.append({"ts": ts, "income": inc,
+                        "symbol": str(r.get("symbol") or symbol),
+                        "type": typ or "FUNDING",
+                        "asset": str(r.get("currency") or r.get("feeCurrency") or ""),
+                        "income_id": str(r.get("id") or "")})
+        out.sort(key=lambda x: x["ts"])
+        return out
+
+    def get_positions(self, symbols: list[str] | None = None) -> dict[str, float] | None:
+        if symbols is None:
+            return self.open_positions()
+        out: dict[str, float] = {}
+        try:
+            for sym in [str(s) for s in symbols]:
+                res = self._call("GET", "/v5/position/list",
+                                 {"category": "linear", "symbol": sym})
+                for r in res.get("list") or []:
+                    s = str(r.get("symbol") or sym)
+                    qty = self._signed_position(r)
+                    if s and abs(qty) > 1e-12:
+                        out[s] = out.get(s, 0.0) + qty
+        except Exception:  # noqa: BLE001
+            return None
+        return out
+
+    # ---------------- 直连划转 / 提现 / 到账 ----------------
+    def _chain(self, network: str) -> str:
+        return map_transfer_chain(network, self.NETWORK_CHAINS)
+
+    def transfer_futures_to_spot(self, amount: float) -> TransferResult:
+        # UTA 统一交易账户现货/衍生品共享余额，无需内部划转
+        amount = float(amount)
+        return TransferResult(True, self.name, "futures_to_spot", amount, net_amount=amount,
+                              status=TRANSFER_SUCCESS, raw={"uta_noop": True})
+
+    def transfer_spot_to_futures(self, amount: float) -> TransferResult:
+        amount = float(amount)
+        return TransferResult(True, self.name, "spot_to_futures", amount, net_amount=amount,
+                              status=TRANSFER_SUCCESS, raw={"uta_noop": True})
+
+    def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
+        amount = float(amount)
+        body = {
+            "coin": "USDT",
+            "chain": self._chain(network),
+            "address": address,
+            "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+            "timestamp": int((time.time() + self._offset) * 1000),
+            "forceChain": 1,
+            "accountType": "UTA",
+            "feeType": 1,
+            "requestId": uuid.uuid4().hex,
+        }
+        if memo:
+            body["tag"] = memo
+        try:
+            res = self._call("POST", "/v5/asset/withdraw/create", body)
+        except Exception as exc:  # noqa: BLE001
+            if is_uncertain_error(exc):
+                raise
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"bybit 提现被拒绝：{str(exc)[:180]}")
+        res = res if isinstance(res, dict) else {}
+        wid = str(res.get("id") or "")
+        return TransferResult(True, self.name, "withdraw", amount, transfer_id=wid,
+                              status=TRANSFER_PENDING, raw=dict(res))
+
+    def withdraw_status(self, transfer_id: str) -> TransferResult:
+        try:
+            res = self._call("GET", "/v5/asset/withdraw/query-record",
+                             {"withdrawID": transfer_id, "coin": "USDT", "limit": 50})
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error=f"bybit 提现状态查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        res = res if isinstance(res, dict) else {}
+        rows = res.get("rows") or []
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("withdrawId") or "") == str(transfer_id)), None)
+        if row is None and rows and isinstance(rows[0], dict):
+            row = rows[0]
+        if row is None:
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error="bybit 暂未查询到提现记录", status=TRANSFER_PENDING)
+        status_txt = str(row.get("status") or "").strip().lower()
+        amount = float(row.get("amount") or 0.0)
+        fee = float(row.get("withdrawFee") or 0.0)
+        net = max(0.0, amount - fee) if amount > 0 else 0.0
+        raw = dict(row)
+        if status_txt in ("success", "blockchainconfirmed"):
+            return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  net_amount=net, transfer_id=transfer_id,
+                                  status=TRANSFER_SUCCESS, raw=raw)
+        if status_txt in ("cancelbyuser", "reject", "fail"):
+            return TransferResult(False, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  transfer_id=transfer_id, status=TRANSFER_FAILED, final=True,
+                                  error=f"bybit 提现失败/取消 status={row.get('status')}", raw=raw)
+        return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                              net_amount=net, transfer_id=transfer_id,
+                              status=TRANSFER_PENDING, raw=raw)
+
+    def credit_spot_deposit(self, amount: float, since_ts: float | None = None,
+                            gross_amount: float | None = None) -> TransferResult:
+        amount = float(amount)
+        now = time.time()
+        since = float(since_ts) if since_ts else now - 3600.0
+        start_ms = max(0, int((since - DEPOSIT_MATCH_LOOKBACK_S) * 1000))
+        end_ms = int((now + 60.0) * 1000)
+        try:
+            res = self._call("GET", "/v5/asset/deposit/query-record", {
+                "coin": "USDT", "startTime": start_ms, "endTime": end_ms, "limit": 50,
+            })
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error=f"bybit 充值记录查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        res = res if isinstance(res, dict) else {}
+        rows = res.get("rows") or []
+        start_s = max(0.0, since - DEPOSIT_MATCH_LOOKBACK_S)
+        candidates: list[tuple[float, dict]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            try:
+                if int(float(r.get("status") or 0)) != 3:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if str(r.get("coin") or "USDT").upper() != "USDT":
+                continue
+            rid = str(r.get("id") or r.get("txID") or "")
+            if rid and rid in self._claimed_deposit_ids:
+                continue
+            ts = normalize_exchange_ts(r.get("successAt"))
+            if ts and ts < start_s - 60.0:
+                continue
+            credited = float(r.get("amount") or 0.0) - max(0.0, float(r.get("depositFee") or 0.0))
+            if not deposit_amount_matches(credited, amount, gross_amount):
+                continue
+            candidates.append((ts, r))
+        if not candidates:
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error="bybit 尚未查询到匹配的 USDT 充值到账记录",
+                                  status=TRANSFER_PENDING)
+        candidates.sort(key=lambda x: x[0])
+        row = candidates[0][1]
+        rid = str(row.get("id") or row.get("txID") or "")
+        if rid:
+            self._claimed_deposit_ids.add(rid)
+        credited = float(row.get("amount") or 0.0) - max(0.0, float(row.get("depositFee") or 0.0))
+        return TransferResult(True, self.name, "deposit_credit", amount, fee_usd=0.0,
+                              net_amount=credited, transfer_id=str(row.get("txID") or rid),
+                              status=TRANSFER_SUCCESS, raw=dict(row))

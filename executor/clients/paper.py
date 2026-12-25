@@ -350,7 +350,8 @@ class PaperClient(TradingClient):
             self.transfer_calls.append({"action": "spot_to_futures", "amount": amount, "ok": True})
             return res
 
-    def credit_spot_deposit(self, amount: float) -> TransferResult:
+    def credit_spot_deposit(self, amount: float, since_ts: float | None = None,
+                            gross_amount: float | None = None) -> TransferResult:
         amount = float(amount)
         with self._lock:
             if self.fail_transfer:

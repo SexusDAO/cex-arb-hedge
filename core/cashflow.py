@@ -231,6 +231,79 @@ def record_settlement(
     return event
 
 
+def schedule_income_sync(event: dict, *, now: float, delay_s: float) -> dict:
+    """给刚观测到的结算事件登记「待拉取交易所真实流水」状态（延迟 delay_s 后到期一次）。"""
+    if event.get("history_sync_status") in ("pending", "synced"):
+        return event
+    est = event.get("actual_usd")
+    event["estimated_usd"] = (None if est is None else round(float(est), 6))
+    settled_ts = float(event.get("ts") or 0.0)
+    due = max(float(now), settled_ts) + max(0.0, float(delay_s))
+    event["history_sync_status"] = "pending"
+    event["history_sync_attempts"] = 0
+    event["history_sync_due_ts"] = round(due, 3)
+    event["history_sync_next_ts"] = round(due, 3)
+    return event
+
+
+def match_income_record(records: list[dict] | None, *, settled_ts: float,
+                        tol_s: float = 900.0, used: set | None = None):
+    """从交易所资金费流水中找最接近结算点的记录；返回 (record, key, diff_s) 或 None。"""
+    best = None
+    best_diff = None
+    used = used if used is not None else set()
+    for r in records or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            ts = float(r.get("ts") or 0.0)
+            inc = float(r.get("income") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if ts <= 0:
+            continue
+        key = (round(ts, 3), str(r.get("income_id") or ""), round(inc, 6),
+               str(r.get("symbol") or ""))
+        if key in used:
+            continue
+        diff = abs(ts - float(settled_ts))
+        if diff > max(0.0, float(tol_s)):
+            continue
+        if best_diff is None or diff < best_diff:
+            best = (r, key, diff)
+            best_diff = diff
+    return best
+
+
+def apply_actual_income(event: dict, actual_usd: float, *, income_ts: float = 0.0,
+                        income_id: str = "", now: float = 0.0,
+                        source: str = "exchange_income_history") -> float:
+    """用交易所真实资金费流水替换估算结算；返回需校准进累计盈亏的差额（actual - estimated）。
+
+    幂等：已 synced 的事件直接返回 0，不会重复校准。
+    """
+    if event.get("history_sync_status") == "synced":
+        return 0.0
+    estimate = event.get("estimated_usd")
+    if estimate is None:
+        estimate = event.get("actual_usd")
+    estimate = float(estimate or 0.0)
+    actual = float(actual_usd)
+    delta = actual - estimate
+    pred = event.get("predicted_usd")
+    event["estimated_usd"] = round(estimate, 6)
+    event["actual_usd"] = round(actual, 6)
+    event["diff_usd"] = (None if pred is None else round(actual - float(pred), 6))
+    event["kind"] = "income" if actual >= 0 else "expense"
+    event["source"] = source
+    event["income_ts"] = round(float(income_ts or 0.0), 3)
+    event["income_id"] = str(income_id or "")
+    event["calibration_delta_usd"] = round(delta, 6)
+    event["synced_ts"] = round(float(now or 0.0), 3)
+    event["history_sync_status"] = "synced"
+    return delta
+
+
 def summarize_settlements(settlements: list[dict]) -> dict[str, Any]:
     """汇总已观测结算：实际合计 / 预测合计 / 收入 / 支出。"""
     items = list(settlements or [])

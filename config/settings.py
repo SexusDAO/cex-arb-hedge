@@ -191,6 +191,12 @@ FUNDING_ENTRY_FINAL_WINDOW_S = _f("FUNDING_ENTRY_FINAL_WINDOW_S", 3600.0)
 PROFIT_LEG_TTF_GUARD_S = _f("PROFIT_LEG_TTF_GUARD_S", 0.0)
 # 启动对账：账本持仓与真实交易所持仓核对，偏差超过此相对比例(%)或存在孤立持仓 → 停机禁止交易
 RECONCILE_TOL_PCT = _f("RECONCILE_TOL_PCT", 0.01)
+# 运行期轻量对账：每 RUNTIME_RECONCILE_INTERVAL_S 秒（或每轮 run_once 前）只查账本持仓 symbol；
+# 任一腿 |实际-账本| ≥ 最小下单量（或兜底容差）→ 立即 HALTED + EXTERNAL_POSITION_TAMPERED + 告警
+RUNTIME_RECONCILE_ENABLED = _b("RUNTIME_RECONCILE_ENABLED", True)
+RUNTIME_RECONCILE_INTERVAL_S = _f("RUNTIME_RECONCILE_INTERVAL_S", 60.0)
+# 0=自动取交易所合约最小下单量(min_qty)；>0 强制统一阈值（原生张数）
+RUNTIME_RECONCILE_MIN_LOT_QTY = _f("RUNTIME_RECONCILE_MIN_LOT_QTY", 0.0)
 
 # ---------------- 普通平仓执行：执行侧盘口 IOC 限价优先 + 市价兜底 ----------------
 # 主动跨价 IOC 限价仍按 taker 计费；作用是封顶滑点/防止薄盘口扫单，未成交则刷新盘口有限次重试，
@@ -207,6 +213,11 @@ DELEVER_TRIGGER_CONSUMED_PCT = _f("DELEVER_TRIGGER_CONSUMED_PCT", 30.0)
 DELEVER_CLOSE_PCT = _f("DELEVER_CLOSE_PCT", 30.0)            # 每次双腿同时减当前仓位的百分比
 DELEVER_MAX_STEPS = _i("DELEVER_MAX_STEPS", 3)               # 最多连续减仓次数；仍恶化则紧急全平
 DELEVER_RETRY_S = _f("DELEVER_RETRY_S", 10.0)                 # 减仓未成交后的重试间隔
+# ---------------- 独立 Watchdog 风控线程（物理隔离主线程阻塞） ----------------
+WATCHDOG_ENABLED = _b("WATCHDOG_ENABLED", True)
+WATCHDOG_INTERVAL_S = _f("WATCHDOG_INTERVAL_S", 3.0)          # 独立线程巡检间隔（3~5s）
+WATCHDOG_MAIN_STALE_S = _f("WATCHDOG_MAIN_STALE_S", 12.0)     # 主线程巡检停滞超过此值 → Watchdog 应急全平
+WATCHDOG_EXIT_TIMEOUT_S = _f("WATCHDOG_EXIT_TIMEOUT_S", 2.0)  # 退出时 join 超时
 DELEVER_RESTORE_ENABLED = _b("DELEVER_RESTORE_ENABLED", True)
 DELEVER_RESTORE_MAX_CONSUMED_PCT = _f("DELEVER_RESTORE_MAX_CONSUMED_PCT", 15.0)  # 补保证金到账后，风险仍在此消耗内才恢复
 DELEVER_RESTORE_STABLE_S = _f("DELEVER_RESTORE_STABLE_S", 120.0)  # 到账后需连续稳定这么久才恢复仓位
@@ -265,6 +276,19 @@ def _horizons() -> tuple[float, ...]:
 
 CASHFLOW_HORIZONS_H = _horizons()
 CASHFLOW_LOG = _b("CASHFLOW_LOG", True)                       # 持仓每轮是否在日志打印 6/12/24h 预测
+# 结算点真实资金费流水校准：仅在检测到下一结算时间前进（跨过结算点）后延迟 1~2 分钟触发一次，
+# 拉取各所只读资金费流水替换估算值并校准账本累计盈亏；失败保留估算并按间隔有限重试
+FUNDING_INCOME_SYNC_ENABLED = _b("FUNDING_INCOME_SYNC_ENABLED", True)
+FUNDING_INCOME_SYNC_DELAY_S = _f("FUNDING_INCOME_SYNC_DELAY_S", 90.0)       # 结算点后延迟（建议 60~120s）
+FUNDING_INCOME_SYNC_RETRY_S = _f("FUNDING_INCOME_SYNC_RETRY_S", 60.0)       # 拉取失败/流水未出账的重试间隔
+FUNDING_INCOME_SYNC_MAX_ATTEMPTS = _i("FUNDING_INCOME_SYNC_MAX_ATTEMPTS", 10)
+FUNDING_INCOME_SYNC_MATCH_TOL_S = _f("FUNDING_INCOME_SYNC_MATCH_TOL_S", 900.0)  # 流水与结算点匹配容差（秒）
+# 候选排序：最后 1 小时结算收益优先权（Score_1h / 有效现金流时薪 / <=45min Cashflow Boost）
+FUNDING_CASHFLOW_RANK_ENABLED = _b("FUNDING_CASHFLOW_RANK_ENABLED", True)
+FUNDING_CASHFLOW_SCORE_WINDOW_S = _f("FUNDING_CASHFLOW_SCORE_WINDOW_S", 3600.0)  # TTF<=1h 才计入 Next_Funding_USD
+FUNDING_CASHFLOW_BOOST_WINDOW_S = _f("FUNDING_CASHFLOW_BOOST_WINDOW_S", 2700.0)  # 距下次结算 <=45min 权重加成
+FUNDING_CASHFLOW_BOOST_MULT = _f("FUNDING_CASHFLOW_BOOST_MULT", 1.35)            # Cashflow Boost 权重乘数
+FUNDING_CASHFLOW_MIN_HORIZON_S = _f("FUNDING_CASHFLOW_MIN_HORIZON_S", 60.0)      # 有效持有期下限（秒），防除零/极端放大
 
 # ---------------- 基差收益模型（第一阶段仅数据/分析/展示/审计，不参与开仓/排序/轮换/风控决策） ----------------
 BASIS_MODEL_ENABLED = _b("BASIS_MODEL_ENABLED", True)

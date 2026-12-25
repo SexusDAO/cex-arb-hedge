@@ -163,6 +163,47 @@ def next_funding_income_usd(
     return sum(amt for ts, amt in payments if ts - earliest <= 1.0)
 
 
+def scheduled_funding_income_usd(
+    *,
+    long_rate_8h_pct: float,
+    short_rate_8h_pct: float,
+    notional_usd: float,
+    long_next_ts: float = 0.0,
+    short_next_ts: float = 0.0,
+    long_interval_h: float = 8.0,
+    short_interval_h: float = 8.0,
+    horizon_h: float = 24.0,
+    now: float = 0.0,
+) -> float | None:
+    """按两腿真实结算时间表统计未来 horizon_h 内的资费现金流（USD，正=收钱）。
+
+    与 horizon_yield_pct 的「按平均时薪线性外推」不同，这里把每个实际结算点计入窗口
+    (now, now+horizon_h]：最后 1 小时入场时，先吃最近的完整结算，再按后续结算点累计，
+    因此能正确体现 4h/8h 最后窗口入场的现金流时点。任一腿缺少 next_ts 时返回 None，
+    由调用方退化旧口径。
+    """
+    if float(long_next_ts or 0.0) <= 0 or float(short_next_ts or 0.0) <= 0:
+        return None
+    h_s = max(float(horizon_h or 0.0), 0.0) * 3600.0
+    end = float(now) + h_s + 1e-6
+    total = 0.0
+    for sign, rate_8h, next_ts, iv_h in (
+        (-1.0, long_rate_8h_pct, long_next_ts, long_interval_h),
+        (1.0, short_rate_8h_pct, short_next_ts, short_interval_h),
+    ):
+        iv = float(iv_h or 8.0)
+        up = _upcoming_funding_ts(next_ts, iv, float(now))
+        if up is None or iv <= 0:
+            return None
+        if up > end:
+            continue
+        iv_s = iv * 3600.0
+        count = 1 + int(math.floor((end - up + 1e-6) / iv_s))
+        rate_pct = float(rate_8h) * iv / 8.0
+        total += sign * rate_pct / 100.0 * float(notional_usd) * count
+    return total
+
+
 def price_carry_gone(apr_pct: float, gap_8h_pct: float, min_apr: float,
                      entry_gap_8h_pct: float | None = None,
                      neg_carry_worsen_pct: float = 1.0) -> bool:
@@ -287,6 +328,11 @@ class Action:
     hold_exit_cost_usd: float | None = None      # 继续持有旧仓到窗口末的退出成本 USD
     fallback_candidates: list[Opportunity] = field(default_factory=list)  # 轮换备选（按净时薪降序）
     basis_meta: dict = field(default_factory=dict)  # 本次决策的周期/预测有效期/插值元数据
+    score_1h_usd: float | None = None            # 最后窗口候选：Score_1h (USD)
+    effective_hourly_usd: float | None = None    # 最后窗口候选：有效现金流时薪 (USD/h，未含 boost)
+    cashflow_ttf_s: float | None = None          # 距下一次结算秒数
+    cashflow_boost_applied: bool | None = None   # 是否命中 <=45min Cashflow Boost
+    effective_horizon_h: float | None = None     # 最后窗口候选：实际有效持有期（小时）
 
 
 class RotationPolicy:
@@ -323,6 +369,11 @@ class RotationPolicy:
         basis_vol_penalty_coef: float | None = None,
         basis_horizon_weights: Any = None,
         basis_price_mode: bool | None = None,
+        cashflow_rank_enabled: bool | None = None,
+        cashflow_score_window_s: float | None = None,
+        cashflow_boost_window_s: float | None = None,
+        cashflow_boost_mult: float | None = None,
+        cashflow_min_horizon_s: float | None = None,
     ) -> None:
         self.exit_min_apr = settings.EXIT_MIN_APR if exit_min_apr is None else float(exit_min_apr)
         self.exit_confirm_cycles = (settings.EXIT_CONFIRM_CYCLES if exit_confirm_cycles is None
@@ -397,6 +448,21 @@ class RotationPolicy:
         self.basis_price_mode = (
             settings.BASIS_DECISION_PRICE_MODE if basis_price_mode is None
             else bool(basis_price_mode))
+        self.cashflow_rank_enabled = (
+            settings.FUNDING_CASHFLOW_RANK_ENABLED if cashflow_rank_enabled is None
+            else bool(cashflow_rank_enabled))
+        self.cashflow_score_window_s = (
+            settings.FUNDING_CASHFLOW_SCORE_WINDOW_S if cashflow_score_window_s is None
+            else float(cashflow_score_window_s))
+        self.cashflow_boost_window_s = (
+            settings.FUNDING_CASHFLOW_BOOST_WINDOW_S if cashflow_boost_window_s is None
+            else float(cashflow_boost_window_s))
+        self.cashflow_boost_mult = (
+            settings.FUNDING_CASHFLOW_BOOST_MULT if cashflow_boost_mult is None
+            else float(cashflow_boost_mult))
+        self.cashflow_min_horizon_s = (
+            settings.FUNDING_CASHFLOW_MIN_HORIZON_S if cashflow_min_horizon_s is None
+            else float(cashflow_min_horizon_s))
 
     # ---------------- 成本 / 收益估算 ----------------
     def entry_cost_pct(self, opp: Opportunity) -> float:
@@ -407,6 +473,155 @@ class RotationPolicy:
 
     def roundtrip_cost_pct(self, opp: Opportunity) -> float:
         return roundtrip_cost_pct(opp, self.fee_bps, self.slippage_bps)
+
+    # ---------------- 最后 1 小时现金流排序（Score_1h / 有效时薪 / Cashflow Boost） ----------------
+    @staticmethod
+    def _candidate_funding_ttf(opp: Opportunity, now: float) -> tuple[float | None, float | None]:
+        """候选两腿都带 next_funding_ts 时返回 (距最早结算秒数, 最早结算时间戳)；否则 (None, None)。
+
+        任一腿缺少明确结算时间都退化旧年化排序，避免用不完整的下一笔现金流误排序。
+        """
+        ups: list[float] = []
+        for leg in (opp.long, opp.short):
+            ts = float(getattr(leg, "next_funding_ts", 0.0) or 0.0)
+            if ts <= 0:
+                return None, None
+            up = _upcoming_funding_ts(ts, float(leg.funding_interval_h or 8.0), float(now))
+            if up is None:
+                return None, None
+            ups.append(up)
+        if not ups:
+            return None, None
+        nxt = min(ups)
+        return max(0.0, nxt - float(now)), nxt
+
+    def funding_cashflow_metrics(
+        self,
+        opp: Opportunity,
+        *,
+        now: float | None = None,
+        notional_usd: float | None = None,
+    ) -> dict[str, Any]:
+        """候选的 Score_1h / 有效持有期 / 有效时薪 / 年化重构口径。
+
+        Score_1h = Next_Funding_USD × I(TTF ≤ 1h) − Roundtrip_Friction_USD。
+        仅当 funding 候选两腿都有明确结算时间、TTF ≤ score_window 且 Score_1h > 0（覆盖往返
+        摩擦）时进入 cashflow_1h 排序：持有期按实际等待结算的时间 TTF 计（下限 min_horizon_s），
+        有效时薪 = Score_1h / 有效持有期；TTF ≤ boost_window（默认 45min）时给 boost_mult 权重。
+        其余情况（缺 next_ts / 窗口外 / 未覆盖摩擦）一律退化旧 annualized_net_pct 排序，
+        旧字段 expected_net_pct / annualized_net_pct / net_horizon_pct 的数值保持不变。
+        """
+        n = (float(settings.per_leg_notional_usd()) if notional_usd is None
+             else float(notional_usd or 0.0))
+        out: dict[str, Any] = {
+            "enabled": bool(self.cashflow_rank_enabled),
+            "ranking_source": "annualized_fallback",
+            "next_funding_ts": None,
+            "ttf_s": None,
+            "next_funding_usd": None,
+            "roundtrip_friction_usd": None,
+            "score_1h_usd": None,
+            "in_final_window": False,
+            "covers_friction": False,
+            "boost_applied": False,
+            "boost_mult": 1.0,
+            "effective_holding_hours": float(self.horizon_h),
+            "effective_hourly_cashflow_usd": None,
+            "boosted_hourly_cashflow_usd": None,
+            "effective_annualized_pct": None,
+            "boosted_annualized_pct": None,
+            "scheduled_funding_usd": None,
+            "scheduled_window_net_usd": None,
+        }
+        if ((opp.mode or "funding") != "funding" or not self.cashflow_rank_enabled
+                or now is None or n <= 0):
+            return out
+        ttf_s, next_ts = self._candidate_funding_ttf(opp, float(now))
+        if ttf_s is None or next_ts is None:
+            return out
+        next_usd = next_funding_income_usd(
+            long_rate_8h_pct=opp.long.rate_8h_pct,
+            short_rate_8h_pct=opp.short.rate_8h_pct,
+            notional_usd=n,
+            long_next_ts=float(opp.long.next_funding_ts or 0.0),
+            short_next_ts=float(opp.short.next_funding_ts or 0.0),
+            long_interval_h=float(opp.long.funding_interval_h or 8.0),
+            short_interval_h=float(opp.short.funding_interval_h or 8.0),
+            now=float(now),
+        )
+        friction = self.roundtrip_cost_pct(opp) / 100.0 * n
+        in_window = ttf_s <= max(self.cashflow_score_window_s, 0.0) + 1e-9
+        score_1h = (next_usd if in_window else 0.0) - friction
+        out.update({
+            "next_funding_ts": next_ts,
+            "ttf_s": ttf_s,
+            "next_funding_usd": next_usd,
+            "roundtrip_friction_usd": friction,
+            "score_1h_usd": score_1h,
+            "in_final_window": in_window,
+            "covers_friction": bool(in_window and score_1h > 1e-9),
+        })
+        if not in_window or score_1h <= 1e-9:
+            return out
+        eff_s = max(ttf_s, max(self.cashflow_min_horizon_s, 1.0))
+        eff_h = eff_s / 3600.0
+        hourly = score_1h / eff_h
+        boost = bool(
+            self.cashflow_boost_mult > 1.0
+            and self.cashflow_boost_window_s >= 0.0
+            and ttf_s <= self.cashflow_boost_window_s + 1e-9
+        )
+        mult = float(self.cashflow_boost_mult) if boost else 1.0
+        annualized = hourly / n * 100.0 * 24.0 * 365.0
+        scheduled = scheduled_funding_income_usd(
+            long_rate_8h_pct=opp.long.rate_8h_pct,
+            short_rate_8h_pct=opp.short.rate_8h_pct,
+            notional_usd=n,
+            long_next_ts=float(opp.long.next_funding_ts or 0.0),
+            short_next_ts=float(opp.short.next_funding_ts or 0.0),
+            long_interval_h=float(opp.long.funding_interval_h or 8.0),
+            short_interval_h=float(opp.short.funding_interval_h or 8.0),
+            horizon_h=float(self.horizon_h),
+            now=float(now),
+        )
+        out.update({
+            "ranking_source": "cashflow_1h",
+            "boost_applied": boost,
+            "boost_mult": mult,
+            "effective_holding_hours": eff_h,
+            "effective_hourly_cashflow_usd": hourly,
+            "boosted_hourly_cashflow_usd": hourly * mult,
+            "effective_annualized_pct": annualized,
+            "boosted_annualized_pct": annualized * mult,
+            "scheduled_funding_usd": scheduled,
+            "scheduled_window_net_usd": (None if scheduled is None else scheduled - friction),
+        })
+        return out
+
+    def effective_horizon_h(self, opp: Opportunity, now: float | None = None) -> float:
+        """候选估值实际使用的持有期（小时）：最后窗口资费候选按 TTF，价差收敛按 T，其余 horizon_h。"""
+        if (opp.mode or "funding") == "funding":
+            m = self.funding_cashflow_metrics(opp, now=now)
+            if m.get("ranking_source") == "cashflow_1h":
+                return float(m["effective_holding_hours"])
+        if opp.mode == "price" and self.price_convergence_enabled:
+            conv = self.price_conv_hours(opp)
+            if conv is not None and conv > 0:
+                return float(conv)
+        return float(self.horizon_h)
+
+    def cashflow_action_fields(self, opp: Opportunity, notional_usd: float,
+                               now: float) -> dict[str, Any]:
+        m = self.funding_cashflow_metrics(opp, now=now, notional_usd=notional_usd)
+        if m.get("ranking_source") != "cashflow_1h":
+            return {}
+        return {
+            "score_1h_usd": round(float(m["score_1h_usd"]), 6),
+            "effective_hourly_usd": round(float(m["effective_hourly_cashflow_usd"]), 6),
+            "cashflow_ttf_s": round(float(m["ttf_s"]), 3),
+            "cashflow_boost_applied": bool(m["boost_applied"]),
+            "effective_horizon_h": round(float(m["effective_holding_hours"]), 6),
+        }
 
     # ---------------- 保守基差预测收益（统一持有窗口） ----------------
     def basis_config(self) -> dict:
@@ -741,6 +956,27 @@ class RotationPolicy:
                        - self.roundtrip_cost_pct(cand)
                        + (basis_pct if self.basis_price_mode else 0.0))
             return net_pct / 100.0 * notional
+        # 最后窗口现金流候选：按两腿真实结算时间表统计共同窗口内的实际资费现金流，
+        # 而不是用平均时薪线性外推；入场后立即吃到的完整结算优先兑现。
+        if now is not None:
+            cf = self.funding_cashflow_metrics(cand, now=now, notional_usd=notional)
+            if cf.get("ranking_source") == "cashflow_1h":
+                scheduled = scheduled_funding_income_usd(
+                    long_rate_8h_pct=cand.long.rate_8h_pct,
+                    short_rate_8h_pct=cand.short.rate_8h_pct,
+                    notional_usd=notional,
+                    long_next_ts=float(cand.long.next_funding_ts or 0.0),
+                    short_next_ts=float(cand.short.next_funding_ts or 0.0),
+                    long_interval_h=float(cand.long.funding_interval_h or 8.0),
+                    short_interval_h=float(cand.short.funding_interval_h or 8.0),
+                    horizon_h=h,
+                    now=float(now),
+                )
+                if scheduled is not None:
+                    net_pct = (scheduled / notional * 100.0
+                               - self.roundtrip_cost_pct(cand) + basis_pct)
+                    val = net_pct / 100.0 * notional
+                    return val if math.isfinite(val) else float("-inf")
         net_pct = horizon_yield_pct(cand.gap_8h_pct, h) + basis_pct - self.roundtrip_cost_pct(cand)
         return net_pct / 100.0 * notional
 
@@ -865,8 +1101,16 @@ class RotationPolicy:
     def expected_net_usd(self, opp: Opportunity, notional_usd: float) -> float:
         return self.expected_net_pct(opp) / 100.0 * float(notional_usd)
 
-    def expected_hourly_net_usd(self, opp: Opportunity, notional_usd: float) -> float:
-        """净收益按各自持有期平均到每小时的美元收益（与年化排序等价）。"""
+    def expected_hourly_net_usd(self, opp: Opportunity, notional_usd: float,
+                                now: float | None = None) -> float:
+        """净收益按各自持有期平均到每小时的美元收益（与年化排序等价）。
+
+        最后窗口资费候选改用 Score_1h / 有效持有期（未含 Cashflow Boost 权重，展示实际时薪）。
+        """
+        if (opp.mode or "funding") == "funding":
+            cf = self.funding_cashflow_metrics(opp, now=now, notional_usd=notional_usd)
+            if cf.get("ranking_source") == "cashflow_1h":
+                return float(cf["effective_hourly_cashflow_usd"])
         if opp.mode == "price" and self.price_convergence_enabled:
             hours = self.price_conv_hours(opp)
             if hours is None or hours <= 0:
@@ -962,15 +1206,22 @@ class RotationPolicy:
             out.append(o)
         # 统一按「持有窗口风险调整后预期净收益」排序：资费仓 = 资金费 + 保守基差预测 − 往返成本（USD 口径同名义可比）；
         # 价差仓保持按收敛期年化净收益（其净期望已含负资费成本）。不再只看资金费 APR。
-        out.sort(key=self.ranking_score, reverse=True)
+        out.sort(key=lambda o: self.ranking_score(o, now=now), reverse=True)
         return out
 
-    def ranking_score(self, opp: Opportunity) -> float:
-        """候选排序分：统一持有窗口的风险调整后预期净收益（年化表达，仅用于跨模式可比）。
+    def ranking_score(self, opp: Opportunity, now: float | None = None,
+                      notional_usd: float | None = None) -> float:
+        """候选排序分：最后 1 小时确定性现金流优先，其余沿用旧年化净收益排序。
 
-        资费仓 = 持有 horizon_h 的净收益（资金费 + 保守基差预测 − 往返成本）年化；
-        价差仓 = 收敛期净收益年化（其净期望已含负资费成本）。两者均非单纯资金费 APR。
+        对可立即吃到的 fundings（两腿 next_ts 明确、TTF ≤ 1h 且 Score_1h > 0）：
+        排序分 = (Score_1h / 有效持有期) 年化，并按 TTF ≤ 45min 应用 Cashflow Boost 权重；
+        其余候选（缺 next_ts / 窗口外 / 未覆盖摩擦 / price 模式）严格退化旧 annualized_net_pct，
+        保证旧期望/年化数值与历史测试断言不变。
         """
+        if now is not None:
+            cf = self.funding_cashflow_metrics(opp, now=now, notional_usd=notional_usd)
+            if cf.get("ranking_source") == "cashflow_1h":
+                return float(cf["boosted_annualized_pct"])
         return self.annualized_net_pct(opp)
 
     def _daily_ok(self, store: StateStore, now: float) -> bool:
@@ -1007,7 +1258,11 @@ class RotationPolicy:
 
         def ranked_by_advantage(pos: Position, pool: list[Opportunity]
                                 ) -> list[tuple[float, Opportunity]]:
-            """轮换候选按共同窗口增量净收益 USD 降序；无效候选(-inf)剔除。"""
+            """轮换候选按共同窗口增量净收益 USD 降序；无效候选(-inf)剔除。
+
+            命中 <=45min Cashflow Boost 且本身达到最小优势门槛的候选优先（权重加成只影响
+            排序优先级，不改变 Action 中展示/入账的真实增量 USD）。
+            """
             scored: list[tuple[float, Opportunity]] = []
             for c in pool:
                 if coin_blocked(pos, c.coin):
@@ -1015,7 +1270,19 @@ class RotationPolicy:
                 adv = self.rotate_advantage_usd(pos, c, now=now)
                 if math.isfinite(adv):
                     scored.append((adv, c))
-            scored.sort(key=lambda x: x[0], reverse=True)
+            min_adv = self.min_rotate_advantage_usd(pos)
+            notional = float(pos.notional_usd or 0.0)
+
+            def _prio(item: tuple[float, Opportunity]) -> tuple[int, float, float]:
+                adv, c = item
+                mult = 1.0
+                cf = self.funding_cashflow_metrics(c, now=now, notional_usd=notional)
+                if cf.get("boost_applied"):
+                    mult = float(cf.get("boost_mult") or 1.0)
+                qualifies = 1 if self._meaningful_advantage(adv, min_adv) else 0
+                return (qualifies, adv * mult, adv)
+
+            scored.sort(key=_prio, reverse=True)
             return scored
 
         def exit_choice(pos: Position, pool: list[Opportunity]
@@ -1337,10 +1604,11 @@ class RotationPolicy:
                 continue
             gain = self.gain_pct(pos, best)
             cost = self.switch_cost_pct(pos, best)
-            best_hourly = self.expected_hourly_net_usd(best, pos.notional_usd)
+            best_hourly = self.expected_hourly_net_usd(best, pos.notional_usd, now=now)
             switch_usd = self.switch_window_usd(pos, best, now=now)
             adv = switch_usd - hold_usd if math.isfinite(switch_usd) else float("-inf")
             min_adv = self.min_rotate_advantage_usd(pos)
+            cf_fields = self.cashflow_action_fields(best, pos.notional_usd, now)
             win_fields = dict(
                 current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
                 hold_window_h=self.horizon_h, hold_window_usd=round(hold_usd, 6),
@@ -1350,13 +1618,22 @@ class RotationPolicy:
                 hold_funding_usd=round(cur_hourly * self.horizon_h, 6),
                 hold_exit_cost_usd=round(float(pos.notional_usd or 0.0) * self.exit_cost_pct(pos) / 100.0, 6),
                 basis_meta=self.basis_action_meta(pos, now=now, opp=best),
+                **cf_fields,
                 **self._adv_fields(adv, pos.notional_usd, min_adv),
             )
+            cf_best = self.funding_cashflow_metrics(best, now=now, notional_usd=pos.notional_usd)
+            cf_txt = ""
+            if cf_best.get("ranking_source") == "cashflow_1h":
+                cf_txt = (f"（Score_1h ${cf_best['score_1h_usd']:+.3f}，TTF "
+                          f"{cf_best['ttf_s'] / 60.0:.1f} 分钟，有效时薪 "
+                          f"${cf_best['effective_hourly_cashflow_usd']:.4f}/h"
+                          + (f"，Cashflow Boost ×{cf_best['boost_mult']:g}"
+                             if cf_best.get("boost_applied") else "") + "）")
             best_desc = (f"更优年化 {best.coin}[价差]：市场净时薪 ${best_hourly:.4f}/h"
                          f"（年化 {self.annualized_net_pct(best):,.0f}%，预计 "
                          f"{self.price_conv_hours(best) or 0.0:.1f}h 收敛，净 {self.expected_net_pct(best):+.3f}%）"
                          if best.mode == "price" and self.price_convergence_enabled
-                         else f"更优时薪 {best.coin}：市场净时薪 ${best_hourly:.4f}/h")
+                         else f"更优时薪 {best.coin}：市场净时薪 ${best_hourly:.4f}/h{cf_txt}")
             if not self._daily_ok(store, now):
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
@@ -1450,6 +1727,16 @@ class RotationPolicy:
                     fallback_pool.append(cand)
             for cand in selected:
                 mode_txt = "价差" if cand.mode == "price" else "资费"
+                open_notional = float(settings.per_leg_notional_usd())
+                cf_fields = self.cashflow_action_fields(cand, open_notional, now)
+                cf_open = self.funding_cashflow_metrics(cand, now=now, notional_usd=open_notional)
+                cf_open_txt = ""
+                if cf_open.get("ranking_source") == "cashflow_1h":
+                    cf_open_txt = (f"，Score_1h ${cf_open['score_1h_usd']:+.3f}"
+                                   f"（TTF {cf_open['ttf_s'] / 60.0:.1f} 分钟，有效时薪 "
+                                   f"${cf_open['effective_hourly_cashflow_usd']:.4f}/h"
+                                   + (f"，Cashflow Boost ×{cf_open['boost_mult']:g}"
+                                      if cf_open.get("boost_applied") else "") + "）")
                 if cand.mode == "price" and self.price_convergence_enabled:
                     spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%×折算 {self.price_spread_haircut:g}，"
                                   f"历史收敛均速 {cand.conv_speed_pct_h or 0.0:.3f}%/h、预计 "
@@ -1474,8 +1761,9 @@ class RotationPolicy:
                     "OPEN", coin=cand.coin, candidate=cand,
                     fallback_candidates=list(fallback_pool),
                     basis_meta=self.basis_action_meta(None, now=now, opp=cand),
+                    **cf_fields,
                     reason=(f"仓位空余，开最优候选[{mode_txt}]（费率差 {cand.gap_8h_pct:+.4f}%/8h，"
-                            f"APR {cand.apr_pct:,.0f}%{spread_txt}，{period_txt}）"),
+                            f"APR {cand.apr_pct:,.0f}%{spread_txt}，{period_txt}{cf_open_txt}）"),
                 ))
 
         if not actions:

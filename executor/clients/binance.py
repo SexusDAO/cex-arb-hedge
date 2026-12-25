@@ -12,10 +12,12 @@ from urllib.parse import urlencode
 
 import requests
 
-from executor.clients.base import (BUY, HttpGetRetryable, InstrumentRules, LiveClientUnavailable,
-                                   OrderResult, OrderState, TradingClient, is_uncertain_error,
-                                   make_client_order_id, request_get_with_retry,
-                                   retry_after_seconds)
+from executor.clients.base import (BUY, DEPOSIT_MATCH_LOOKBACK_S, HttpGetRetryable, InstrumentRules,
+                                   LiveClientUnavailable, OrderResult, OrderState, TRANSFER_FAILED,
+                                   TRANSFER_PENDING, TRANSFER_SUCCESS, TradingClient, TransferResult,
+                                   deposit_amount_matches, is_uncertain_error,
+                                   make_client_order_id, map_transfer_chain, normalize_exchange_ts,
+                                   request_get_with_retry, retry_after_seconds)
 
 
 class BinanceClient(TradingClient):
@@ -23,15 +25,23 @@ class BinanceClient(TradingClient):
     live = True
     live_tested = False
     BASE = "https://fapi.binance.com"
+    SAPI_BASE = "https://api.binance.com"
     PUBLIC_MARKET_PATHS = frozenset({"/fapi/v1/ticker/bookTicker", "/fapi/v1/depth"})
+    NETWORK_CHAINS = {
+        "TRC20": "TRX", "TRON": "TRX", "TRX": "TRX",
+        "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
+        "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
+    }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
                  timeout: float = 5.0, recv_window: int = 5000, base_url: str | None = None,
                  order_timeout: float | None = None,
-                 market_data_base: str | None = None) -> None:
+                 market_data_base: str | None = None,
+                 sapi_base: str | None = None) -> None:
         if not api_key or not api_secret:
             raise LiveClientUnavailable("binance: 缺少 API Key/Secret（BINANCE_API_KEY / BINANCE_API_SECRET）")
         self.base = (base_url or self.BASE).rstrip("/")
+        self.sapi_base = (sapi_base or (self.SAPI_BASE if not base_url else base_url)).rstrip("/")
         self.market_data_base = (market_data_base or "").rstrip("/")
         self.market_data_source = "mainnet_public" if self.market_data_base else "direct"
         self.api_key = api_key
@@ -45,6 +55,7 @@ class BinanceClient(TradingClient):
         self._rules: dict[str, InstrumentRules] = {}
         self._rules_loaded = False
         self._offset = 0.0
+        self._claimed_deposit_ids: set[str] = set()
         self._sync_time()
 
     # ---------------- 基础 ----------------
@@ -56,7 +67,8 @@ class BinanceClient(TradingClient):
             self._offset = 0.0
 
     def _request(self, method: str, path: str, params: dict, signed: bool,
-                 timeout: float | None = None, use_market_data: bool = True) -> dict:
+                 timeout: float | None = None, use_market_data: bool = True,
+                 host: str | None = None) -> dict:
         params = dict(params)
         method_u = method.upper()
         # 沙盒混合行情：只读盘口/深度走主网公开接口，不带模拟盘 API Key、不签名
@@ -64,7 +76,7 @@ class BinanceClient(TradingClient):
                   and path in self.PUBLIC_MARKET_PATHS)
 
         def send() -> dict:
-            base = self.market_data_base if public else self.base
+            base = host or (self.market_data_base if public else self.base)
             if signed:
                 p = dict(params)
                 p["timestamp"] = int((time.time() + self._offset) * 1000)
@@ -353,3 +365,189 @@ class BinanceClient(TradingClient):
             if sym and abs(qty) > 1e-12:
                 out[sym] = out.get(sym, 0.0) + qty
         return out
+
+    def funding_income_history(self, symbol: str, start_ts: float, end_ts: float,
+                               limit: int = 100) -> list[dict] | None:
+        data = self._request("GET", "/fapi/v1/income", {
+            "symbol": symbol,
+            "incomeType": "FUNDING_FEE",
+            "startTime": int(float(start_ts) * 1000),
+            "endTime": int(float(end_ts) * 1000),
+            "limit": int(limit),
+        }, signed=True)
+        rows = data if isinstance(data, list) else (
+            (data.get("rows") if isinstance(data, dict) else None) or [])
+        out: list[dict] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            try:
+                inc = float(r.get("income") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            ts = normalize_exchange_ts(r.get("time"))
+            if ts <= 0:
+                continue
+            out.append({"ts": ts, "income": inc,
+                        "symbol": str(r.get("symbol") or symbol),
+                        "type": str(r.get("incomeType") or "FUNDING_FEE"),
+                        "asset": str(r.get("asset") or ""),
+                        "income_id": str(r.get("tranId") or "")})
+        out.sort(key=lambda x: x["ts"])
+        return out
+
+    def get_positions(self, symbols: list[str] | None = None) -> dict[str, float] | None:
+        if symbols is None:
+            return self.open_positions()
+        out: dict[str, float] = {}
+        try:
+            for sym in [str(s) for s in symbols]:
+                rows = self._request("GET", "/fapi/v2/positionRisk", {"symbol": sym}, signed=True)
+                for r in rows if isinstance(rows, list) else [rows]:
+                    s = str(r.get("symbol") or sym)
+                    qty = float(r.get("positionAmt") or 0)
+                    if s and abs(qty) > 1e-12:
+                        out[s] = out.get(s, 0.0) + qty
+        except Exception:  # noqa: BLE001
+            return None
+        return out
+
+    # ---------------- 直连划转 / 提现 / 到账 ----------------
+    def _chain(self, network: str) -> str:
+        return map_transfer_chain(network, self.NETWORK_CHAINS)
+
+    def _futures_transfer(self, amount: float, move_type: int, action: str) -> TransferResult:
+        amount = float(amount)
+        try:
+            data = self._request("POST", "/sapi/v1/futures/transfer", {
+                "asset": "USDT",
+                "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+                "type": move_type,
+            }, signed=True, host=self.sapi_base)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, action, amount,
+                                  error=f"binance {action} 失败：{str(exc)[:180]}")
+        raw = data if isinstance(data, dict) else {}
+        return TransferResult(True, self.name, action, amount, net_amount=amount,
+                              transfer_id=str(raw.get("tranId") or ""),
+                              status=TRANSFER_SUCCESS, raw=dict(raw))
+
+    def transfer_futures_to_spot(self, amount: float) -> TransferResult:
+        return self._futures_transfer(amount, 2, "futures_to_spot")
+
+    def transfer_spot_to_futures(self, amount: float) -> TransferResult:
+        return self._futures_transfer(amount, 1, "spot_to_futures")
+
+    def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
+        amount = float(amount)
+        cid = make_client_order_id("bin")
+        params = {
+            "coin": "USDT",
+            "withdrawOrderId": cid,
+            "network": self._chain(network),
+            "address": address,
+            "amount": f"{amount:.8f}".rstrip("0").rstrip("."),
+        }
+        if memo:
+            params["addressTag"] = memo
+        try:
+            data = self._request("POST", "/sapi/v1/capital/withdraw/apply", params,
+                                 signed=True, host=self.sapi_base)
+        except Exception as exc:  # noqa: BLE001
+            if is_uncertain_error(exc):
+                raise
+            return TransferResult(False, self.name, "withdraw", amount,
+                                  error=f"binance 提现被拒绝：{str(exc)[:180]}")
+        raw = dict(data) if isinstance(data, dict) else {}
+        raw.setdefault("withdrawOrderId", cid)
+        return TransferResult(True, self.name, "withdraw", amount, transfer_id=cid,
+                              status=TRANSFER_PENDING, raw=raw)
+
+    def withdraw_status(self, transfer_id: str) -> TransferResult:
+        try:
+            rows = self._request("GET", "/sapi/v1/capital/withdraw/history",
+                                 {"coin": "USDT", "withdrawOrderId": transfer_id},
+                                 signed=True, host=self.sapi_base)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error=f"binance 提现状态查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = rows if isinstance(rows, list) else []
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("withdrawOrderId") or "") == str(transfer_id)), None)
+        if row is None and rows and isinstance(rows[0], dict):
+            row = rows[0]
+        if row is None:
+            return TransferResult(False, self.name, "withdraw_status", transfer_id=transfer_id,
+                                  error="binance 暂未查询到提现记录", status=TRANSFER_PENDING)
+        try:
+            code = int(float(row.get("status") or 0))
+        except (TypeError, ValueError):
+            code = 0
+        amount = float(row.get("amount") or 0.0)
+        fee = float(row.get("transactionFee") or 0.0)
+        net = max(0.0, amount - fee) if amount > 0 else 0.0
+        raw = dict(row)
+        if code == 6:
+            return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  net_amount=net, transfer_id=transfer_id,
+                                  status=TRANSFER_SUCCESS, raw=raw)
+        if code in (1, 3, 5):
+            return TransferResult(False, self.name, "withdraw_status", amount, fee_usd=fee,
+                                  transfer_id=transfer_id, status=TRANSFER_FAILED, final=True,
+                                  error=f"binance 提现失败/取消 status={code}", raw=raw)
+        return TransferResult(True, self.name, "withdraw_status", amount, fee_usd=fee,
+                              net_amount=net, transfer_id=transfer_id,
+                              status=TRANSFER_PENDING, raw=raw)
+
+    def credit_spot_deposit(self, amount: float, since_ts: float | None = None,
+                            gross_amount: float | None = None) -> TransferResult:
+        amount = float(amount)
+        now = time.time()
+        since = float(since_ts) if since_ts else now - 3600.0
+        start_ms = max(0, int((since - DEPOSIT_MATCH_LOOKBACK_S) * 1000))
+        end_ms = int((now + 60.0) * 1000)
+        try:
+            rows = self._request("GET", "/sapi/v1/capital/deposit/hisrec", {
+                "coin": "USDT", "startTime": start_ms, "endTime": end_ms, "limit": 100,
+            }, signed=True, host=self.sapi_base)
+        except Exception as exc:  # noqa: BLE001
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error=f"binance 充值记录查询失败：{str(exc)[:180]}",
+                                  status=TRANSFER_PENDING)
+        rows = rows if isinstance(rows, list) else []
+        start_s = max(0.0, since - DEPOSIT_MATCH_LOOKBACK_S)
+        candidates: list[tuple[float, dict]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            try:
+                if int(float(r.get("status") or 0)) != 1:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if str(r.get("coin") or "USDT").upper() != "USDT":
+                continue
+            rid = str(r.get("id") or r.get("txId") or "")
+            if rid and rid in self._claimed_deposit_ids:
+                continue
+            ts = normalize_exchange_ts(r.get("completeTime") or r.get("insertTime"))
+            if ts and ts < start_s - 60.0:
+                continue
+            credited = float(r.get("amount") or 0.0)
+            if not deposit_amount_matches(credited, amount, gross_amount):
+                continue
+            candidates.append((ts, r))
+        if not candidates:
+            return TransferResult(False, self.name, "deposit_credit", amount,
+                                  error="binance 尚未查询到匹配的 USDT 充值到账记录",
+                                  status=TRANSFER_PENDING)
+        candidates.sort(key=lambda x: x[0])
+        row = candidates[0][1]
+        rid = str(row.get("id") or row.get("txId") or "")
+        if rid:
+            self._claimed_deposit_ids.add(rid)
+        credited = float(row.get("amount") or 0.0)
+        return TransferResult(True, self.name, "deposit_credit", amount, fee_usd=0.0,
+                              net_amount=credited, transfer_id=str(row.get("txId") or rid),
+                              status=TRANSFER_SUCCESS, raw=dict(row))
