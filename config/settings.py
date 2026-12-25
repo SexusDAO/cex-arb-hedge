@@ -230,7 +230,11 @@ DELEVER_RESTORE_MIN_USD = _f("DELEVER_RESTORE_MIN_USD", 1.0)
 DELEVER_RESTORE_BATCHES = _i("DELEVER_RESTORE_BATCHES", 1)   # 恢复加仓的分批数（默认 1 批 IOC 限价）
 # 直连白名单：盈利交易所期货→现货→提现到亏损交易所充值地址→现货→期货；实盘提现 API 待正式 Key 开通后接入
 TRANSFER_ENABLED = _b("TRANSFER_ENABLED", True)
-TRANSFER_NETWORK = _s("TRANSFER_NETWORK", "POLYGON")         # 提现网络（当前统一 Polygon USDT）
+TRANSFER_NETWORK = _s("TRANSFER_NETWORK", "POLYGON")         # 提现主网络（当前统一 Polygon USDT）
+# 主网络被交易所暂停提现时按顺序尝试的备用网络（逗号分隔）；空字符串表示不回退
+TRANSFER_FALLBACK_NETWORKS = [
+    n.strip().upper() for n in _s("TRANSFER_FALLBACK_NETWORKS", "ARBITRUM").split(",") if n.strip()
+]
 TRANSFER_MIN_WITHDRAW_USDT = _f("TRANSFER_MIN_WITHDRAW_USDT", 1.0)
 TRANSFER_FEE_USDT = _f("TRANSFER_FEE_USDT", 0.07)            # 未单独配置源所费率时的兜底（覆盖当前三所最大值）
 # 各源所单次提现实测手续费（Polygon USDT）：可按所覆盖，未配置时回落到 TRANSFER_FEE_USDT
@@ -240,6 +244,12 @@ TRANSFER_FEE_BY_EXCHANGE = {
     "gate": _f("TRANSFER_FEE_USDT_GATE", 0.05),
     "bitget": _f("TRANSFER_FEE_USDT_BITGET", 0.07),
     "okx": _f("TRANSFER_FEE_USDT_OKX", 0.0031),
+}
+# 备用网络单次提现实测手续费（按 (源所, 网络) 精确匹配；未配置时回落到该源所的主网络费率）
+# 仅列实测值：OKX USDT-Arbitrum One 0.0022；Binance ARBITRUM 0.2（Bybit 的 Arbitrum 链为 USDT0，不纳入映射）
+TRANSFER_FEE_BY_EXCHANGE_NETWORK = {
+    ("okx", "ARBITRUM"): _f("TRANSFER_FEE_USDT_OKX_ARBITRUM", 0.0022),
+    ("binance", "ARBITRUM"): _f("TRANSFER_FEE_USDT_BINANCE_ARBITRUM", 0.2),
 }
 TRANSFER_ADDRESSES = {
     ex: _s(f"TRANSFER_ADDRESS_{ex.upper()}", "")
@@ -251,9 +261,22 @@ TRANSFER_MEMOS = {
 }
 
 
-def transfer_fee_for(exchange: str) -> float:
-    """返回指定源所单次提现手续费估算（USDT）；未知源所回落到全局兜底。"""
+def transfer_networks() -> list[str]:
+    """提现网络候选顺序：主网络在前，备用网络依次在后（去重、大写）。"""
+    out: list[str] = []
+    for n in [TRANSFER_NETWORK, *TRANSFER_FALLBACK_NETWORKS]:
+        u = str(n or "").strip().upper()
+        if u and u not in out:
+            out.append(u)
+    return out or ["POLYGON"]
+
+
+def transfer_fee_for(exchange: str, network: str | None = None) -> float:
+    """返回指定源所单次提现手续费估算（USDT）；优先按 (源所, 网络) 匹配，再回落到源所主网络费率与全局兜底。"""
     ex = str(exchange or "").strip().lower()
+    net = str(network or TRANSFER_NETWORK or "").strip().upper()
+    if ex and net and (ex, net) in TRANSFER_FEE_BY_EXCHANGE_NETWORK:
+        return max(0.0, float(TRANSFER_FEE_BY_EXCHANGE_NETWORK[(ex, net)]))
     if ex and ex in TRANSFER_FEE_BY_EXCHANGE:
         return max(0.0, float(TRANSFER_FEE_BY_EXCHANGE[ex]))
     return max(0.0, float(TRANSFER_FEE_USDT))

@@ -32,6 +32,7 @@ class GateClient(TradingClient):
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
         "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
+        "ARBITRUM": "ARBEVM", "ARB": "ARBEVM", "ARBEVM": "ARBEVM", "ARBITRUM ONE": "ARBEVM",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
@@ -434,6 +435,27 @@ class GateClient(TradingClient):
     # ---------------- 直连划转 / 提现 / 到账 ----------------
     def _chain(self, network: str) -> str:
         return map_transfer_chain(network, self.NETWORK_CHAINS)
+
+    def withdraw_network_available(self, network: str) -> bool | None:
+        """Gate USDT 链级提现开关（/wallet/currency_chains）；未映射网络直接不可用，查询失败返回 None。"""
+        raw = str(network or "").strip().upper()
+        if raw not in self.NETWORK_CHAINS:
+            return False
+        chain = self._chain(network)
+        try:
+            rows = self._request("GET", "/api/v4/wallet/currency_chains",
+                                 query={"currency": "USDT"}, signed=True) or []
+        except Exception:  # noqa: BLE001
+            return None
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("chain") or "").strip().upper() == chain.upper()), None)
+        if row is None:
+            return False
+        for k in ("is_disabled", "is_withdraw_disabled"):
+            v = row.get(k)
+            if v is True or str(v).strip().lower() in ("1", "true"):
+                return False
+        return True
 
     def _wallet_transfer(self, amount: float, src_acct: str, dst_acct: str,
                          action: str) -> TransferResult:

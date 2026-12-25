@@ -35,6 +35,8 @@ class OkxClient(TradingClient):
         "ERC20": "USDT-ERC20", "ETH": "USDT-ERC20", "ETHEREUM": "USDT-ERC20",
         "BEP20": "USDT-BEP20", "BSC": "USDT-BEP20", "BNB": "USDT-BEP20",
         "POLYGON": "USDT-Polygon", "MATIC": "USDT-Polygon", "POL": "USDT-Polygon",
+        "ARBITRUM": "USDT-Arbitrum One", "ARB": "USDT-Arbitrum One",
+        "ARBEVM": "USDT-Arbitrum One", "ARBITRUM ONE": "USDT-Arbitrum One",
     }
     FUNDING_ACCOUNT = "6"
     TRADING_ACCOUNT = "18"
@@ -473,6 +475,25 @@ class OkxClient(TradingClient):
         if raw.startswith("USDT-"):
             return raw
         return self.NETWORK_CHAINS.get(raw) or (f"USDT-{raw}" if raw else "")
+
+    def withdraw_network_available(self, network: str) -> bool | None:
+        """OKX USDT 链级提现开关（/asset/currencies 的 canWd）；查询失败返回 None 不阻断。"""
+        chain = self._chain(network)
+        if not chain:
+            return False
+        try:
+            rows = self._request("GET", "/api/v5/asset/currencies",
+                                 query={"ccy": "USDT"}, signed=True) or []
+        except Exception:  # noqa: BLE001
+            return None
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("chain") or "").strip().upper() == chain.strip().upper()), None)
+        if row is None:
+            return False
+        can_wd = row.get("canWd")
+        if can_wd is None:
+            return None
+        return not (can_wd is False or str(can_wd).strip().lower() == "false")
 
     def _transfer_asset(self, amount: float, from_acct: str, to_acct: str,
                         action: str) -> TransferResult:

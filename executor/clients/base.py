@@ -124,6 +124,25 @@ def request_get_with_retry(send: Callable[[], Any], *, attempts: int | None = No
     raise RuntimeError(f"{label} 请求失败")
 
 
+_NETWORK_UNAVAILABLE_HINTS = (
+    "暂停", "维护", "停服",
+    "suspended", "suspension", "maintenance", "temporarily unavailable",
+    "temporarily closed", "temporarily disabled", "chain unavailable",
+    "chain disabled", "network unavailable", "network disabled",
+    "withdrawal is not available", "withdraw is not available",
+    "withdrawal is closed", "withdraw is closed", "withdraw disabled",
+    "withdrawal disabled", "canwd", "withdrawenable",
+)
+
+
+def is_network_unavailable_error(err: object) -> bool:
+    """提现被明确拒绝时，错误文本是否指向「该链暂停/维护导致暂不可提」（可尝试备用链）。"""
+    txt = str(err or "").strip().lower()
+    if not txt:
+        return False
+    return any(h in txt for h in _NETWORK_UNAVAILABLE_HINTS)
+
+
 def is_uncertain_error(exc: BaseException) -> bool:
     """下单/查单异常是否属于「结果不明」（超时、断连、5xx/非 JSON）：禁止盲目重试。"""
     if isinstance(exc, (TimeoutError, ConnectionError)):
@@ -535,6 +554,10 @@ class TradingClient(ABC):
     def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
         return TransferResult(False, self.name, "withdraw", float(amount),
                               error="该客户端未实现实盘提现")
+
+    def withdraw_network_available(self, network: str) -> bool | None:
+        """该链当前是否可提现（USDT）：True=可提，False=被暂停/不支持，None=无法判断（按原逻辑继续）。"""
+        return None
 
     def withdraw_status(self, transfer_id: str) -> TransferResult:
         return TransferResult(False, self.name, "withdraw_status",

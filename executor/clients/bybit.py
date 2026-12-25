@@ -504,6 +504,11 @@ class BybitClient(TradingClient):
     def _chain(self, network: str) -> str:
         return map_transfer_chain(network, self.NETWORK_CHAINS)
 
+    def withdraw_network_available(self, network: str) -> bool | None:
+        # Bybit 的 Arbitrum 链是 USDT0（ARBI），与原生 USDT 不互通，未映射网络一律不支持回退
+        raw = str(network or "").strip().upper()
+        return False if raw not in self.NETWORK_CHAINS else None
+
     def transfer_futures_to_spot(self, amount: float) -> TransferResult:
         # UTA 统一交易账户现货/衍生品共享余额，无需内部划转
         amount = float(amount)

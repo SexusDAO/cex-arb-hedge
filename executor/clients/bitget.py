@@ -531,6 +531,10 @@ class BitgetClient(TradingClient):
     def _chain(self, network: str) -> str:
         return map_transfer_chain(network, self.NETWORK_CHAINS, lower=True)
 
+    def withdraw_network_available(self, network: str) -> bool | None:
+        raw = str(network or "").strip().upper()
+        return False if raw not in self.NETWORK_CHAINS else None
+
     def _uta_usdt_available(self) -> float:
         try:
             d = self._request("GET", "/api/v3/account/assets", signed=True) or {}

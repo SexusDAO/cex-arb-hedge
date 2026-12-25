@@ -32,6 +32,7 @@ class BinanceClient(TradingClient):
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
         "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
+        "ARBITRUM": "ARBITRUM", "ARB": "ARBITRUM", "ARBEVM": "ARBITRUM", "ARBITRUM ONE": "ARBITRUM",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
@@ -445,6 +446,30 @@ class BinanceClient(TradingClient):
     # ---------------- 直连划转 / 提现 / 到账 ----------------
     def _chain(self, network: str) -> str:
         return map_transfer_chain(network, self.NETWORK_CHAINS)
+
+    def withdraw_network_available(self, network: str) -> bool | None:
+        """Binance USDT 链级提现开关（/capital/config/getall 的 networkList.withdrawEnable）。"""
+        raw = str(network or "").strip().upper()
+        if raw not in self.NETWORK_CHAINS:
+            return False
+        chain = self._chain(network)
+        try:
+            rows = self._request("GET", "/sapi/v1/capital/config/getall", {}, True,
+                                 host=self.sapi_base) or []
+        except Exception:  # noqa: BLE001
+            return None
+        coin = next((r for r in rows if isinstance(r, dict)
+                     and str(r.get("coin") or "").strip().upper() == "USDT"), None)
+        if coin is None:
+            return False
+        row = next((r for r in (coin.get("networkList") or []) if isinstance(r, dict)
+                    and str(r.get("network") or "").strip().upper() == chain.upper()), None)
+        if row is None:
+            return False
+        en = row.get("withdrawEnable")
+        if en is None:
+            return None
+        return bool(en) if isinstance(en, bool) else str(en).strip().lower() in ("true", "1")
 
     def _futures_transfer(self, amount: float, move_type: int, action: str) -> TransferResult:
         amount = float(amount)
