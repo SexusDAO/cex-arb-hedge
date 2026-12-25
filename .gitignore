@@ -1,7 +1,11 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc
-data/*.json
-logs/*.log
+data/
+logs/
 *.zip
+*.pem
+*.key

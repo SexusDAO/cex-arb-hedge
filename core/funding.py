@@ -1,0 +1,281 @@
+"""直连白名单划转状态机（期货→现货→提现→到账→现货→期货）。
+
+当前只完整模拟纸面客户端；真实客户端的划转/提现/到账方法默认安全失败，
+等正式 API Key 开通内部划转 + 提现权限并配置白名单后再接入。
+"""
+from __future__ import annotations
+
+from config import settings
+from executor.clients.base import TRANSFER_PENDING, TRANSFER_SUCCESS, TransferResult
+
+TRANSFER_CREATED = "CREATED"
+TRANSFER_FUTURES_TO_SPOT = "FUTURES_TO_SPOT"
+TRANSFER_WITHDRAW_PENDING = "WITHDRAW_PENDING"
+TRANSFER_WITHDRAW_DONE = "WITHDRAW_DONE"
+TRANSFER_DEPOSIT_CREDITED = "DEPOSIT_CREDITED"
+TRANSFER_COMPLETED = "COMPLETED"
+TRANSFER_FAILED = "FAILED"
+TRANSFER_SKIPPED = "SKIPPED"
+
+TRANSFER_ACTIVE_STATES = frozenset({
+    TRANSFER_CREATED,
+    TRANSFER_FUTURES_TO_SPOT,
+    TRANSFER_WITHDRAW_PENDING,
+    TRANSFER_WITHDRAW_DONE,
+    TRANSFER_DEPOSIT_CREDITED,
+})
+TRANSFER_TERMINAL_STATES = frozenset({TRANSFER_COMPLETED, TRANSFER_FAILED, TRANSFER_SKIPPED})
+
+
+class FundingRouter:
+    def __init__(self, clients: dict, *, logger=None) -> None:
+        self.clients = {str(k).lower(): v for k, v in clients.items()}
+        self.log = logger or (lambda *_a, **_k: None)
+        self._seq = 0
+
+    def address_for(self, exchange: str) -> str:
+        return settings.TRANSFER_ADDRESSES.get(exchange.lower(), "")
+
+    def memo_for(self, exchange: str) -> str:
+        return settings.TRANSFER_MEMOS.get(exchange.lower(), "")
+
+    def create_task(
+        self,
+        *,
+        position_id: str,
+        coin: str,
+        source_exchange: str,
+        dest_exchange: str,
+        amount_usd: float,
+        now: float,
+        reason: str = "",
+    ) -> dict:
+        self._seq += 1
+        src = str(source_exchange).lower()
+        dst = str(dest_exchange).lower()
+        amount = round(max(0.0, float(amount_usd)), 6)
+        fee_est = max(0.0, float(settings.TRANSFER_FEE_USDT))
+        net_est = max(0.0, amount - fee_est) if amount > fee_est else 0.0
+        network = settings.TRANSFER_NETWORK
+        address = self.address_for(dst)
+        memo = self.memo_for(dst)
+        task = {
+            "id": f"tr-{position_id}-{int(now * 1000)}-{self._seq}",
+            "position_id": position_id,
+            "coin": coin,
+            "source_exchange": src,
+            "dest_exchange": dst,
+            "amount_usd": amount,
+            "fee_est_usd": fee_est,
+            "net_est_usd": net_est,
+            "fee_usd": 0.0,
+            "net_amount": 0.0,
+            "network": network,
+            "address": address,
+            "memo": memo,
+            "state": TRANSFER_CREATED,
+            "reason": reason,
+            "created_ts": float(now),
+            "updated_ts": float(now),
+            "completed_ts": 0.0,
+            "withdraw_id": "",
+            "withdraw_inflight": False,
+            "ambiguous": False,
+            "deposited": False,
+            "last_error": "",
+            "events": [],
+        }
+
+        def skip(msg: str) -> dict:
+            task["state"] = TRANSFER_SKIPPED
+            task["last_error"] = msg
+            task["events"].append(f"{now:.0f} SKIPPED: {msg}")
+            return task
+
+        def fail(msg: str) -> dict:
+            task["state"] = TRANSFER_FAILED
+            task["last_error"] = msg
+            task["events"].append(f"{now:.0f} FAILED: {msg}")
+            return task
+
+        if not settings.TRANSFER_ENABLED:
+            return skip("直连划转未启用（TRANSFER_ENABLED=false）")
+        if not src or not dst or src == dst:
+            return fail("划转源/目标交易所无效")
+        if src not in self.clients or dst not in self.clients:
+            return fail(f"缺少客户端：{src if src not in self.clients else dst}")
+        if amount <= 1e-12:
+            return skip("本次减仓没有可划转的盈利腿金额")
+        min_withdraw = max(0.0, float(settings.TRANSFER_MIN_WITHDRAW_USDT))
+        if amount + 1e-9 < min_withdraw:
+            return skip(f"盈利 ${amount:.2f} 低于最低提现额 ${min_withdraw:.2f}，保留减仓状态")
+        if amount <= fee_est + 1e-9:
+            return skip(f"盈利 ${amount:.2f} 不足以支付提现手续费 ${fee_est:.2f}，保留减仓状态")
+        src_client = self.clients[src]
+        dst_client = self.clients[dst]
+        if (getattr(src_client, "live", False) or getattr(dst_client, "live", False)) and not address:
+            return fail(f"缺少目标交易所 {dst} 的充值地址 TRANSFER_ADDRESS_{dst.upper()}")
+        task["events"].append(f"{now:.0f} CREATED: {src}→{dst} ${amount:.2f} via {network}")
+        return task
+
+    @staticmethod
+    def _apply(task: dict, res: TransferResult, now: float) -> None:
+        if res.fee_usd:
+            task["fee_usd"] = float(res.fee_usd)
+        if res.net_amount:
+            task["net_amount"] = float(res.net_amount)
+        if res.transfer_id:
+            task["withdraw_id"] = res.transfer_id
+        task["updated_ts"] = float(now)
+
+    def _fail(self, task: dict, msg: str, now: float) -> bool:
+        task["state"] = TRANSFER_FAILED
+        task["last_error"] = msg
+        task["updated_ts"] = float(now)
+        task["events"].append(f"{now:.0f} FAILED: {msg}")
+        return True
+
+    def process_task(self, task: dict, now: float, *, persist=None) -> bool:
+        """推进任务；返回任务是否有变化。失败不抛异常，由引擎保留减仓状态。
+
+        persist 在「提现提交前」会被调用，先把 in-flight 标记落盘：
+        进程若在提交后崩溃，下次只会标记为状态不明并禁止自动重复提现。
+        """
+        if task.get("state") in TRANSFER_TERMINAL_STATES:
+            return False
+        src = self.clients.get(str(task.get("source_exchange", "")).lower())
+        dst = self.clients.get(str(task.get("dest_exchange", "")).lower())
+        if src is None or dst is None:
+            return self._fail(task, "缺少划转所需客户端", now)
+
+        def save() -> None:
+            if persist is not None:
+                try:
+                    persist()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if task.get("state") == TRANSFER_FUTURES_TO_SPOT and task.get("withdraw_inflight"):
+            task["withdraw_inflight"] = False
+            task["ambiguous"] = True
+            return self._fail(task, "上次提现提交过程中断，结果不明；为防止重复提现不自动重试，需人工核对", now)
+
+        changed = False
+        for _ in range(12):
+            state = task.get("state")
+            amount = float(task.get("amount_usd") or 0.0)
+            if state == TRANSFER_CREATED:
+                try:
+                    res = src.transfer_futures_to_spot(amount)
+                except Exception as exc:  # noqa: BLE001
+                    return self._fail(task, f"期货→现货异常：{exc}", now)
+                if not res.ok:
+                    return self._fail(task, f"期货→现货失败：{res.error}", now)
+                task["state"] = TRANSFER_FUTURES_TO_SPOT
+                task["updated_ts"] = float(now)
+                task["events"].append(f"{now:.0f} 期货→现货 ${amount:.2f}")
+                changed = True
+                continue
+
+            if state == TRANSFER_FUTURES_TO_SPOT:
+                task["withdraw_inflight"] = True
+                save()   # 先落盘 in-flight，再提交提现，防止崩溃后重复提现
+                try:
+                    res = src.withdraw_usdt(amount, str(task.get("network") or ""),
+                                            str(task.get("address") or ""),
+                                            str(task.get("memo") or ""))
+                except Exception as exc:  # noqa: BLE001
+                    task["withdraw_inflight"] = False
+                    task["ambiguous"] = True
+                    return self._fail(task, f"提现提交异常（结果不明，禁止自动重试）：{exc}", now)
+                task["withdraw_inflight"] = False
+                if res.ok:
+                    self._apply(task, res, now)
+                    if res.status == TRANSFER_PENDING:
+                        task["state"] = TRANSFER_WITHDRAW_PENDING
+                        task["updated_ts"] = float(now)
+                        task["events"].append(f"{now:.0f} 提现处理中 {task.get('withdraw_id', '')}")
+                    else:
+                        if not task.get("net_amount"):
+                            task["net_amount"] = max(0.0, amount - float(task.get("fee_usd") or 0.0))
+                        task["state"] = TRANSFER_WITHDRAW_DONE
+                        task["updated_ts"] = float(now)
+                        task["events"].append(
+                            f"{now:.0f} 提现已提交 ${amount:.2f}，费 ${task['fee_usd']:.2f}，净 ${task['net_amount']:.2f}"
+                        )
+                    save()
+                    changed = True
+                    if task["state"] == TRANSFER_WITHDRAW_PENDING:
+                        break
+                    continue
+                # 提现被明确拒绝、未发出：若资金已到现货，尝试原路划回期货，不留半截状态
+                if float(task.get("amount_usd") or 0.0) > 0:
+                    try:
+                        rb = src.transfer_spot_to_futures(amount)
+                        rollback = f"；已尝试现货→期货回滚：{'成功' if rb.ok else rb.error}"
+                    except Exception as exc:  # noqa: BLE001
+                        rollback = f"；回滚异常：{exc}"
+                else:
+                    rollback = ""
+                return self._fail(task, f"提现失败：{res.error}{rollback}", now)
+
+            if state == TRANSFER_WITHDRAW_PENDING:
+                try:
+                    res = src.withdraw_status(str(task.get("withdraw_id") or ""))
+                except Exception as exc:  # noqa: BLE001
+                    # 查询异常不代表提现失败；保持 pending，等下一轮，绝不重复提交提现
+                    task["last_error"] = f"提现状态查询异常（保持待确认）：{exc}"
+                    task["updated_ts"] = float(now)
+                    break
+                if not res.ok:
+                    task["last_error"] = f"提现状态查询失败（保持待确认，避免重复提现）：{res.error}"
+                    task["updated_ts"] = float(now)
+                    break
+                self._apply(task, res, now)
+                if res.status == TRANSFER_PENDING:
+                    task["updated_ts"] = float(now)
+                    break
+                if not task.get("net_amount"):
+                    task["net_amount"] = max(0.0, amount - float(task.get("fee_usd") or 0.0))
+                task["state"] = TRANSFER_WITHDRAW_DONE
+                task["updated_ts"] = float(now)
+                task["last_error"] = ""
+                task["events"].append(f"{now:.0f} 提现已确认，净 ${task['net_amount']:.2f}")
+                save()
+                changed = True
+                continue
+
+            if state == TRANSFER_WITHDRAW_DONE:
+                net = float(task.get("net_amount") or max(0.0, amount - float(task.get("fee_usd") or 0.0)))
+                try:
+                    res = dst.credit_spot_deposit(net)
+                except Exception as exc:  # noqa: BLE001
+                    return self._fail(task, f"目标所到账异常：{exc}", now)
+                if not res.ok:
+                    return self._fail(task, f"目标所到账失败：{res.error}", now)
+                task["deposited"] = True
+                task["state"] = TRANSFER_DEPOSIT_CREDITED
+                task["updated_ts"] = float(now)
+                task["events"].append(f"{now:.0f} 目标所现货到账 ${net:.2f}")
+                save()
+                changed = True
+                continue
+
+            if state == TRANSFER_DEPOSIT_CREDITED:
+                net = float(task.get("net_amount") or max(0.0, amount - float(task.get("fee_usd") or 0.0)))
+                try:
+                    res = dst.transfer_spot_to_futures(net)
+                except Exception as exc:  # noqa: BLE001
+                    return self._fail(task, f"目标所现货→期货异常：{exc}", now)
+                if not res.ok:
+                    return self._fail(task, f"目标所现货→期货失败：{res.error}（资金仍在目标所现货）", now)
+                task["state"] = TRANSFER_COMPLETED
+                task["completed_ts"] = float(now)
+                task["updated_ts"] = float(now)
+                task["events"].append(f"{now:.0f} COMPLETED: 目标所期货可用 +${net:.2f}")
+                save()
+                changed = True
+                break
+
+            return self._fail(task, f"未知划转状态：{state}", now)
+        return changed

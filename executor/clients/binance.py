@@ -22,9 +22,10 @@ class BinanceClient(TradingClient):
     BASE = "https://fapi.binance.com"
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
-                 timeout: float = 5.0, recv_window: int = 5000) -> None:
+                 timeout: float = 5.0, recv_window: int = 5000, base_url: str | None = None) -> None:
         if not api_key or not api_secret:
-            raise LiveClientUnavailable("binance: 缺少 API Key/Secret（.env 里 BINANCE_API_KEY / BINANCE_API_SECRET）")
+            raise LiveClientUnavailable("binance: 缺少 API Key/Secret（BINANCE_API_KEY / BINANCE_API_SECRET）")
+        self.base = (base_url or self.BASE).rstrip("/")
         self.api_key = api_key
         self.api_secret = api_secret.encode()
         self.proxies = proxies
@@ -39,7 +40,7 @@ class BinanceClient(TradingClient):
     # ---------------- 基础 ----------------
     def _sync_time(self) -> None:
         try:
-            r = self.session.get(f"{self.BASE}/fapi/v1/time", proxies=self.proxies, timeout=self.timeout)
+            r = self.session.get(f"{self.base}/fapi/v1/time", proxies=self.proxies, timeout=self.timeout)
             self._offset = r.json()["serverTime"] / 1000.0 - time.time()
         except Exception:  # noqa: BLE001
             self._offset = 0.0
@@ -52,10 +53,10 @@ class BinanceClient(TradingClient):
             qs = urlencode(params)
             sig = hmac.new(self.api_secret, qs.encode(), hashlib.sha256).hexdigest()
             qs = f"{qs}&signature={sig}"
-            url = f"{self.BASE}{path}?{qs}"
+            url = f"{self.base}{path}?{qs}"
             data = None
         else:
-            url = f"{self.BASE}{path}"
+            url = f"{self.base}{path}"
             data = params
         resp = self.session.request(method, url, data=data if signed else None,
                                     params=None if signed else params,
@@ -90,6 +91,21 @@ class BinanceClient(TradingClient):
             raise LiveClientUnavailable(f"binance: 找不到合约 {symbol}")
         return self._rules[symbol]
 
+    def _fill_price(self, data: dict, filled: float) -> float:
+        avg = float(data.get("avgPrice") or 0) or (
+            float(data.get("cumQuote") or 0) / filled if filled else 0.0
+        )
+        if avg > 0 or filled <= 0 or not data.get("orderId"):
+            return avg
+        try:
+            d = self._request("GET", "/fapi/v1/order",
+                              {"symbol": data.get("symbol"), "orderId": data["orderId"]}, signed=True)
+        except Exception:  # noqa: BLE001
+            return avg
+        return float(d.get("avgPrice") or 0) or (
+            float(d.get("cumQuote") or 0) / filled if filled else 0.0
+        )
+
     def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
         t0 = time.perf_counter()
         try:
@@ -106,9 +122,7 @@ class BinanceClient(TradingClient):
                                error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
                                reduce_only=reduce_only, ts=time.time())
         filled = float(data.get("executedQty") or 0)
-        avg = float(data.get("avgPrice") or 0) or (
-            float(data.get("cumQuote") or 0) / filled if filled else 0.0
-        )
+        avg = self._fill_price(data, filled)
         ok = filled > 0
         return OrderResult(ok=ok, exchange=self.name, symbol=symbol, side=side, qty=qty,
                            filled_qty=filled, avg_price=avg, order_id=str(data.get("orderId", "")),
@@ -120,3 +134,91 @@ class BinanceClient(TradingClient):
         data = self._request("GET", "/fapi/v2/positionRisk", {"symbol": symbol}, signed=True)
         rows = data if isinstance(data, list) else [data]
         return sum(float(r.get("positionAmt") or 0) for r in rows)
+
+    # ---------------- 分批建仓 / 风控 ----------------
+    def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
+                        reduce_only: bool = False) -> OrderResult:
+        t0 = time.perf_counter()
+        try:
+            data = self._request("POST", "/fapi/v1/order", {
+                "symbol": symbol,
+                "side": side.upper(),
+                "type": "LIMIT",
+                "timeInForce": "IOC",
+                "quantity": f"{qty:.8f}".rstrip("0").rstrip("."),
+                "price": f"{price:.10f}".rstrip("0").rstrip("."),
+                "newOrderRespType": "RESULT",
+                "reduceOnly": "true" if reduce_only else "false",
+            }, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, ts=time.time())
+        filled = float(data.get("executedQty") or 0)
+        avg = self._fill_price(data, filled)
+        ok = filled > 0
+        return OrderResult(ok=ok, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                           filled_qty=filled, avg_price=avg, order_id=str(data.get("orderId", "")),
+                           error="" if ok else f"限价未成交 status={data.get('status')}",
+                           latency_ms=(time.perf_counter() - t0) * 1000.0,
+                           reduce_only=reduce_only, raw=data, ts=time.time())
+
+    def ping(self) -> tuple[bool, str]:
+        try:
+            self._request("GET", "/fapi/v1/ping", {}, signed=False)
+            return True, "ok"
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)[:160]
+
+    def available_usd(self) -> float:
+        rows = self._request("GET", "/fapi/v2/balance", {}, signed=True)
+        for r in rows if isinstance(rows, list) else []:
+            if str(r.get("asset", "")).upper() == "USDT":
+                return float(r.get("availableBalance") or 0)
+        return 0.0
+
+    def fee_bps(self, symbol: str) -> float | None:
+        cache = getattr(self, "_fees", None)
+        if cache is None:
+            cache = self._fees = {}
+        if symbol in cache:
+            return cache[symbol]
+        data = self._request("GET", "/fapi/v1/commissionRate", {"symbol": symbol}, signed=True)
+        rate = data.get("takerCommissionRate")
+        if rate is None:
+            return None
+        cache[symbol] = float(rate) * 10000.0
+        return cache[symbol]
+
+    def set_leverage(self, symbol: str, leverage: float) -> bool:
+        try:
+            self._request("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": int(round(leverage))}, signed=True)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def position_risk(self, symbol: str):
+        from executor.clients.base import RiskInfo
+        data = self._request("GET", "/fapi/v2/positionRisk", {"symbol": symbol}, signed=True)
+        rows = data if isinstance(data, list) else [data]
+        if not rows:
+            return None
+        r = rows[0]
+        qty = float(r.get("positionAmt") or 0)
+        mark = float(r.get("markPrice") or 0) or None
+        liq = float(r.get("liquidationPrice") or 0) or None
+        return RiskInfo(
+            exchange=self.name, symbol=symbol, position_qty=qty,
+            leverage=float(r.get("leverage") or 0),
+            mark_price=mark, liq_price=liq,
+            margin_usd=float(r.get("positionInitialMargin") or r.get("margin") or 0) or None,
+            maintenance_usd=float(r.get("maintMargin") or 0) or None,
+        )
+
+    def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        try:
+            d = self._request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol}, signed=False)
+            bid, ask = float(d.get("bidPrice") or 0), float(d.get("askPrice") or 0)
+            return (bid, ask) if bid > 0 and ask > 0 else None
+        except Exception:  # noqa: BLE001
+            return None

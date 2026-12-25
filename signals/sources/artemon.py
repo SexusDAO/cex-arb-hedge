@@ -106,6 +106,23 @@ class ArtemonSource(SignalSource):
             long_leg, short_leg = a, b
             gap = row.get("in")
 
+        # 雷达 Real 列：24h / 7d / 30d 两条腿实际结算资金费之和（%，方向按推荐配对）
+        real = row.get("real") if isinstance(row.get("real"), dict) else {}
+
+        def _real(key: str) -> float | None:
+            v = real.get(key)
+            try:
+                return None if v is None else float(v)
+            except (TypeError, ValueError):
+                return None
+
+        def _pb() -> float | None:
+            v = row.get("pb")
+            try:
+                return None if v is None else float(v)
+            except (TypeError, ValueError):
+                return None
+
         return Opportunity(
             coin=str(row.get("c", "")).upper(),
             long=long_leg,
@@ -114,6 +131,10 @@ class ArtemonSource(SignalSource):
             key=str(row.get("k", "")),
             mode=mode,
             price_gap_pct=gap,
+            realized_24h_pct=_real("r24"),
+            realized_7d_pct=_real("r7"),
+            realized_30d_pct=_real("r30"),
+            payback_h=_pb(),
             ts=float(row.get("_ts") or self.last_meta.get("ts") or time.time()),
             raw=row,
         )

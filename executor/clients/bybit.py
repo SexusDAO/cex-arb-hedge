@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import time
 
 import requests
@@ -18,21 +19,24 @@ class BybitClient(TradingClient):
     BASE = "https://api.bybit.com"
     RECV_WINDOW = "5000"
 
-    def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0) -> None:
+    def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0,
+                 base_url: str | None = None) -> None:
         if not api_key or not api_secret:
             raise LiveClientUnavailable("bybit: 缺少 API Key/Secret（BYBIT_API_KEY / BYBIT_API_SECRET）")
+        self.base = (base_url or self.BASE).rstrip("/")
         self.api_key = api_key
         self.api_secret = api_secret
         self.proxies = proxies
         self.timeout = timeout
         self.session = requests.Session()
         self._rules: dict[str, InstrumentRules] = {}
+        self._mult: dict[str, float] = {}
         self._offset = 0.0
         self._sync_time()
 
     def _sync_time(self) -> None:
         try:
-            r = self.session.get(f"{self.BASE}/v5/market/time", proxies=self.proxies, timeout=self.timeout)
+            r = self.session.get(f"{self.base}/v5/market/time", proxies=self.proxies, timeout=self.timeout)
             self._offset = int(r.json()["time"]) / 1000.0 - time.time()
         except Exception:  # noqa: BLE001
             self._offset = 0.0
@@ -47,12 +51,12 @@ class BybitClient(TradingClient):
         if method.upper() == "GET":
             qs = "&".join(f"{k}={v}" for k, v in params.items())
             sign = self._sign(ts, qs)
-            url = f"{self.BASE}{path}" + (f"?{qs}" if qs else "")
+            url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
             body = None
         else:
             body = json.dumps(params, separators=(",", ":"))
             sign = self._sign(ts, body)
-            url = f"{self.BASE}{path}"
+            url = f"{self.base}{path}"
         headers = {
             "X-BAPI-API-KEY": self.api_key,
             "X-BAPI-TIMESTAMP": ts,
@@ -74,6 +78,9 @@ class BybitClient(TradingClient):
         res = self._call("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": symbol})
         for item in res.get("list", []):
             lot = item.get("lotSizeFilter", {})
+            base = str(item.get("baseCoin") or "")
+            mm = re.match(r"^(\d+(?:\.\d+)?)", base)
+            self._mult[item["symbol"]] = float(mm.group(1)) if mm and float(mm.group(1)) > 1 else 1.0
             self._rules[item["symbol"]] = InstrumentRules(
                 symbol=item["symbol"],
                 qty_step=float(lot.get("qtyStep") or 0),
@@ -84,6 +91,9 @@ class BybitClient(TradingClient):
         if symbol not in self._rules:
             raise LiveClientUnavailable(f"bybit: 找不到合约 {symbol}")
         return self._rules[symbol]
+
+    def contract_mult(self, symbol: str) -> float:
+        return self._mult.get(symbol, 1.0)
 
     def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
         t0 = time.perf_counter()
@@ -113,7 +123,129 @@ class BybitClient(TradingClient):
                            latency_ms=(time.perf_counter() - t0) * 1000.0,
                            reduce_only=reduce_only, raw=od, ts=time.time())
 
+    @staticmethod
+    def _signed_position(r: dict) -> float:
+        size = float(r.get("size") or 0)
+        if size == 0:
+            return 0.0
+        side = str(r.get("side") or "").lower()
+        if side == "sell":
+            return -abs(size)
+        if side == "buy":
+            return abs(size)
+        pos_side = str(r.get("posSide") or "").lower()
+        if pos_side == "short":
+            return -abs(size)
+        if pos_side == "long":
+            return abs(size)
+        return size
+
     def position_qty(self, symbol: str) -> float:
         res = self._call("GET", "/v5/position/list", {"category": "linear", "symbol": symbol})
         rows = res.get("list") or []
-        return sum(float(r.get("size") or 0) for r in rows)
+        return sum(self._signed_position(r) for r in rows)
+
+    # ---------------- 分批建仓 / 风控 ----------------
+    def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
+                        reduce_only: bool = False) -> OrderResult:
+        t0 = time.perf_counter()
+        try:
+            res = self._call("POST", "/v5/order/create", {
+                "category": "linear",
+                "symbol": symbol,
+                "side": side.upper(),
+                "orderType": "Limit",
+                "qty": f"{qty:.8f}".rstrip("0").rstrip("."),
+                "price": f"{price:.10f}".rstrip("0").rstrip("."),
+                "timeInForce": "Ioc",
+                "reduceOnly": bool(reduce_only),
+            })
+            order_id = str(res.get("orderId", ""))
+            detail = self._call("GET", "/v5/order/realtime",
+                                {"category": "linear", "symbol": symbol, "orderId": order_id})
+            od = (detail.get("list") or [{}])[0]
+            filled = float(od.get("cumExecQty") or 0)
+            avg = float(od.get("avgPrice") or 0)
+        except Exception as exc:  # noqa: BLE001
+            return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, ts=time.time())
+        return OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                           filled_qty=filled, avg_price=avg, order_id=order_id,
+                           error="" if filled > 0 else f"限价未成交 status={od.get('orderStatus')}",
+                           latency_ms=(time.perf_counter() - t0) * 1000.0,
+                           reduce_only=reduce_only, raw=od, ts=time.time())
+
+    def ping(self) -> tuple[bool, str]:
+        try:
+            self._call("GET", "/v5/market/time", {})
+            return True, "ok"
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)[:160]
+
+    def available_usd(self) -> float:
+        res = self._call("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED"})
+        rows = res.get("list") or []
+        if not rows:
+            return 0.0
+        row = rows[0]
+        if row.get("totalAvailableBalance") not in (None, ""):
+            return float(row.get("totalAvailableBalance") or 0)
+        for c in row.get("coin") or []:
+            if str(c.get("coin", "")).upper() == "USDT":
+                return float(c.get("availableToWithdraw") or c.get("walletBalance") or 0)
+        return 0.0
+
+    def fee_bps(self, symbol: str) -> float | None:
+        cache = getattr(self, "_fees", None)
+        if cache is None:
+            cache = self._fees = {}
+        if symbol in cache:
+            return cache[symbol]
+        try:
+            res = self._call("GET", "/v5/account/fee-rate", {"category": "linear", "symbol": symbol})
+        except Exception:  # noqa: BLE001
+            return None  # 模拟盘不提供 fee-rate 接口，回退配置费率
+        rows = res.get("list") or []
+        if not rows or rows[0].get("takerFeeRate") in (None, ""):
+            return None
+        cache[symbol] = float(rows[0]["takerFeeRate"]) * 10000.0
+        return cache[symbol]
+
+    def set_leverage(self, symbol: str, leverage: float) -> bool:
+        lev = f"{float(leverage):g}"
+        try:
+            self._call("POST", "/v5/position/set-leverage",
+                       {"category": "linear", "symbol": symbol, "buyLeverage": lev, "sellLeverage": lev})
+            return True
+        except Exception as exc:  # noqa: BLE001
+            # 110043 = leverage not modified（已是目标杠杆），视为成功
+            return "110043" in str(exc)
+
+    def position_risk(self, symbol: str):
+        from executor.clients.base import RiskInfo
+        res = self._call("GET", "/v5/position/list", {"category": "linear", "symbol": symbol})
+        rows = res.get("list") or []
+        if not rows:
+            return None
+        r = rows[0]
+        qty = self._signed_position(r)
+        return RiskInfo(
+            exchange=self.name, symbol=symbol, position_qty=qty,
+            leverage=float(r.get("leverage") or 0),
+            mark_price=float(r.get("markPrice") or 0) or None,
+            liq_price=float(r.get("liqPrice") or 0) or None,
+            margin_usd=float(r.get("positionIM") or 0) or None,
+            maintenance_usd=float(r.get("positionMM") or 0) or None,
+        )
+
+    def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        try:
+            res = self._call("GET", "/v5/market/tickers", {"category": "linear", "symbol": symbol})
+            rows = res.get("list") or []
+            if not rows:
+                return None
+            bid, ask = float(rows[0].get("bid1Price") or 0), float(rows[0].get("ask1Price") or 0)
+            return (bid, ask) if bid > 0 and ask > 0 else None
+        except Exception:  # noqa: BLE001
+            return None

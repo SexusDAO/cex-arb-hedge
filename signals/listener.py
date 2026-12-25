@@ -72,12 +72,13 @@ def render_table(headers: list[str], rows: list[list[str]], aligns: list[str] | 
 
 def format_opportunities(opps: Iterable[Opportunity], fee_bps: dict[str, float] | None = None) -> str:
     fee_bps = fee_bps or settings.TAKER_FEE_BPS
-    headers = ["#", "币种", "多头所", "费率/8h", "下次结算", "空头所", "费率/8h", "下次结算",
-               "盘口价差", "APR", "净APR(1d)", "充提"]
+    headers = ["#", "模式", "币种", "多头所", "费率/8h", "下次结算", "空头所", "费率/8h", "下次结算",
+               "盘口价差", "APR", "已实现7d APR", "净APR(1d)", "充提"]
     rows: list[list[str]] = []
     for i, o in enumerate(opps, 1):
         rows.append([
             str(i),
+            "价差" if o.mode == "price" else "资费",
             o.coin + ("⚠" if o.note.startswith("疑似") else ""),
             o.long.exchange,
             f"{o.long.rate_8h_pct:+.4f}%",
@@ -87,11 +88,12 @@ def format_opportunities(opps: Iterable[Opportunity], fee_bps: dict[str, float] 
             fmt_ts(o.short.next_funding_ts),
             "—" if o.price_gap_pct is None else f"{o.price_gap_pct:+.3f}%",
             f"{o.apr_pct:,.0f}%",
+            "—" if o.realized_7d_apr_pct is None else f"{o.realized_7d_apr_pct:,.0f}%",
             f"{o.net_apr_pct(fee_bps):,.0f}%",
             {"ok": "✓", "locked": "✗锁", "unknown": "?"}.get(o.transfer, o.transfer),
         ])
-    aligns = ["right", "left", "left", "right", "left", "left", "right", "left",
-              "right", "right", "right", "center"]
+    aligns = ["right", "center", "left", "left", "right", "left", "left", "right", "left",
+              "right", "right", "right", "right", "center"]
     return render_table(headers, rows, aligns)
 
 
@@ -132,6 +134,12 @@ class SignalListener:
         max_entry_cost_pct: float | None = None,
         suspect_gap_pct: float | None = None,
         drop_suspect: bool | None = None,
+        min_realized_7d_apr_pct: float | None = None,
+        avoid_fast_pay_leg: bool | None = None,
+        price_require_positive_funding: bool | None = None,
+        price_suspect_gap_pct: float | None = None,
+        price_spread_haircut: float | None = None,
+        price_score_horizon_h: float | None = None,
     ) -> None:
         self.sources = sources if sources is not None else [SOURCE_CLASSES["artemontools"]()]
         self.exchanges = set(exchanges or settings.TRADING_EXCHANGES)
@@ -146,6 +154,24 @@ class SignalListener:
         self.max_entry_cost_pct = settings.MAX_ENTRY_COST_PCT if max_entry_cost_pct is None else max_entry_cost_pct
         self.suspect_gap_pct = settings.SUSPECT_GAP_PCT if suspect_gap_pct is None else suspect_gap_pct
         self.drop_suspect = settings.DROP_SUSPECT if drop_suspect is None else drop_suspect
+        self.min_realized_7d_apr_pct = (settings.MIN_REALIZED_7D_APR_PCT
+                                        if min_realized_7d_apr_pct is None else min_realized_7d_apr_pct)
+        self.avoid_fast_pay_leg = (settings.AVOID_FAST_PAY_LEG
+                                   if avoid_fast_pay_leg is None else avoid_fast_pay_leg)
+        self.price_require_positive_funding = (
+            settings.PRICE_REQUIRE_POSITIVE_FUNDING if price_require_positive_funding is None
+            else bool(price_require_positive_funding))
+        self.price_suspect_gap_pct = (settings.PRICE_SUSPECT_GAP_PCT
+                                      if price_suspect_gap_pct is None else float(price_suspect_gap_pct))
+        self.price_spread_haircut = (settings.PRICE_SPREAD_HAIRCUT if price_spread_haircut is None
+                                     else float(price_spread_haircut))
+        self.price_spread_haircut = max(0.0, min(1.0, self.price_spread_haircut))
+        self.price_score_horizon_h = (settings.ROTATE_HORIZON_H if price_score_horizon_h is None
+                                      else float(price_score_horizon_h))
+
+    def _price_score(self, o: Opportunity) -> float:
+        return ((o.price_gap_pct or 0.0) * self.price_spread_haircut
+                + o.gap_8h_pct * self.price_score_horizon_h / 8.0)
 
     # ---------------- 过滤 ----------------
     def filter(self, opps: list[Opportunity]) -> tuple[list[Opportunity], Counter]:
@@ -172,12 +198,25 @@ class SignalListener:
                 if o.gap_8h_pct < self.min_gap_8h:
                     dropped["费率差不足"] += 1
                     continue
+                # 实收历史过滤：避免把一次性飙升当成稳定收益（无历史数据时不拦）
+                if (self.min_realized_7d_apr_pct > 0 and o.realized_7d_apr_pct is not None
+                        and o.realized_7d_apr_pct < self.min_realized_7d_apr_pct):
+                    dropped["已实现资费不足"] += 1
+                    continue
+                # 付费腿结算快于收款腿（如 1h 付、8h 收）：费率一翻会先持续失血
+                if self.avoid_fast_pay_leg and o.fast_pay_leg:
+                    dropped["付费腿结算过快"] += 1
+                    continue
                 score = o.apr_pct
             else:
                 if o.price_gap_pct is None or o.price_gap_pct <= 0:
                     dropped["价差无空间"] += 1
                     continue
-                score = o.price_gap_pct
+                # 价差模式必须先确认资费为正，且要在同币去重之前过滤，避免留下负资费大价差
+                if self.price_require_positive_funding and o.gap_8h_pct <= 0:
+                    dropped["价差无正向资费"] += 1
+                    continue
+                score = self._price_score(o)
 
             if o.age_s > self.max_age_s:
                 dropped["信号过期"] += 1
@@ -193,14 +232,18 @@ class SignalListener:
                     and o.price_gap_pct < -self.max_entry_cost_pct):
                 dropped["入场价差过大"] += 1
                 continue
-            # 两条腿盘口差太多，多半是同名不同标的（假机会），至少标出来
-            if o.price_gap_pct is not None and abs(o.price_gap_pct) > self.suspect_gap_pct:
+            # 两条腿盘口差太多，多半是同名不同标的（假机会），至少标出来；
+            # 资费模式价差是噪音（2%），价差模式价差是信号（单独更高阈值，如 10%）
+            suspect_limit = (self.suspect_gap_pct if o.mode == "funding"
+                             else self.price_suspect_gap_pct)
+            if o.price_gap_pct is not None and abs(o.price_gap_pct) > suspect_limit:
                 if self.drop_suspect:
                     dropped["疑似同名不同标的"] += 1
                     continue
                 o.note = f"疑似同名不同标的（价差 {o.price_gap_pct:+.2f}%）"
 
-            sig = (o.coin,) if self.unique_coin else (o.coin, o.pairs)
+            sig = ((o.mode, o.coin) if self.unique_coin
+                   else (o.mode, o.coin, o.pairs))
             prev = best.get(sig)
             if prev is not None:
                 dropped["重复"] += 1
@@ -209,13 +252,11 @@ class SignalListener:
             best[sig] = (score, o)
 
         result = [o for _, o in best.values()]
-        result.sort(key=lambda x: (x.apr_pct if x.mode == "funding" else (x.price_gap_pct or 0)), reverse=True)
+        result.sort(key=lambda x: (x.apr_pct if x.mode == "funding" else self._price_score(x)), reverse=True)
         return result, dropped
 
     # ---------------- 拉取 ----------------
-    def poll(self, mode: str = "funding", pages: int = 1) -> PollResult:
-        t0 = time.perf_counter()
-        res = PollResult()
+    def _fetch_mode(self, mode: str, pages: int, res: PollResult) -> list[Opportunity]:
         raw: list[Opportunity] = []
         for src in self.sources:
             try:
@@ -226,6 +267,14 @@ class SignalListener:
                 res.errors.append(f"{src.name}: {exc}")
             except Exception as exc:  # noqa: BLE001
                 res.errors.append(f"{src.name}: 未预期错误 {type(exc).__name__}: {exc}")
+        return raw
+
+    def _poll(self, modes: list[str], pages: int) -> PollResult:
+        t0 = time.perf_counter()
+        res = PollResult()
+        raw: list[Opportunity] = []
+        for mode in modes:
+            raw.extend(self._fetch_mode(mode, pages, res))
         res.raw_count = len(raw)
 
         # 充提状态（能取到就标注，取不到维持 unknown）
@@ -245,6 +294,13 @@ class SignalListener:
         res.elapsed_ms = (time.perf_counter() - t0) * 1000.0
         res.ts = time.time()
         return res
+
+    def poll(self, mode: str = "funding", pages: int = 1) -> PollResult:
+        return self._poll([mode], pages)
+
+    def poll_all(self, pages: int = 1) -> PollResult:
+        """同时拉资费模式和价差模式，合并过滤（同币去重按模式分别保留最优对）。"""
+        return self._poll(["funding", "price"], pages)
 
     # ---------------- 循环 ----------------
     def watch(
@@ -317,6 +373,11 @@ def _main() -> None:
                 "gap_8h": round(o.gap_8h_pct, 6),
                 "apr": round(o.apr_pct, 2),
                 "net_apr_1d": round(o.net_apr_pct(listener.fee_bps), 2),
+                "realized_24h": o.realized_24h_pct,
+                "realized_7d": o.realized_7d_pct,
+                "realized_7d_apr": (None if o.realized_7d_apr_pct is None
+                                    else round(o.realized_7d_apr_pct, 2)),
+                "payback_h": o.payback_h,
                 "price_gap": o.price_gap_pct,
                 "transfer": o.transfer,
                 "key": o.key,

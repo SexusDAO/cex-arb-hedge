@@ -1,0 +1,247 @@
+"""OKX v5 永续（SWAP）真实下单客户端（未实盘联调，live_tested=False）。
+
+数量单位：OKX 的 sz 是「张」，1 张 = ctVal × ctMult 个币；账户需为单向持仓（net）模式。
+签名：OK-ACCESS-SIGN = base64(HMAC_SHA256(secret, timestamp + METHOD + requestPath + body))。
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlencode
+
+import requests
+
+from executor.clients.base import BUY, InstrumentRules, LiveClientUnavailable, OrderResult, RiskInfo, TradingClient
+
+
+class OkxClient(TradingClient):
+    name = "okx"
+    live = True
+    live_tested = False
+    BASE = "https://www.okx.com"
+
+    def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
+                 proxies: dict | None = None, timeout: float = 5.0,
+                 base_url: str | None = None, demo: bool = False) -> None:
+        if not api_key or not api_secret or not passphrase:
+            raise LiveClientUnavailable(
+                "okx: 缺少 API Key/Secret/Passphrase（OKX_API_KEY / OKX_API_SECRET / OKX_API_PASSPHRASE）")
+        self.base = (base_url or self.BASE).rstrip("/")
+        self.demo = bool(demo)  # 模拟盘：同域名 + 请求头 x-simulated-trading: 1 + 模拟盘专用 API Key
+        self.api_key = api_key
+        self.api_secret = api_secret.encode()
+        self.passphrase = passphrase
+        self.proxies = proxies
+        self.timeout = timeout
+        self.session = requests.Session()
+        self._rules: dict[str, InstrumentRules] = {}
+        self._fees: dict[str, float] = {}
+        self._mult: dict[str, float] = {}
+        self._pos_mode: str | None = None
+
+    # ---------------- 基础 ----------------
+    @staticmethod
+    def _timestamp() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    def _request(self, method: str, path: str, query: dict | None = None,
+                 body: dict | None = None, signed: bool = False):
+        qs = urlencode(query or {})
+        body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
+        request_path = path + (f"?{qs}" if qs and method.upper() == "GET" else "")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.demo:
+            headers["x-simulated-trading"] = "1"
+        if signed:
+            ts = self._timestamp()
+            payload = f"{ts}{method.upper()}{request_path}{body_str}"
+            sign = base64.b64encode(hmac.new(self.api_secret, payload.encode(), hashlib.sha256).digest()).decode()
+            headers.update({"OK-ACCESS-KEY": self.api_key, "OK-ACCESS-SIGN": sign,
+                            "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self.passphrase})
+        url = f"{self.base}{path}" + (f"?{qs}" if qs else "")
+        resp = self.session.request(method, url, data=body_str if body is not None else None,
+                                    headers=headers, proxies=self.proxies, timeout=self.timeout)
+        try:
+            payload = resp.json()
+        except ValueError:
+            raise LiveClientUnavailable(f"okx {path} 非 JSON 响应: {resp.text[:120]}") from None
+        if resp.status_code >= 400 or str(payload.get("code", "0")) != "0":
+            detail = ""
+            rows = payload.get("data")
+            if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+                detail = f" ({rows[0].get('sCode')}: {rows[0].get('sMsg')})"
+            raise LiveClientUnavailable(
+                f"okx {path} HTTP {resp.status_code} code={payload.get('code')}: {payload.get('msg')}{detail}")
+        return payload.get("data")
+
+    # ---------------- 接口 ----------------
+    def instrument(self, symbol: str) -> InstrumentRules:
+        if symbol in self._rules:
+            return self._rules[symbol]
+        data = self._request("GET", "/api/v5/public/instruments", query={"instType": "SWAP", "instId": symbol})
+        for d in data or []:
+            if d.get("instId") != symbol:
+                continue
+            self._mult[symbol] = float(d.get("ctVal") or 1.0) * float(d.get("ctMult") or 1.0)
+            self._rules[symbol] = InstrumentRules(
+                symbol=symbol,
+                qty_step=float(d.get("lotSz") or 0),
+                min_qty=float(d.get("minSz") or 0),
+                min_notional=0.0,
+                price_tick=float(d.get("tickSz") or 0),
+            )
+        if symbol not in self._rules:
+            raise LiveClientUnavailable(f"okx: 找不到合约 {symbol}")
+        return self._rules[symbol]
+
+    def contract_mult(self, symbol: str) -> float:
+        return self._mult.get(symbol, 1.0)
+
+    def _pos_side(self, side: str, reduce_only: bool) -> str | None:
+        if self._pos_mode is None:
+            try:
+                cfg = self._request("GET", "/api/v5/account/config", signed=True) or [{}]
+                self._pos_mode = str(cfg[0].get("posMode") or "net_mode")
+            except Exception:  # noqa: BLE001
+                self._pos_mode = "net_mode"
+        if self._pos_mode != "long_short_mode":
+            return None
+        is_buy = side.upper() == BUY
+        if reduce_only:
+            return "long" if not is_buy else "short"
+        return "long" if is_buy else "short"
+
+    def _submit(self, symbol: str, side: str, qty: float, price: float | None,
+                reduce_only: bool) -> OrderResult:
+        t0 = time.perf_counter()
+        body: dict = {
+            "instId": symbol,
+            "tdMode": "cross",
+            "side": "buy" if side.upper() == BUY else "sell",
+            "ordType": "ioc" if price else "market",
+            "sz": f"{qty:.8f}".rstrip("0").rstrip("."),
+        }
+        pos_side = self._pos_side(side, reduce_only)
+        if pos_side:
+            body["posSide"] = pos_side
+        if price:
+            body["px"] = f"{price:.10f}".rstrip("0").rstrip(".")
+        if reduce_only:
+            body["reduceOnly"] = True
+        try:
+            data = self._request("POST", "/api/v5/trade/order", body=body, signed=True) or [{}]
+            row = data[0]
+            if str(row.get("sCode", "0")) != "0":
+                raise LiveClientUnavailable(f"okx 下单被拒 sCode={row.get('sCode')}: {row.get('sMsg')}")
+            order_id = str(row.get("ordId", ""))
+            detail = self._request("GET", "/api/v5/trade/order",
+                                   query={"instId": symbol, "ordId": order_id}, signed=True) or [{}]
+            od = detail[0]
+            filled = float(od.get("accFillSz") or 0)
+            avg = float(od.get("avgPx") or od.get("fillPx") or 0)
+        except Exception as exc:  # noqa: BLE001
+            return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                               error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
+                               reduce_only=reduce_only, ts=time.time())
+        return OrderResult(ok=filled > 0, exchange=self.name, symbol=symbol, side=side, qty=qty,
+                           filled_qty=filled, avg_price=avg, order_id=order_id,
+                           error="" if filled > 0 else f"未成交 state={od.get('state')}",
+                           latency_ms=(time.perf_counter() - t0) * 1000.0,
+                           reduce_only=reduce_only, raw=od, ts=time.time())
+
+    def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False) -> OrderResult:
+        return self._submit(symbol, side, qty, None, reduce_only)
+
+    def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
+                        reduce_only: bool = False) -> OrderResult:
+        return self._submit(symbol, side, qty, price, reduce_only)
+
+    @staticmethod
+    def _signed_position(r: dict) -> float:
+        pos = float(r.get("pos") or 0)
+        if pos == 0:
+            return 0.0
+        pos_side = str(r.get("posSide") or "net").lower()
+        if pos_side == "short":
+            return -abs(pos)
+        if pos_side == "long":
+            return abs(pos)
+        return pos
+
+    def position_qty(self, symbol: str) -> float:
+        data = self._request("GET", "/api/v5/account/positions", query={"instId": symbol}, signed=True) or []
+        return sum(self._signed_position(r) for r in data)
+
+    def ping(self) -> tuple[bool, str]:
+        try:
+            self._request("GET", "/api/v5/public/time")
+            return True, "ok"
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)[:160]
+
+    def available_usd(self) -> float:
+        data = self._request("GET", "/api/v5/account/balance", query={"ccy": "USDT"}, signed=True) or []
+        if not data:
+            return 0.0
+        for d in data[0].get("details") or []:
+            if str(d.get("ccy", "")).upper() == "USDT":
+                return float(d.get("availEq") or d.get("availBal") or d.get("cashBal") or 0)
+        return 0.0
+
+    def fee_bps(self, symbol: str) -> float | None:
+        if symbol in self._fees:
+            return self._fees[symbol]
+        try:
+            family = symbol.rsplit("-", 1)[0]
+            data = self._request("GET", "/api/v5/account/trade-fee",
+                                 query={"instType": "SWAP", "instFamily": family}, signed=True) or []
+        except Exception:  # noqa: BLE001
+            return None
+        if not data:
+            return None
+        row = data[0]
+        rate = row.get("taker") or next(
+            (g.get("taker") for g in row.get("feeGroup") or [] if g.get("taker") not in (None, "")), None)
+        if rate in (None, ""):
+            return None
+        self._fees[symbol] = abs(float(rate)) * 10000.0
+        return self._fees[symbol]
+
+    def set_leverage(self, symbol: str, leverage: float) -> bool:
+        try:
+            self._request("POST", "/api/v5/account/set-leverage",
+                          body={"instId": symbol, "lever": f"{float(leverage):g}", "mgnMode": "cross"}, signed=True)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def position_risk(self, symbol: str) -> RiskInfo | None:
+        try:
+            data = self._request("GET", "/api/v5/account/positions", query={"instId": symbol}, signed=True) or []
+        except Exception:  # noqa: BLE001
+            return None
+        if not data:
+            return None
+        r = data[0]
+        return RiskInfo(
+            exchange=self.name, symbol=symbol, position_qty=self._signed_position(r),
+            leverage=float(r.get("lever") or 0),
+            mark_price=float(r.get("markPx") or 0) or None,
+            liq_price=float(r.get("liqPx") or 0) or None,
+            margin_usd=float(r.get("margin") or r.get("imr") or 0) or None,
+            maintenance_usd=float(r.get("mmr") or 0) or None,
+        )
+
+    def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        try:
+            data = self._request("GET", "/api/v5/market/ticker", query={"instId": symbol}) or []
+            if not data:
+                return None
+            bid, ask = float(data[0].get("bidPx") or 0), float(data[0].get("askPx") or 0)
+            return (bid, ask) if bid > 0 and ask > 0 else None
+        except Exception:  # noqa: BLE001
+            return None

@@ -34,17 +34,55 @@ class Position:
     entry_price_short: float
     entry_gap_8h_pct: float
     entry_apr_pct: float
+    price_mult_long: float = 1.0   # 报价单位覆盖的币数（如 bybit 1000TOSHI=1000，其余通常 1）
+    price_mult_short: float = 1.0
     qty_long: float = 0.0        # 多头腿原生张数（绝对值）
     qty_short: float = 0.0       # 空头腿原生张数（绝对值）
+    qty_long_base: float = 0.0   # 多头腿币本位数量（等币数对冲时两腿相同；旧仓可能略不同）
+    qty_short_base: float = 0.0  # 空头腿币本位数量
+    qty_mult_long: float = 0.0   # 原生张数 → 币数乘数（live=contract_mult；0=旧仓回退 price_mult）
+    qty_mult_short: float = 0.0
+    next_funding_long_ts: float = 0.0
+    next_funding_short_ts: float = 0.0
+    funding_interval_long_h: float = 8.0
+    funding_interval_short_h: float = 8.0
+    entry_funding_interval_long_h: float = 0.0   # 开仓时的结算周期（用于检测中途周期切换）
+    entry_funding_interval_short_h: float = 0.0
+    interval_changed_ts: float = 0.0             # 持仓期间结算周期变化时间；是否强平由 EXIT_ON_INTERVAL_CHANGE 控制
+    interval_change_note: str = ""
     entry_price_gap_pct: float | None = None
     entry_fee_usd: float = 0.0
+    leverage: float = 1.0
+    entry_batches: int = 0
+    mode: str = "funding"         # funding=资费套利 / price=价差+资费
     last_gap_8h_pct: float = 0.0
     last_apr_pct: float = 0.0
+    last_price_gap_pct: float | None = None
+    last_long_rate_8h_pct: float | None = None
+    last_short_rate_8h_pct: float | None = None
+    last_spread_profit_usd: float | None = None   # 当前价差收敛剩余潜在收益（按面值）
+    next_funding_income_usd: float | None = None  # 最近一次资费触发的预估净现金流
+    funding_hourly_usd: float = 0.0               # 按结算周期平均到每小时的资费净收益
+    last_settlement_long_ts: float = 0.0          # 开仓后多腿已完成的最近结算时间
+    last_settlement_short_ts: float = 0.0
+    price_low_funding_streak: int = 0
     last_quote_ts: float = 0.0
+    last_monitor_ts: float = 0.0
+    last_basis_pnl_usd: float = 0.0
     funding_est_usd: float = 0.0
     funding_accrued_until: float = 0.0
     low_apr_streak: int = 0
-    status: str = "OPEN"          # OPEN / CLOSE_NAKED
+    # 强平预防 / 分级减仓 / 补保证金 / 恢复
+    orig_qty_base: float = 0.0
+    orig_notional_usd: float = 0.0
+    init_liq_dist_long_pct: float = 0.0
+    init_liq_dist_short_pct: float = 0.0
+    delever_active: bool = False
+    delever_steps: int = 0
+    last_delever_ts: float = 0.0
+    last_delever_restore_ts: float = 0.0
+    last_restore_attempt_ts: float = 0.0
+    status: str = "OPEN"          # OPEN / CLOSE_NAKED / PARTIAL_NAKED
     note: str = ""
 
     @property
@@ -65,12 +103,14 @@ class StateStore:
         self.path = Path(path) if path else settings.DATA_DIR / "state.json"
         self.positions: list[Position] = []
         self.trades: list[dict[str, Any]] = []
+        self.transfers: list[dict[str, Any]] = []  # 直连白名单划转任务（持久化防重复提现）
         self.cooldowns: dict[str, float] = {}       # coin -> 解除冷却的时间戳
         self.daily: dict[str, Any] = {"date": "", "opens": 0, "closes": 0, "rotations": 0}
         self.halted: bool = False
         self.halt_reason: str = ""
         self.realized_usd: float = 0.0               # 已实现（预估）累计盈亏
         self.funding_usd: float = 0.0                # 已实现（预估）累计资费
+        self.risk_pause_until: float = 0.0           # 紧急风控后全局暂停开新仓截止时间
         self.load()
 
     # ---------------- 持久化 ----------------
@@ -83,12 +123,14 @@ class StateStore:
             raise RuntimeError(f"状态文件损坏，拒绝启动以免误操作：{self.path} ({exc})") from exc
         self.positions = [Position.from_dict(d) for d in data.get("positions") or []]
         self.trades = list(data.get("trades") or [])
+        self.transfers = [dict(t) for t in (data.get("transfers") or []) if isinstance(t, dict)]
         self.cooldowns = {str(k): float(v) for k, v in (data.get("cooldowns") or {}).items()}
         self.daily = dict(data.get("daily") or self.daily)
         self.halted = bool(data.get("halted", False))
         self.halt_reason = str(data.get("halt_reason", ""))
         self.realized_usd = float(data.get("realized_usd", 0.0))
         self.funding_usd = float(data.get("funding_usd", 0.0))
+        self.risk_pause_until = float(data.get("risk_pause_until", 0.0))
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,12 +139,14 @@ class StateStore:
             "saved_at": time.time(),
             "positions": [p.to_dict() for p in self.positions],
             "trades": self.trades,
+            "transfers": self.transfers,
             "cooldowns": self.cooldowns,
             "daily": self.daily,
             "halted": self.halted,
             "halt_reason": self.halt_reason,
             "realized_usd": round(self.realized_usd, 6),
             "funding_usd": round(self.funding_usd, 6),
+            "risk_pause_until": round(self.risk_pause_until, 3),
         }
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -152,6 +196,9 @@ class StateStore:
     def in_cooldown(self, coin: str, now: float) -> bool:
         until = self.cooldowns.get(coin.upper())
         return until is not None and until > now
+
+    def risk_paused(self, now: float) -> bool:
+        return self.risk_pause_until > now
 
     # ---------------- 停机 ----------------
     def halt(self, reason: str) -> None:

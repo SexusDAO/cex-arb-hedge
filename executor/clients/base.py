@@ -1,5 +1,5 @@
 """交易所下单客户端抽象。真实客户端与纸面客户端共享同一套接口，
-执行器（atomic_order）只依赖这里，不关心是真实还是模拟。
+执行器（atomic_order / scale_in）只依赖这里，不关心是真实还是模拟。
 """
 from __future__ import annotations
 
@@ -9,6 +9,10 @@ from dataclasses import dataclass, field
 
 BUY = "BUY"
 SELL = "SELL"
+
+TRANSFER_SUCCESS = "SUCCESS"
+TRANSFER_PENDING = "PENDING"
+TRANSFER_FAILED = "FAILED"
 
 
 def opposite(side: str) -> str:
@@ -21,6 +25,7 @@ class LiveClientUnavailable(RuntimeError):
 
 @dataclass(frozen=True)
 class InstrumentRules:
+    """合约规格。数量单位一律是「原生张数」（1 张 = mult 个币）。"""
     symbol: str
     qty_step: float = 0.0
     min_qty: float = 0.0
@@ -28,6 +33,7 @@ class InstrumentRules:
     price_tick: float = 0.0
 
     def round_qty(self, qty: float) -> float:
+        """向下取整到 step 的整数倍。"""
         if qty <= 0:
             return 0.0
         if self.qty_step <= 0:
@@ -35,12 +41,20 @@ class InstrumentRules:
         steps = math.floor(qty / self.qty_step + 1e-9)
         return round(steps * self.qty_step, 10)
 
-    def check(self, qty: float, price: float | None = None) -> tuple[bool, str]:
+    def round_price(self, price: float, side: str = BUY) -> float:
+        """按最小变动价位取整：买单向下、卖单向上（宁可少让，不多让）。"""
+        if self.price_tick <= 0 or price <= 0:
+            return price
+        ticks = price / self.price_tick
+        n = math.floor(ticks + 1e-9) if side.upper() == BUY else math.ceil(ticks - 1e-9)
+        return round(n * self.price_tick, 12)
+
+    def check(self, qty: float, price: float | None = None, mult: float = 1.0) -> tuple[bool, str]:
         if qty <= 0:
             return False, "数量为 0"
-        if self.min_qty and qty < self.min_qty:
+        if self.min_qty and qty < self.min_qty - 1e-12:
             return False, f"低于最小下单量 {self.min_qty}"
-        if self.min_notional and price and qty * price < self.min_notional:
+        if self.min_notional and price and qty * mult * price < self.min_notional - 1e-9:
             return False, f"低于最小名义额 {self.min_notional}"
         return True, ""
 
@@ -71,6 +85,36 @@ class OrderResult:
         return f"{self.exchange}:{self.side} FAIL[{self.error}] ({self.latency_ms:.0f}ms)"
 
 
+@dataclass
+class RiskInfo:
+    """单个持仓的风险快照（用于保证金监控 / 强平预警）。"""
+    exchange: str
+    symbol: str
+    position_qty: float = 0.0        # 带符号原生张数（正=多，负=空）
+    leverage: float = 0.0
+    mark_price: float | None = None
+    liq_price: float | None = None
+    margin_usd: float | None = None  # 占用保证金
+    maintenance_usd: float | None = None
+    equity_usd: float | None = None  # 账户可用/权益
+    margin_ratio: float | None = None
+
+
+@dataclass
+class TransferResult:
+    """内部划转 / 提现 / 到账模拟结果；真实客户端未接入前默认安全失败。"""
+    ok: bool
+    exchange: str = ""
+    action: str = ""
+    amount: float = 0.0
+    fee_usd: float = 0.0
+    net_amount: float = 0.0
+    transfer_id: str = ""
+    status: str = TRANSFER_FAILED
+    error: str = ""
+    raw: dict = field(default_factory=dict)
+
+
 class TradingClient(ABC):
     name: str = "base"
     #: True 表示会对真实账户下单
@@ -89,17 +133,74 @@ class TradingClient(ABC):
 
     @abstractmethod
     def position_qty(self, symbol: str) -> float:
-        """当前持仓数量，带符号（正=多，负=空）。"""
+        """当前持仓数量，带符号（正=多，负=空）。原生张数。"""
         raise NotImplementedError
 
+    # ---- 分批建仓 / 风控需要的可选能力（真实客户端都应实现）----
+    def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
+                        reduce_only: bool = False) -> OrderResult:
+        """限价 IOC 单：只在该价格或更优价格成交，剩余立即撤销。"""
+        raise NotImplementedError(f"{self.name}: 未实现 place_ioc_limit")
+
+    def ping(self) -> tuple[bool, str]:
+        """接口连通性检查。"""
+        return True, "ok"
+
+    def available_usd(self) -> float:
+        """可用保证金（USDT）。0 表示取不到/不足。"""
+        return 0.0
+
+    def fee_bps(self, symbol: str) -> float | None:
+        """实时 taker 费率（bps）。None=取不到，调用方回退到配置。"""
+        return None
+
+    def set_leverage(self, symbol: str, leverage: float) -> bool:
+        """开仓前设置杠杆（逐仓/全仓按各所默认，客户端内部处理）。"""
+        return True
+
+    def position_risk(self, symbol: str) -> RiskInfo | None:
+        """保证金/强平快照；取不到返回 None。"""
+        return None
+
+    def best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
+        """盘口最优买卖价；取不到返回 None。"""
+        return None
+
+    def contract_mult(self, symbol: str) -> float:
+        """1 张合约 = 多少个币（instrument() 之后可调用）。"""
+        return 1.0
+
+    # ---- 直连白名单划转 / 提现（纸面完整模拟；真实客户端待正式 API 权限接入）----
+    def transfer_futures_to_spot(self, amount: float) -> TransferResult:
+        return TransferResult(False, self.name, "futures_to_spot", float(amount),
+                              error="实盘内部划转待接入（正式 API Key 开通划转/提现权限后启用）")
+
+    def transfer_spot_to_futures(self, amount: float) -> TransferResult:
+        return TransferResult(False, self.name, "spot_to_futures", float(amount),
+                              error="实盘内部划转待接入（正式 API Key 开通划转/提现权限后启用）")
+
+    def withdraw_usdt(self, amount: float, network: str, address: str, memo: str = "") -> TransferResult:
+        return TransferResult(False, self.name, "withdraw", float(amount),
+                              error="实盘提现待接入（正式 API Key 开通提现权限并配置白名单后启用）")
+
+    def withdraw_status(self, transfer_id: str) -> TransferResult:
+        return TransferResult(False, self.name, "withdraw_status",
+                              error="实盘提现状态查询待接入")
+
+    def credit_spot_deposit(self, amount: float) -> TransferResult:
+        return TransferResult(False, self.name, "deposit_credit", float(amount),
+                              error="实盘充值到账核对待接入")
+
     # ---- 复用逻辑 ----
-    def qty_for_notional(self, symbol: str, usd: float, price: float) -> tuple[float, InstrumentRules]:
+    def qty_for_notional(self, symbol: str, usd: float, price: float, mult: float = 1.0) -> tuple[float, InstrumentRules]:
+        """按美元名义额换算原生张数（1 张 = mult 个币）。"""
         rules = self.instrument(symbol)
-        raw_qty = usd / price if price > 0 else 0.0
+        mult = mult if mult and mult > 0 else 1.0
+        raw_qty = usd / (price * mult) if price > 0 else 0.0
         qty = rules.round_qty(raw_qty)
-        ok, why = rules.check(qty, price)
+        ok, why = rules.check(qty, price, mult)
         if not ok:
-            raise ValueError(f"{self.name}:{symbol} 下单量不合法：{why}（目标 ${usd:g}, 价 {price:g}）")
+            raise ValueError(f"{self.name}:{symbol} 下单量不合法：{why}（目标 ${usd:g}, 价 {price:g}, 乘数 {mult:g}）")
         return qty, rules
 
     def close_position(self, symbol: str, qty_signed: float) -> OrderResult:

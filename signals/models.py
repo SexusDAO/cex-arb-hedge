@@ -50,6 +50,10 @@ class Opportunity:
     key: str
     mode: str = "funding"                      # funding / price
     price_gap_pct: float | None = None         # 盘口价差（买低卖高的入场点差，%）
+    realized_24h_pct: float | None = None      # 雷达「已实现资费」24h 累计（% of 单腿名义，方向已按配对）
+    realized_7d_pct: float | None = None       # 7 天实际结算资费累计（%），用于识别一次性飙升
+    realized_30d_pct: float | None = None      # 30 天实际结算资费累计（%）
+    payback_h: float | None = None             # 雷达估算入场回本时间（小时）
     transfer: str = "unknown"                  # ok / unknown / locked
     ts: float = field(default_factory=time.time)
     note: str = ""
@@ -64,6 +68,36 @@ class Opportunity:
     @property
     def apr_pct(self) -> float:
         return self.gap_8h_pct * 3.0 * 365.0
+
+    @property
+    def realized_7d_apr_pct(self) -> float | None:
+        """7 日实际结算资费折年化 APR（%）；无历史返回 None。"""
+        if self.realized_7d_pct is None:
+            return None
+        return self.realized_7d_pct / 7.0 * 365.0
+
+    @property
+    def paying_legs(self) -> list[tuple[str, Leg]]:
+        """当前方向下实际需要付出资费的腿：多腿 rate>0，空腿 rate<0。"""
+        out: list[tuple[str, Leg]] = []
+        if (self.long.funding_rate or 0.0) > 0:
+            out.append(("long", self.long))
+        if (self.short.funding_rate or 0.0) < 0:
+            out.append(("short", self.short))
+        return out
+
+    @property
+    def fast_pay_leg(self) -> str | None:
+        """付费腿结算比收款腿更频繁时返回描述（如 1h 付钱、8h 收钱）。"""
+        for side, leg in self.paying_legs:
+            other = self.short if side == "long" else self.long
+            iv, oiv = leg.funding_interval_h, other.funding_interval_h
+            if iv and oiv and iv < oiv - 1e-9:
+                this_label = "多" if side == "long" else "空"
+                other_label = "空" if side == "long" else "多"
+                return (f"{this_label}腿 {leg.exchange} {iv:g}h 付费，"
+                        f"{other_label}腿 {other.exchange} {oiv:g}h 收款")
+        return None
 
     @property
     def pairs(self) -> frozenset[str]:
