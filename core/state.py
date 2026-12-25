@@ -114,6 +114,8 @@ class Position:
     entry_expected_net_usd: float | None = None
     entry_expected_horizon_h: float = 24.0
     entry_expected_net: dict[str, Any] = field(default_factory=dict)
+    # 决策用保守基差预测收益（相对当前观察的前瞻变化，不含已发生的历史浮盈；带默认值兼容旧仓位）
+    last_basis_decision: dict[str, Any] = field(default_factory=dict)
 
     @property
     def pairs(self) -> frozenset[str]:

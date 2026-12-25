@@ -351,15 +351,16 @@ def scenario_not_worth(results: list[bool]) -> None:
         src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
         eng.run_once()
         clock.advance(20 * 60)
-        # B 费率差 1.1%/8h（仅比 A 高 0.1）→ 24h 多赚 0.3% < 往返成本 0.34%×1.5=0.51%
+        # B 费率差 1.06%/8h：24h 资金费多赚 0.18%，小于切换成本 0.34%，且共同窗口（两分支均扣退出成本后）
+        # 增量不足以覆盖 → 继续持有
         src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1),
-                    make_opp("B", "gate", -1.0, "bybit", 0.1, price=2.0, price_gap=0.0)]
+                    make_opp("B", "gate", -1.0, "bybit", 0.06, price=2.0, price_gap=0.0)]
         calls0 = total_calls(clients)
         out = eng.run_once()
         act = out["actions"][0]
         expect(results, "判定 HOLD：优势不足以覆盖切换成本",
                act.type == "HOLD" and "不足以覆盖切换成本" in act.reason
-               and act.gain_pct is not None and abs(act.gain_pct - 0.3) < 1e-6
+               and act.gain_pct is not None and abs(act.gain_pct - 0.18) < 1e-6
                and act.cost_pct is not None and abs(act.cost_pct - 0.34) < 1e-6,
                f"{act.type} gain={act.gain_pct} cost={act.cost_pct}")
         expect(results, "继续持有 A，不下单", len(store.positions) == 1 and store.positions[0].coin == "A"
@@ -1484,20 +1485,22 @@ def scenario_funding_hard_exit_and_rotate_window(results: list[bool]) -> None:
                out["actions"][0].type == "OPEN" and len(store.positions) == 1,
                f"action={out['actions'][0].type}")
         clock.advance(60)
-        b1 = make_opp("B", "gate", -1.0, "bybit", 0.12, price=2.0, price_gap=0.0)
+        b1 = make_opp("B", "gate", -1.0, "bybit", 0.09, price=2.0, price_gap=0.0)
         src.opps = [b1]
         src.quotes = {
             "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
-            "B": [make_quote("B", [("gate", -1.0, 2.0), ("bybit", 0.12, 2.0)])],
+            "B": [make_quote("B", [("gate", -1.0, 2.0), ("bybit", 0.09, 2.0)])],
         }
         calls0 = total_calls(clients)
         out = eng.run_once()
         act = out["actions"][0]
-        hold_usd = 0.01 * notional / 8.0 * 24.0
-        switch_usd = (1.12 * 3.0 - 0.34) / 100.0 * notional
+        # 继续持有：未来资金费 − 未来退出成本（历史开仓成本/浮盈为沉没项，不计入）
+        exit_cost_a = trade_cost_pct("binance", "bybit", settings.TAKER_FEE_BPS, 2.0)
+        hold_usd = 0.01 * notional / 8.0 * 24.0 - notional * exit_cost_a / 100.0
+        switch_usd = (1.09 * 3.0 - 0.34) / 100.0 * notional
         adv_usd = switch_usd - hold_usd
         min_adv = max(0.10, 0.001 * notional)
-        expect(results, "B 仅优 $0.05 < 最小优势 $0.25：HOLD，不因时薪略高就换仓",
+        expect(results, "B 仅优 $0.19 < 最小优势 $0.25：HOLD，不因时薪略高就换仓",
                act.type == "HOLD" and "低于最小优势" in act.reason
                and act.hold_window_h == 24.0
                and act.hold_window_usd is not None and abs(act.hold_window_usd - hold_usd) < 1e-6

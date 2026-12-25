@@ -56,7 +56,8 @@ from executor.clients.base import BUY, SELL
 from executor.scale_in import ScaledHedgeExecutor, ScaleInReport, UNCERTAIN, spread_pct
 from signals.funding_history import FundingHistoryProvider
 from signals.listener import SignalListener, format_opportunities
-from signals.models import Opportunity, match_pair_quote, opportunity_identity
+from signals.models import (Opportunity, match_pair_quote, opportunity_identity,
+                            position_identity)
 from signals.spread_history import SpreadHistoryProvider
 
 
@@ -396,6 +397,36 @@ class ArbEngine:
                 return cls._basis_horizon_key(h), float(h)
         return "24h", 24.0
 
+    def _basis_decision_horizon(self) -> tuple[str, float]:
+        """策略实际持有周期对应的基差预测窗口（1/4/8/12/24h 中最接近者）。"""
+        try:
+            return self.policy.basis_decision_horizon()
+        except Exception:  # noqa: BLE001
+            h = float(getattr(self.policy, "horizon_h", 24.0) or 24.0)
+            return B.decision_horizon(h) or ("24h", 24.0)
+
+    def _basis_decision_config(self) -> dict:
+        try:
+            return self.policy.basis_config()
+        except Exception:  # noqa: BLE001
+            return {
+                "min_samples": int(getattr(settings, "BASIS_DECISION_MIN_SAMPLES", 24)),
+                "min_credibility": str(getattr(settings, "BASIS_DECISION_MIN_CREDIBILITY", "medium")),
+                "cred_floor": float(getattr(settings, "BASIS_DECISION_CRED_FLOOR", 0.35)),
+                "cred_power": float(getattr(settings, "BASIS_DECISION_CRED_POWER", 1.0)),
+                "min_fav_prob": float(getattr(settings, "BASIS_DECISION_MIN_FAV_PROB", 0.55)),
+                "tail_penalty_mult": float(getattr(settings, "BASIS_DECISION_TAIL_PENALTY_MULT", 0.5)),
+                "vol_penalty_coef": float(getattr(settings, "BASIS_DECISION_VOL_PENALTY_COEF", 0.10)),
+                "horizon_weights": B.parse_horizon_weights(
+                    getattr(settings, "BASIS_DECISION_HORIZON_WEIGHTS", "")),
+            }
+
+    def _basis_decision_unavailable(self, reason: str, horizon_key: str | None = None) -> dict:
+        hk = horizon_key or self._basis_decision_horizon()[0]
+        return {"available": False, "applied": False, "reason": str(reason or "unavailable"),
+                "fallback": True, "horizon_key": hk, "adjusted_expected_pnl_usd": None,
+                "raw_expected_pnl_usd": None}
+
     def _basis_leg_mult(self, ex: str, leg) -> tuple[float, float]:
         """返回 (价格乘数, 张→币数量乘数)，口径与开仓预检/分批执行器一致。"""
         pm = float(getattr(leg, "mult", 1.0) or 1.0)
@@ -492,7 +523,8 @@ class ArbEngine:
                     "fee_bps_used": round(oneway, 6),
                     "slippage_bps_used": slip_bps,
                     "funding_source": "cashflow_simulation_same_formula",
-                    "basis_affects_trading_decision": False,
+                    "basis_affects_trading_decision": True,
+                    "basis_decision_model": "conservative_credibility_discounted",
                 }
                 by[hk] = B.expected_net_pnl(
                     expected_funding_pnl_usd=fund, expected_basis_pnl_usd=basis_usd,
@@ -503,9 +535,9 @@ class ArbEngine:
             sel["horizon_key"] = sel_key
             sel["horizon_h"] = sel_h
             sel["by_horizon"] = by
-            sel["basis_affects_trading_decision"] = False
-            sel["note"] = ("仅展示/记录/审计；预期基差收益独立于资金费；"
-                           "不参与候选排序、开仓、轮换或强平")
+            sel["basis_affects_trading_decision"] = True
+            sel["note"] = ("预期基差收益独立于资金费；决策仅使用保守调整后的 adjusted_expected_pnl_usd"
+                           "（可信度折扣/有利概率门槛/尾部与波动惩罚），预测不可用时退化为原资金费模型")
             return sel
         except Exception as exc:  # noqa: BLE001
             return {
@@ -513,7 +545,7 @@ class ArbEngine:
                 "expected_basis_pnl_usd": None, "expected_fees_usd": None,
                 "expected_slippage_usd": None, "horizon_key": sel_key, "horizon_h": sel_h,
                 "status": "error", "error": str(exc)[:200],
-                "basis_affects_trading_decision": False,
+                "basis_affects_trading_decision": True,
                 "formula": "ExpectedNetPnL = ExpectedFundingPnL + ExpectedBasisPnL - ExpectedFees - ExpectedSlippage",
             }
 
@@ -643,77 +675,215 @@ class ArbEngine:
             "actual_slippage_note": "仅使用可靠的执行前盘口基准计算；基准缺失返回 None，不伪造；仅归因，已包含在两腿成交价中",
         }
 
-    def _basis_preflight_attach(self, cand: Opportunity, notional: float, now: float,
-                                books: dict, order_books: dict, leg_params: dict) -> None:
-        """开仓预检时附加观察/可执行基差与预测（仅展示/缓存到 candidate，不改变返回值）。"""
+    def _basis_attach_candidate_decision(
+        self, cand: Opportunity, notional: float, now: float, *,
+        books: dict | None = None, order_books: dict | None = None,
+        leg_params: dict | None = None, fetch_books: bool = True, log: bool = False,
+        skip_without_history: bool = False,
+    ) -> dict:
+        """为资费候选按需计算保守基差预测收益并挂载到 cand._basis_decision（决策前调用）。
+
+        - 观察基差用实时 BBO 中间价（缺失回退信号价）；可执行基差用盘口深度 VWAP（BUY/SELL）。
+        - 候选预期基差收益以「可执行入场基差」为起点：raw = expected_pnl_vs_entry_usd
+          （entry_spread=可执行基差价差，current_spread=观察价差）；可执行基差不可得 → 不给正向加成。
+        - 预测不可用/无历史且无法回填 → 返回 fallback 决策，策略按 0 退化原资金费模型。
+        """
+        hk, h = self._basis_decision_horizon()
+        if not bool(getattr(settings, "BASIS_DECISION_ENABLED", True)) or not getattr(self.basis, "enabled", False):
+            dec = self._basis_decision_unavailable("disabled", hk)
+            cand._basis_decision = dec
+            return dec
+        if (cand.mode or "funding") == "price" and not bool(getattr(settings, "BASIS_DECISION_PRICE_MODE", False)):
+            dec = self._basis_decision_unavailable("price_mode_not_applied", hk)
+            cand._basis_decision = dec
+            return dec
         lx, sx = cand.long.exchange.lower(), cand.short.exchange.lower()
-        if lx in leg_params:
-            pm_l, qm_l, top_l = leg_params[lx]
+        lp = leg_params or {}
+        if lx in lp:
+            pm_l, qm_l, top_l = lp[lx]
         else:
             pm_l, qm_l = self._basis_leg_mult(lx, cand.long)
             top_l = 0.0
-        if sx in leg_params:
-            pm_s, qm_s, top_s = leg_params[sx]
+        if sx in lp:
+            pm_s, qm_s, top_s = lp[sx]
         else:
             pm_s, qm_s = self._basis_leg_mult(sx, cand.short)
             top_s = 0.0
-        ident = B.basis_identity(
-            cand.coin.upper(), lx, cand.long.symbol, sx, cand.short.symbol,
-            pm_l, pm_s, qm_l, qm_s,
-        )
-        bid_l, ask_l = books.get(lx, (0.0, 0.0))
-        bid_s, ask_s = books.get(sx, (0.0, 0.0))
+        ident = B.basis_identity(cand.coin.upper(), lx, cand.long.symbol, sx, cand.short.symbol,
+                                 pm_l, pm_s, qm_l, qm_s)
+        # 无历史且无法回填：不发起任何额外行情请求，安全退化
+        has_hist = False
+        try:
+            has_hist = self.basis.store.count(ident) > 0
+        except Exception:  # noqa: BLE001
+            has_hist = False
+        can_backfill = bool(getattr(self.basis, "backfill_enabled", False)
+                            and getattr(self.basis, "provider", None) is not None)
+        if not has_hist and not can_backfill and skip_without_history:
+            dec = self._basis_decision_unavailable("no_history", hk)
+            cand._basis_decision = dec
+            return dec
+
+        bks = dict(books or {})
+        if fetch_books:
+            for ex, leg in ((lx, cand.long), (sx, cand.short)):
+                if ex in bks and bks[ex][0] > 0 and bks[ex][1] > 0:
+                    continue
+                try:
+                    ba = self.clients[ex].best_bid_ask(leg.symbol)
+                except Exception:  # noqa: BLE001
+                    ba = None
+                if ba and ba[0] and ba[1] and float(ba[0]) > 0 and float(ba[1]) > 0:
+                    bks[ex] = (float(ba[0]), float(ba[1]))
+        bid_l, ask_l = bks.get(lx, (0.0, 0.0))
+        bid_s, ask_s = bks.get(sx, (0.0, 0.0))
         mid_l_raw = ((bid_l + ask_l) / 2.0) if (bid_l > 0 and ask_l > 0) else float(cand.long.price or 0.0)
         mid_s_raw = ((bid_s + ask_s) / 2.0) if (bid_s > 0 and ask_s > 0) else float(cand.short.price or 0.0)
         mid_l_coin = (mid_l_raw / pm_l) if mid_l_raw > 0 else None
         mid_s_coin = (mid_s_raw / pm_s) if mid_s_raw > 0 else None
-        obs_source = "preflight_bbo_mid" if (lx in books and sx in books) else "signal_mark"
-        obs = self.basis.observe(
-            ident, price_long=mid_l_coin, price_short=mid_s_coin, now=now,
-            source=obs_source, persist=False,
-        )
-        exec_basis: dict
-        if lx in order_books and sx in order_books:
-            top_l_px = top_l if top_l > 0 else float(order_books[lx][1][0][0])
-            top_s_px = top_s if top_s > 0 else float(order_books[sx][0][0][0])
-            ql_exec = notional / (top_l_px / pm_l) if top_l_px > 0 else 0.0
-            qs_exec = notional / (top_s_px / pm_s) if top_s_px > 0 else 0.0
-            exec_basis = B.executable_basis(
-                long_book=order_books[lx], short_book=order_books[sx],
-                long_side=BUY, short_side=SELL,
-                qty_long_base=ql_exec, qty_short_base=qs_exec,
-                long_price_mult=pm_l, short_price_mult=pm_s,
-                long_qty_mult=qm_l, short_qty_mult=qm_s,
-                phase="open", ts=now,
-            )
+        obs_source = "preflight_bbo_mid" if (lx in bks and sx in bks) else "signal_mark"
+        obs = self.basis.observe(ident, price_long=mid_l_coin, price_short=mid_s_coin, now=now,
+                                 source=obs_source, persist=False)
+        obs_pct = B._finite(obs.get("basis_pct")) if obs.get("available") else None
+        if obs_pct is None:
+            dec = self._basis_decision_unavailable("observation_basis_unavailable", hk)
+            dec.update({"notional_usd": round(float(notional), 6)})
+            cand._basis_decision = dec
+            return dec
+
+        obs_books = dict(order_books or {})
+        if fetch_books and (lx not in obs_books or sx not in obs_books):
+            limit = max(1, int(getattr(settings, "BASIS_DECISION_BOOK_LIMIT", 20)))
+            for ex, leg in ((lx, cand.long), (sx, cand.short)):
+                if ex in obs_books and obs_books[ex] and obs_books[ex][0] and obs_books[ex][1]:
+                    continue
+                client = self.clients.get(ex)
+                fn = getattr(client, "order_book", None)
+                if fn is None:
+                    continue
+                try:
+                    ob = fn(leg.symbol, limit=limit)
+                except Exception:  # noqa: BLE001
+                    ob = None
+                if ob and ob[0] and ob[1]:
+                    obs_books[ex] = ob
+        if lx in obs_books and sx in obs_books:
+            try:
+                top_l_px = top_l if top_l > 0 else float(obs_books[lx][1][0][0])
+                top_s_px = top_s if top_s > 0 else float(obs_books[sx][0][0][0])
+                ql_exec = notional / (top_l_px / pm_l) if top_l_px > 0 else 0.0
+                qs_exec = notional / (top_s_px / pm_s) if top_s_px > 0 else 0.0
+                exec_basis = B.executable_basis(
+                    long_book=obs_books[lx], short_book=obs_books[sx],
+                    long_side=BUY, short_side=SELL,
+                    qty_long_base=ql_exec, qty_short_base=qs_exec,
+                    long_price_mult=pm_l, short_price_mult=pm_s,
+                    long_qty_mult=qm_l, short_qty_mult=qm_s,
+                    phase="open", ts=now,
+                )
+            except Exception as exc:  # noqa: BLE001
+                exec_basis = {"available": False, "reason": f"exec_error:{str(exc)[:80]}", "phase": "open",
+                              "price_basis": "order_book_vwap_per_coin", "spread": None, "basis_pct": None}
         else:
-            exec_basis = {
-                "available": False, "reason": "order_book_unavailable", "phase": "open",
-                "price_basis": "order_book_vwap_per_coin", "spread": None, "basis_pct": None,
-            }
+            exec_basis = {"available": False, "reason": "order_book_unavailable", "phase": "open",
+                          "price_basis": "order_book_vwap_per_coin", "spread": None, "basis_pct": None}
         q_l_ref = (notional / mid_l_coin) if (mid_l_coin and mid_l_coin > 0) else None
         q_s_ref = (notional / mid_s_coin) if (mid_s_coin and mid_s_coin > 0) else None
         qty_ref = min(q_l_ref, q_s_ref) if (q_l_ref and q_s_ref) else (q_l_ref or q_s_ref)
-        entry_spread_ref = exec_basis.get("spread") if exec_basis.get("available") else obs.get("spread")
-        entry_pct_ref = exec_basis.get("basis_pct") if exec_basis.get("available") else obs.get("basis_pct")
+        exec_ok = bool(exec_basis.get("available"))
+        entry_spread = exec_basis.get("spread") if exec_ok else obs.get("spread")
+        entry_pct = exec_basis.get("basis_pct") if exec_ok else obs.get("basis_pct")
         snap = self.basis.analyze(
             ident, now=now, current=obs, qty_base=qty_ref,
-            entry_spread=entry_spread_ref, entry_basis_pct=entry_pct_ref,
+            entry_spread=entry_spread, entry_basis_pct=entry_pct,
             backfill=True, persist_current=False, source=obs_source,
         )
-        funding_fc = simulate_candidate_cashflow(cand, notional, now, tuple(B.HORIZONS_H))
-        expected = self._basis_expected_payload(
-            snap, funding_fc, notional=notional, long_exchange=lx, short_exchange=sx)
+        preds = snap.get("predictions") or {}
+        pred = preds.get(hk) if isinstance(preds.get(hk), dict) else {}
+        stats = snap.get("stats") or {}
+        ref_price = B._finite((snap.get("current") or {}).get("price_long")) or mid_l_coin
+        raw_forward = pred.get("expected_pnl_usd") if pred.get("available") else None
+        if exec_ok and pred.get("available"):
+            raw = pred.get("expected_pnl_vs_entry_usd")
+            raw_source = "expected_pnl_vs_entry_usd(executable_entry)"
+        else:
+            raw = None
+            raw_source = ("executable_basis_unavailable" if not exec_ok else "prediction_unavailable")
+        dec = B.conservative_basis_expected_pnl(
+            pred, raw_pnl_usd=raw, qty_base=qty_ref, reference_price_long=ref_price,
+            std_pct=stats.get("std_pct"), horizon_h=h, config=self._basis_decision_config(),
+        )
+        dec.update({
+            "notional_usd": round(float(notional), 6), "qty_base": qty_ref,
+            "reference_price_long": ref_price, "horizon_key": hk, "horizon_h": h,
+            "entry_source": ("executable_basis" if exec_ok else "observation_basis"),
+            "executable_available": exec_ok,
+            "entry_spread": B._round(entry_spread), "current_spread": B._round(obs.get("spread")),
+            "current_basis_pct": B._round(obs_pct), "raw_source": raw_source,
+            "raw_forward_pnl_usd": B._round(raw_forward),
+        })
+        if raw is None:
+            dec.update({"available": False, "applied": False, "adjusted_expected_pnl_usd": None,
+                        "fallback": True,
+                        "reason": dec.get("reason") or raw_source})
+        try:
+            fc = simulate_candidate_cashflow(cand, notional, now, (h,))
+            funding_usd = ((fc.get("horizons") or {}).get(hk) or {}).get("net_usd")
+        except Exception:  # noqa: BLE001
+            fc, funding_usd = {}, None
+        dec["funding_net_usd"] = funding_usd
+        adj = dec.get("adjusted_expected_pnl_usd")
+        dec["expected_net_decision_usd"] = (round(float(funding_usd) + float(adj), 6)
+                                            if (funding_usd is not None and adj is not None) else None)
         cand._basis_identity = ident
         cand._basis_observation = obs
         cand._basis_executable = exec_basis
         cand._basis_snapshot = snap
-        cand._basis_expected = expected
+        cand._basis_decision = dec
         cand._basis_arrival_refs = self._basis_arrival_refs_from_books(
             lx=lx, sx=sx, long_symbol=cand.long.symbol, short_symbol=cand.short.symbol,
-            books=books, pm_l=pm_l, pm_s=pm_s, now=now, source="preflight_bbo",
+            books=bks, pm_l=pm_l, pm_s=pm_s, now=now, source="preflight_bbo",
         )
-        key = expected.get("horizon_key") or "24h"
+        try:
+            cand._basis_expected = self._basis_expected_payload(
+                snap, fc, notional=notional, long_exchange=lx, short_exchange=sx)
+        except Exception:  # noqa: BLE001
+            pass
+        if log:
+            self._log(self._basis_decision_line(cand.coin, dec, hk))
+        return dec
+
+    @staticmethod
+    def _basis_decision_line(coin: str, dec: dict, hk: str) -> str:
+        def _u(v) -> str:
+            return "—" if v is None else f"${float(v):+.4f}"
+        if not isinstance(dec, dict) or not dec.get("available"):
+            return (f"  基差决策 {coin}[{hk}]：不可用（{dec.get('reason') if isinstance(dec, dict) else 'n/a'}）"
+                    f" → 退化为原资金费收益模型（基差记 0）")
+        return (f"  基差决策 {coin}[{hk}]：原始预期基差 {_u(dec.get('raw_expected_pnl_usd'))}"
+                f"（{dec.get('raw_source')}，可执行基差{'可用' if dec.get('executable_available') else '不可用'}）"
+                f" → 可信度 {dec.get('credibility')}({dec.get('credibility_score')})"
+                f" 权重 {dec.get('credibility_weight')} 有利概率 {dec.get('favorable_probability')}"
+                f" 尾部惩罚 {_u(-(dec.get('tail_penalty_usd') or 0.0))}"
+                f" 波动惩罚 {_u(-(dec.get('vol_penalty_usd') or 0.0))}"
+                f" = 保守调整 {_u(dec.get('adjusted_expected_pnl_usd'))}"
+                f" | 资金费 {_u(dec.get('funding_net_usd'))} → 决策净额 {_u(dec.get('expected_net_decision_usd'))}")
+
+    def _basis_preflight_attach(self, cand: Opportunity, notional: float, now: float,
+                                books: dict, order_books: dict, leg_params: dict) -> None:
+        """开仓预检时用实时盘口刷新观察/可执行基差与保守决策（并写入候选，参与实时净期望复验）。"""
+        try:
+            dec = self._basis_attach_candidate_decision(
+                cand, notional, now, books=books, order_books=order_books,
+                leg_params=leg_params, fetch_books=not order_books, log=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            cand._basis_decision = self._basis_decision_unavailable(f"error:{str(exc)[:80]}")
+            dec = cand._basis_decision
+        snap = getattr(cand, "_basis_snapshot", None) or {}
+        exec_basis = getattr(cand, "_basis_executable", None) or {}
+        expected = getattr(cand, "_basis_expected", None) or {}
+        key = expected.get("horizon_key") or self._basis_decision_horizon()[0]
         if exec_basis.get("available"):
             exec_txt = (f"可执行基差 {exec_basis['basis_pct']:+.4f}%"
                         f"(spread {exec_basis['spread']:+.6g}, "
@@ -731,8 +901,82 @@ class ArbEngine:
             f"基差 {_usd(expected.get('expected_basis_pnl_usd'))} − "
             f"手续费 {_usd(expected.get('expected_fees_usd'))} − "
             f"滑点 {_usd(expected.get('expected_slippage_usd'))} = "
-            f"{_usd(expected.get('expected_net_pnl_usd'))}（仅展示，不影响决策）"
+            f"{_usd(expected.get('expected_net_pnl_usd'))}"
         )
+        self._log(self._basis_decision_line(cand.coin, dec, self._basis_decision_horizon()[0]))
+
+    def _basis_attach_candidates_for_decision(self, opps: list[Opportunity], now: float) -> int:
+        """在 policy 决策前，按候选优先级为有限数量（Top N）候选按需计算基差预测收益。
+
+        控制 API 请求：只取预排序前 BASIS_DECISION_TOP_N 个；无历史且不可回填的候选直接跳过；
+        历史 K 线按腿缓存（BASIS_CACHE_S）、回填按组合重试节流（BASIS_BACKFILL_RETRY_S）。
+        未挂载/不可用的候选由策略按 0 退化原资金费模型。
+        """
+        if not bool(getattr(settings, "BASIS_DECISION_ENABLED", True)) or not getattr(self.basis, "enabled", False):
+            return 0
+        try:
+            top_n = max(1, int(getattr(settings, "BASIS_DECISION_TOP_N", 10)))
+        except Exception:  # noqa: BLE001
+            top_n = 10
+        notional = settings.per_leg_notional_usd()
+        held = {position_identity(p) for p in self.store.positions if p.status == "OPEN"}
+        black_coins = {c.upper() for c in settings.ENTRY_BLACKLIST_COINS}
+        black_syms = set(settings.ENTRY_BLACKLIST_SYMBOLS)
+        price_mode = bool(getattr(settings, "BASIS_DECISION_PRICE_MODE", False))
+        pool: list[Opportunity] = []
+        for o in opps:
+            mode = o.mode or "funding"
+            if mode == "price" and not price_mode:
+                continue
+            if (o.note or "").startswith("疑似"):
+                continue
+            if opportunity_identity(o) in held:
+                continue
+            if o.coin.upper() in black_coins:
+                continue
+            if o.long.symbol.lower() in black_syms or o.short.symbol.lower() in black_syms:
+                continue
+            if self.store.in_cooldown(o.coin, now):
+                continue
+            pool.append(o)
+        if not pool:
+            return 0
+
+        def _pre_key(o: Opportunity) -> float:
+            try:
+                if (o.mode or "funding") == "price":
+                    return float(o.price_gap_pct or 0.0)
+                return float(self.policy.annualized_net_pct(o))
+            except Exception:  # noqa: BLE001
+                return -1e18
+
+        pool.sort(key=_pre_key, reverse=True)
+        picked: list[Opportunity] = []
+        seen: set[tuple] = set()
+        for o in pool:
+            if len(picked) >= top_n:
+                break
+            key = opportunity_identity(o)
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(o)
+        attached = 0
+        for o in picked:
+            try:
+                dec = self._basis_attach_candidate_decision(
+                    o, notional, now, fetch_books=True, log=False, skip_without_history=True)
+                if isinstance(dec, dict) and dec.get("available"):
+                    attached += 1
+            except Exception as exc:  # noqa: BLE001
+                o._basis_decision = self._basis_decision_unavailable(f"error:{str(exc)[:80]}")
+        hk = self._basis_decision_horizon()[0]
+        self._log(f"基差决策：决策前按需计算 {len(picked)} 个候选（Top {top_n}），可用 {attached} 个，周期 {hk}")
+        for o in picked:
+            d = getattr(o, "_basis_decision", None)
+            if isinstance(d, dict) and d.get("available"):
+                self._log(self._basis_decision_line(o.coin, d, hk))
+        return attached
 
     def _basis_update_position(self, pos: Position, now: float, *, price_long_coin: float | None,
                                price_short_coin: float | None, source: str = "pair_quote_mark") -> None:
@@ -786,8 +1030,34 @@ class ArbEngine:
         pos.last_basis_state = str((snap.get("state") or {}).get("state") or "")
         pos.last_basis_update_ts = now
         key = self._basis_expected_horizon()[0]
+        # 决策用：未来窗口「相对当前观察」的保守基差预期收益（历史相对入场变化属沉没项，不重复计入）
+        hk, h = self._basis_decision_horizon()
+        preds = snap.get("predictions") or {}
+        pred = preds.get(hk) if isinstance(preds.get(hk), dict) else {}
+        stats = snap.get("stats") or {}
+        ref_price = B._finite((snap.get("current") or {}).get("price_long")) or price_long_coin
+        raw_fwd = pred.get("expected_pnl_usd") if pred.get("available") else None
+        dec = B.conservative_basis_expected_pnl(
+            pred, raw_pnl_usd=raw_fwd, qty_base=qty_base, reference_price_long=ref_price,
+            std_pct=stats.get("std_pct"), horizon_h=h, config=self._basis_decision_config(),
+        )
+        dec.update({
+            "notional_usd": round(float(pos.notional_usd or 0.0), 6), "qty_base": qty_base,
+            "reference_price_long": ref_price, "horizon_key": hk, "horizon_h": h,
+            "raw_source": "expected_pnl_usd(forward_from_current)",
+            "raw_forward_pnl_usd": B._round(raw_fwd),
+            "current_basis_pct": B._round(obs.get("basis_pct")),
+            "current_spread": B._round(obs.get("spread")),
+            "entry_basis_pct": B._round(entry_pct),
+            "sunk_note": "相对入场的历史基差变化与已付开仓成本为沉没项，不计入未来决策",
+        })
+        if raw_fwd is None:
+            dec.update({"available": False, "applied": False, "adjusted_expected_pnl_usd": None,
+                        "fallback": True, "reason": dec.get("reason") or "prediction_unavailable"})
+        pos.last_basis_decision = dec
         self._log(f"  基差模型 {pos.coin}：{format_basis_line(snap, key)} | "
-                  f"状态仅记录，不触发平仓/轮换")
+                  f"状态仅记录不直接触发平仓/轮换；基差预测收益已接入持仓/轮换决策")
+        self._log(self._basis_decision_line(pos.coin, dec, hk))
         state_changed = pos.last_basis_state != prev_state
         if obs.get("persisted") or state_changed or not had_snapshot:
             sig_payload = {
@@ -808,7 +1078,8 @@ class ArbEngine:
                     "position_id": pos.id, "coin": pos.coin, "source": "position_monitor",
                     "basis_state": pos.last_basis_state,
                     "persisted": bool(obs.get("persisted")), **compact,
-                    "note": "仅记录/展示/审计，不参与开仓、排序、轮换或强制平仓",
+                    "basis_decision": dec,
+                    "note": "快照用于记录/审计；保守基差预测收益已接入持仓/轮换决策",
                 }, trade_id=pos.id)
 
     def _basis_open_attach(self, pos: Position, cand: Opportunity, now: float, *,
@@ -885,6 +1156,49 @@ class ArbEngine:
             snap, funding_fc, notional=filled_notional, long_exchange=lx, short_exchange=sx)
         compact = self._basis_compact_snapshot(snap)
         state = str((snap.get("state") or {}).get("state") or "")
+        # 入场评估：以实际成交基差为入场基准（entry_spread=成交基差），供审计对照
+        hk, h = self._basis_decision_horizon()
+        preds = snap.get("predictions") or {}
+        pred = preds.get(hk) if isinstance(preds.get(hk), dict) else {}
+        stats = snap.get("stats") or {}
+        ref_price = B._finite((snap.get("current") or {}).get("price_long")) or (
+            px_l_native / pm_l if pm_l > 0 else None)
+        cfg = self._basis_decision_config()
+        raw_entry = pred.get("expected_pnl_vs_entry_usd") if pred.get("available") else None
+        entry_dec = B.conservative_basis_expected_pnl(
+            pred, raw_pnl_usd=raw_entry, qty_base=matched, reference_price_long=ref_price,
+            std_pct=stats.get("std_pct"), horizon_h=h, config=cfg,
+        )
+        entry_dec.update({
+            "notional_usd": round(float(filled_notional or 0.0), 6), "qty_base": matched,
+            "reference_price_long": ref_price, "horizon_key": hk, "horizon_h": h,
+            "entry_source": "actual_fill_basis", "entry_spread": B._round(entry_spread),
+            "current_basis_pct": B._round((entry_obs or {}).get("basis_pct")),
+            "raw_source": "expected_pnl_vs_entry_usd(actual_fill_entry)",
+        })
+        if raw_entry is None:
+            entry_dec.update({"available": False, "applied": False,
+                              "adjusted_expected_pnl_usd": None, "fallback": True,
+                              "reason": entry_dec.get("reason") or "prediction_unavailable"})
+        expected["basis_decision"] = entry_dec
+        # 持仓决策用「相对当前观察的前瞻变化」（入场瞬间≈成交后观察；历史成交价差不重复作为未来收益）
+        raw_fwd = pred.get("expected_pnl_usd") if pred.get("available") else None
+        fwd_dec = B.conservative_basis_expected_pnl(
+            pred, raw_pnl_usd=raw_fwd, qty_base=matched, reference_price_long=ref_price,
+            std_pct=stats.get("std_pct"), horizon_h=h, config=cfg,
+        )
+        fwd_dec.update({
+            "notional_usd": round(float(filled_notional or 0.0), 6), "qty_base": matched,
+            "reference_price_long": ref_price, "horizon_key": hk, "horizon_h": h,
+            "raw_source": "expected_pnl_usd(forward_from_current)",
+            "current_basis_pct": B._round((entry_obs or {}).get("basis_pct")),
+            "entry_basis_pct": B._round(entry_pct),
+            "sunk_note": "相对入场的历史基差变化与已付开仓成本为沉没项，不计入未来决策",
+        })
+        if raw_fwd is None:
+            fwd_dec.update({"available": False, "applied": False,
+                            "adjusted_expected_pnl_usd": None, "fallback": True,
+                            "reason": fwd_dec.get("reason") or "prediction_unavailable"})
         pos.basis_identity = ident
         pos.entry_observation_basis = entry_obs if isinstance(entry_obs, dict) else {}
         pos.entry_executable_basis = entry_exec
@@ -897,6 +1211,7 @@ class ArbEngine:
         pos.last_basis_snapshot = compact
         pos.last_basis_state = state
         pos.last_basis_update_ts = now
+        pos.last_basis_decision = fwd_dec
         pos.entry_expected_basis_usd = expected.get("expected_basis_pnl_usd")
         pos.entry_expected_funding_usd = expected.get("expected_funding_pnl_usd")
         pos.entry_expected_fees_usd = expected.get("expected_fees_usd")
@@ -976,10 +1291,17 @@ class ArbEngine:
                 "history_days": float(getattr(settings, "BASIS_HISTORY_DAYS", 30.0)),
                 "bar_minutes": float(getattr(settings, "BASIS_BAR_MIN", 60.0)),
                 "expected_horizon": self._basis_expected_horizon()[0],
-                "affects_trading_decision": False,
+                "decision_horizon": self._basis_decision_horizon()[0],
+                "affects_trading_decision": True,
+                "decision_enabled": bool(getattr(settings, "BASIS_DECISION_ENABLED", True)),
+                "decision_top_n": int(getattr(settings, "BASIS_DECISION_TOP_N", 10)),
+                "decision_model": "conservative_credibility_discounted",
                 "position_states": {p.id: p.last_basis_state for p in self.store.positions
                                     if p.last_basis_state},
-                "note": "第一阶段仅数据/分析/展示/审计；按需拉取公开K线，不落全市场数据",
+                "position_decisions": {p.id: p.last_basis_decision for p in self.store.positions
+                                       if p.last_basis_decision},
+                "note": ("保守基差预测收益已接入候选排序/开仓/持仓/轮换决策；按需拉取公开K线，"
+                         "不落全市场数据；预测不可用时安全退化原资金费模型"),
             },
             "heartbeat": self.heartbeat_report(),
             "maintenance": {
@@ -1056,6 +1378,9 @@ class ArbEngine:
 
         # ---------- 1.7 资金费率异常尖峰检测（第一阶段仅记录/告警，不改排序/开仓） ----------
         self._detect_funding_spikes(res.opportunities, now)
+
+        # ---------- 1.75 基差预测收益（决策前：按候选优先级 Top N 按需计算，控制 API 请求） ----------
+        self._basis_attach_candidates_for_decision(res.opportunities, now)
 
         # ---------- 1.8 候选快照进入独立审计账本（原始候选 + 排名 + 费率/价差/期望/风险标记） ----------
         self._audit_candidates(res.opportunities, now)
@@ -1372,6 +1697,19 @@ class ArbEngine:
             "funding_spike_z": o.funding_spike_z,
             "funding_spike_note": o.funding_spike_note,
         }
+        bd = getattr(o, "_basis_decision", None)
+        if isinstance(bd, dict) and bd:
+            d["basis_decision"] = {
+                k: bd.get(k) for k in (
+                    "available", "applied", "reason", "fallback", "horizon_key", "horizon_h",
+                    "raw_expected_pnl_usd", "raw_forward_pnl_usd", "raw_source",
+                    "adjusted_expected_pnl_usd", "credibility", "credibility_score",
+                    "credibility_weight", "favorable_probability", "horizon_weight",
+                    "tail_penalty_usd", "vol_penalty_usd", "sample_count", "min_samples",
+                    "executable_available", "entry_source", "entry_spread", "current_spread",
+                    "funding_net_usd", "expected_net_decision_usd", "gate_reason",
+                ) if k in bd
+            }
         if include_raw:
             d["raw"] = copy.deepcopy(o.raw or {})
         return d
@@ -1433,6 +1771,8 @@ class ArbEngine:
                 "switch_window_usd": act.switch_window_usd,
                 "advantage_usd": act.advantage_usd, "advantage_pct": act.advantage_pct,
                 "min_advantage_usd": act.min_advantage_usd,
+                "hold_basis_usd": act.hold_basis_usd, "switch_basis_usd": act.switch_basis_usd,
+                "hold_funding_usd": act.hold_funding_usd, "hold_exit_cost_usd": act.hold_exit_cost_usd,
                 "candidate": (self._audit_opp(act.candidate, include_raw=True)
                               if act.candidate is not None else None),
                 "fallback_coins": [c.coin for c in (act.fallback_candidates or [])],
@@ -2187,8 +2527,8 @@ class ArbEngine:
                     self._audit_event("BASIS_FORECAST", {
                         "position_id": pos.id, "coin": pos.coin, "source": "open",
                         "forecast": pos.entry_expected_net,
-                        "note": ("综合预期仅展示/审计；预期基差收益独立于资金费保存；"
-                                 "不参与排序、开仓、轮换或强平"),
+                        "note": ("综合预期保留全部分量；决策使用保守调整后的基差预测收益，"
+                                 "实际收益仍只按两腿价格盈亏+资金费-费用计算一次"),
                     }, trade_id=pos.id)
             except Exception:  # noqa: BLE001
                 pass
@@ -2218,7 +2558,9 @@ class ArbEngine:
                         f"基差 {_bu(exp.get('expected_basis_pnl_usd'))} − "
                         f"手续费 {_bu(exp.get('expected_fees_usd'))} − "
                         f"滑点 {_bu(exp.get('expected_slippage_usd'))} = "
-                        f"{_bu(exp.get('expected_net_pnl_usd'))}（仅展示，不影响开仓）"
+                        f"{_bu(exp.get('expected_net_pnl_usd'))} | 决策用保守基差 "
+                        f"{_bu((exp.get('basis_decision') or {}).get('adjusted_expected_pnl_usd'))}"
+                        f"（{((exp.get('basis_decision') or {}).get('reason') or '已计入决策')}）"
                     )
             except Exception:  # noqa: BLE001
                 pass
@@ -2483,6 +2825,9 @@ class ArbEngine:
             "entry_expected_net": pos.entry_expected_net or {},
             "basis_state_last": pos.last_basis_state or "",
             "basis_snapshot_last": pos.last_basis_snapshot or {},
+            "basis_decision_last": pos.last_basis_decision or {},
+            "entry_basis_decision": (pos.entry_expected_net or {}).get("basis_decision") or {},
+            "predicted_basis_not_realized": True,
             "exit_orders": {
                 "long": self._order_dict(report.long_close),
                 "short": self._order_dict(report.short_close),
@@ -3937,7 +4282,7 @@ def main(argv: list[str] | None = None) -> int:
           f"资费仓无价差保本下限、基差不计入成本；价差仓需高于保本下限） | "
           f"深度VWAP冲击≤{settings.ENTRY_MAX_DEPTH_IMPACT_BPS:g}bps（{'开' if settings.ENTRY_DEPTH_CHECK else '关'}） | "
           f"收益腿TTF保护 {settings.PROFIT_LEG_TTF_GUARD_S:g}s | {engine.alerts.describe()}")
-    print(f"基差模型：{'开启' if basis_service.enabled else '关闭'}（第一阶段仅记录/展示/审计，不参与排序/开仓/轮换/强平） | "
+    print(f"基差模型：{'开启' if basis_service.enabled else '关闭'}（保守预测收益已接入候选排序/开仓/持仓/轮换决策；实际收益不重复记账） | "
           f"按需拉取交易所公开 {settings.BASIS_BAR_MIN:g}m K 线 "
           f"{settings.BASIS_HISTORY_DAYS:g}d（不落全市场） | 缓存 {settings.BASIS_CACHE_S:g}s | "
           f"持仓留痕间隔 {settings.BASIS_LIVE_RECORD_INTERVAL_S:g}s | "

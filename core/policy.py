@@ -40,8 +40,10 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
+from typing import Any
 
 from config import settings
+from core import basis as B
 from core.state import Position, StateStore
 from signals.models import Opportunity, opportunity_identity, position_identity
 
@@ -279,6 +281,10 @@ class Action:
     advantage_usd: float | None = None           # 切换相对继续持有的增量净收益 USD
     advantage_pct: float | None = None           # 同上，按仓位名义 %
     min_advantage_usd: float | None = None       # 本轮生效的最小优势门槛 USD
+    hold_basis_usd: float | None = None          # 继续持有旧仓的未来基差预期收益 USD（保守）
+    switch_basis_usd: float | None = None        # 切换候选的未来基差预期收益 USD（保守）
+    hold_funding_usd: float | None = None        # 继续持有旧仓的未来资金费收益 USD
+    hold_exit_cost_usd: float | None = None      # 继续持有旧仓到窗口末的退出成本 USD
     fallback_candidates: list[Opportunity] = field(default_factory=list)  # 轮换备选（按净时薪降序）
 
 
@@ -306,6 +312,16 @@ class RotationPolicy:
         price_neg_carry_worsen_exit_pct: float | None = None,
         rotate_min_advantage_usd: float | None = None,
         rotate_min_advantage_pct: float | None = None,
+        basis_decision_enabled: bool | None = None,
+        basis_min_samples: int | None = None,
+        basis_min_credibility: str | None = None,
+        basis_cred_floor: float | None = None,
+        basis_cred_power: float | None = None,
+        basis_min_fav_prob: float | None = None,
+        basis_tail_penalty_mult: float | None = None,
+        basis_vol_penalty_coef: float | None = None,
+        basis_horizon_weights: Any = None,
+        basis_price_mode: bool | None = None,
     ) -> None:
         self.exit_min_apr = settings.EXIT_MIN_APR if exit_min_apr is None else float(exit_min_apr)
         self.exit_confirm_cycles = (settings.EXIT_CONFIRM_CYCLES if exit_confirm_cycles is None
@@ -349,6 +365,37 @@ class RotationPolicy:
         self.rotate_min_advantage_pct = (
             settings.ROTATE_MIN_ADVANTAGE_PCT
             if rotate_min_advantage_pct is None else float(rotate_min_advantage_pct))
+        # 保守基差预测收益（可信度折扣 + 有利概率门槛 + 尾部/波动惩罚），默认开启；无预测时自动退化为 0
+        self.basis_decision_enabled = (
+            settings.BASIS_DECISION_ENABLED if basis_decision_enabled is None
+            else bool(basis_decision_enabled))
+        self.basis_min_samples = (
+            settings.BASIS_DECISION_MIN_SAMPLES if basis_min_samples is None
+            else int(basis_min_samples))
+        self.basis_min_credibility = (
+            settings.BASIS_DECISION_MIN_CREDIBILITY if basis_min_credibility is None
+            else str(basis_min_credibility))
+        self.basis_cred_floor = (
+            settings.BASIS_DECISION_CRED_FLOOR if basis_cred_floor is None
+            else float(basis_cred_floor))
+        self.basis_cred_power = (
+            settings.BASIS_DECISION_CRED_POWER if basis_cred_power is None
+            else float(basis_cred_power))
+        self.basis_min_fav_prob = (
+            settings.BASIS_DECISION_MIN_FAV_PROB if basis_min_fav_prob is None
+            else float(basis_min_fav_prob))
+        self.basis_tail_penalty_mult = (
+            settings.BASIS_DECISION_TAIL_PENALTY_MULT if basis_tail_penalty_mult is None
+            else float(basis_tail_penalty_mult))
+        self.basis_vol_penalty_coef = (
+            settings.BASIS_DECISION_VOL_PENALTY_COEF if basis_vol_penalty_coef is None
+            else float(basis_vol_penalty_coef))
+        self.basis_horizon_weights = B.parse_horizon_weights(
+            settings.BASIS_DECISION_HORIZON_WEIGHTS if basis_horizon_weights is None
+            else basis_horizon_weights)
+        self.basis_price_mode = (
+            settings.BASIS_DECISION_PRICE_MODE if basis_price_mode is None
+            else bool(basis_price_mode))
 
     # ---------------- 成本 / 收益估算 ----------------
     def entry_cost_pct(self, opp: Opportunity) -> float:
@@ -359,6 +406,89 @@ class RotationPolicy:
 
     def roundtrip_cost_pct(self, opp: Opportunity) -> float:
         return roundtrip_cost_pct(opp, self.fee_bps, self.slippage_bps)
+
+    # ---------------- 保守基差预测收益（统一持有窗口） ----------------
+    def basis_config(self) -> dict:
+        return {
+            "min_samples": self.basis_min_samples,
+            "min_credibility": self.basis_min_credibility,
+            "cred_floor": self.basis_cred_floor,
+            "cred_power": self.basis_cred_power,
+            "min_fav_prob": self.basis_min_fav_prob,
+            "tail_penalty_mult": self.basis_tail_penalty_mult,
+            "vol_penalty_coef": self.basis_vol_penalty_coef,
+            "horizon_weights": self.basis_horizon_weights,
+        }
+
+    def basis_decision_horizon(self, horizon_h: float | None = None) -> tuple[str, float]:
+        """策略实际持有周期对应的预测窗口（1/4/8/12/24h 中最接近者）。"""
+        h = self.horizon_h if horizon_h is None else float(horizon_h)
+        return B.decision_horizon(h) or ("24h", 24.0)
+
+    def _basis_applies(self, mode: str) -> bool:
+        if not self.basis_decision_enabled:
+            return False
+        return mode != "price" or self.basis_price_mode
+
+    @staticmethod
+    def _decision_usd(decision: Any, notional_usd: float | None = None) -> float:
+        if not isinstance(decision, dict) or not decision.get("applied"):
+            return 0.0
+        adj = decision.get("adjusted_expected_pnl_usd")
+        if adj is None:
+            return 0.0
+        try:
+            usd = float(adj)
+            base_n = float(decision.get("notional_usd") or 0.0)
+            n = float(notional_usd or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if base_n > 0 and n > 0 and abs(n - base_n) > 1e-9:
+            return usd * n / base_n
+        return usd
+
+    def candidate_basis_decision(self, opp: Opportunity) -> dict | None:
+        """候选在决策前由引擎挂载的保守基差决策；周期不一致/未挂载返回 None（安全退化）。"""
+        if not self._basis_applies(getattr(opp, "mode", "funding") or "funding"):
+            return None
+        d = getattr(opp, "_basis_decision", None)
+        if not isinstance(d, dict):
+            return None
+        hk, _h = self.basis_decision_horizon()
+        if d.get("horizon_key") != hk:
+            return None
+        return d
+
+    def candidate_basis_pct(self, opp: Opportunity) -> float:
+        """候选保守基差预期收益（% of 单腿名义）；无可用预测/未启用 → 0（退化原模型）。"""
+        d = self.candidate_basis_decision(opp)
+        if d is None:
+            return 0.0
+        base_n = float(d.get("notional_usd") or settings.per_leg_notional_usd() or 0.0)
+        if base_n <= 0:
+            return 0.0
+        return self._decision_usd(d, base_n) / base_n * 100.0
+
+    def candidate_basis_usd(self, opp: Opportunity, notional_usd: float | None = None) -> float:
+        d = self.candidate_basis_decision(opp)
+        if d is None:
+            return 0.0
+        n = float(notional_usd if notional_usd is not None else d.get("notional_usd") or 0.0)
+        return self._decision_usd(d, n)
+
+    def position_basis_usd(self, pos: Position, horizon_h: float | None = None,
+                           notional_usd: float | None = None) -> float:
+        """持仓未来窗口的保守基差预期收益 USD（前瞻变化，不含已发生的历史浮盈）。"""
+        if not self.basis_decision_enabled:
+            return 0.0
+        d = getattr(pos, "last_basis_decision", None)
+        if not isinstance(d, dict):
+            return 0.0
+        hk, _h = self.basis_decision_horizon(horizon_h)
+        if d.get("horizon_key") != hk:
+            return 0.0
+        n = float(pos.notional_usd or 0.0) if notional_usd is None else float(notional_usd)
+        return self._decision_usd(d, n)
 
     def switch_cost_pct(self, pos: Position, cand: Opportunity) -> float:
         # 持有旧仓到 horizon 也要付旧仓平仓费；切换的增量成本 = 新候选的完整开+平成本
@@ -415,15 +545,22 @@ class RotationPolicy:
         return float(getattr(pos, "basis_warn_until", 0.0) or 0.0) > now
 
     def hold_window_usd(self, pos: Position, horizon_h: float | None = None) -> float:
-        """继续持有旧仓到共同未来窗口末的净收益 USD（基差按不变记 0）。"""
+        """继续持有旧仓到共同未来窗口末的预期净收益 USD：
+        未来资金费收益 + 未来基差变化收益（保守） − 未来退出成本。
+        已发生的历史浮盈/浮亏与已支付的开仓手续费属于沉没项，不重复计入。"""
         h = self.horizon_h if horizon_h is None else float(horizon_h)
-        return self.current_funding_hourly_usd(pos) * h
+        notional = float(pos.notional_usd or 0.0)
+        funding = self.current_funding_hourly_usd(pos) * h
+        basis = self.position_basis_usd(pos, h, notional)
+        exit_cost = notional * self.exit_cost_pct(pos) / 100.0
+        return funding + basis - exit_cost
 
     def switch_window_usd(self, pos: Position, cand: Opportunity,
                           horizon_h: float | None = None) -> float:
-        """轮换候选到共同未来窗口末的净收益 USD；无效候选返回 -inf。
+        """轮换候选到共同未来窗口末的预期净收益 USD；无效候选返回 -inf。
 
-        共同窗口内两分支都要在窗口末平旧仓，旧仓平仓成本抵消；候选扣完整开+平成本。
+        资费候选：新仓未来资金费 + 新仓保守基差预测收益 − 新仓开仓成本 − 新仓未来平仓成本。
+        共同窗口内两分支都持有到窗口末并各自扣除退出成本（同窗口同口径，历史成本不重复扣）。
         """
         h = self.horizon_h if horizon_h is None else float(horizon_h)
         notional = float(pos.notional_usd or 0.0)
@@ -440,7 +577,16 @@ class RotationPolicy:
                 net = spread + carry - self.roundtrip_cost_pct(cand)
                 val = net / 100.0 * notional
             return val if math.isfinite(val) else float("-inf")
-        return self.expected_net_pct(cand) / 100.0 * notional
+        same_window = abs(h - self.horizon_h) <= 1e-9
+        basis_pct = self.candidate_basis_pct(cand) if same_window else 0.0
+        if cand.mode == "price":
+            net_pct = (float(cand.price_gap_pct or 0.0) * self.price_spread_haircut
+                       + horizon_yield_pct(cand.gap_8h_pct, h)
+                       - self.roundtrip_cost_pct(cand)
+                       + (basis_pct if self.basis_price_mode else 0.0))
+            return net_pct / 100.0 * notional
+        net_pct = horizon_yield_pct(cand.gap_8h_pct, h) + basis_pct - self.roundtrip_cost_pct(cand)
+        return net_pct / 100.0 * notional
 
     def rotate_advantage_usd(self, pos: Position, cand: Opportunity,
                              hold_usd: float | None = None) -> float:
@@ -472,8 +618,12 @@ class RotationPolicy:
         }
 
     def net_horizon_pct(self, opp: Opportunity) -> float:
-        """持有 horizon_h 的期望净收益（%）：费率差收益 − 往返交易成本；基差按不变记 0。"""
-        return horizon_yield_pct(opp.gap_8h_pct, self.horizon_h) - self.roundtrip_cost_pct(opp)
+        """持有 horizon_h 的风险调整后预期净收益（%）：
+        资费收益 − 往返交易成本（开+平手续费与滑点）+ 保守基差预测收益。
+        基差预测不可用/未启用时该项为 0，安全退化为原资金费收益模型。"""
+        return (horizon_yield_pct(opp.gap_8h_pct, self.horizon_h)
+                - self.roundtrip_cost_pct(opp)
+                + self.candidate_basis_pct(opp))
 
     # ---------------- 价差收敛模型（4h 历史 K 线估计） ----------------
     def price_conv_hours(self, opp: Opportunity) -> float | None:
@@ -525,7 +675,8 @@ class RotationPolicy:
     def expected_net_pct_with_spread(self, opp: Opportunity, live_spread_pct: float) -> float:
         """用实时跨腿价差替换信号价差后，重算净期望（%）。
 
-        价差收敛模式会同步重算 T；资费仓基差按中性不计入期望，结果与价差无关。
+        价差收敛模式会同步重算 T；资费仓的保守基差预测收益来自决策前按可执行基差挂载的
+        决策（不随中间价信号价差改变），预测不可用时该项为 0（退化原模型）。
         """
         probe = copy.copy(opp)
         probe.price_gap_pct = float(live_spread_pct)
@@ -653,9 +804,18 @@ class RotationPolicy:
             if self.expected_net_pct(o) <= 0:
                 continue                            # 持有期内赚不回往返交易成本（基差按中性不计）
             out.append(o)
-        # 价差仓与资费仓统一按年化净收益排序（价差仓负资费已计入；资费仓基差不预扣）
-        out.sort(key=self.annualized_net_pct, reverse=True)
+        # 统一按「持有窗口风险调整后预期净收益」排序：资费仓 = 资金费 + 保守基差预测 − 往返成本（USD 口径同名义可比）；
+        # 价差仓保持按收敛期年化净收益（其净期望已含负资费成本）。不再只看资金费 APR。
+        out.sort(key=self.ranking_score, reverse=True)
         return out
+
+    def ranking_score(self, opp: Opportunity) -> float:
+        """候选排序分：统一持有窗口的风险调整后预期净收益（年化表达，仅用于跨模式可比）。
+
+        资费仓 = 持有 horizon_h 的净收益（资金费 + 保守基差预测 − 往返成本）年化；
+        价差仓 = 收敛期净收益年化（其净期望已含负资费成本）。两者均非单纯资金费 APR。
+        """
+        return self.annualized_net_pct(opp)
 
     def _daily_ok(self, store: StateStore, now: float) -> bool:
         return store.opens_today(now) < self.max_opens_per_day
@@ -1029,6 +1189,10 @@ class RotationPolicy:
                 current_hourly_usd=round(cur_hourly, 6), best_hourly_usd=round(best_hourly, 6),
                 hold_window_h=self.horizon_h, hold_window_usd=round(hold_usd, 6),
                 switch_window_usd=(round(switch_usd, 6) if math.isfinite(switch_usd) else None),
+                hold_basis_usd=round(self.position_basis_usd(pos), 6),
+                switch_basis_usd=round(self.candidate_basis_usd(best, pos.notional_usd), 6),
+                hold_funding_usd=round(cur_hourly * self.horizon_h, 6),
+                hold_exit_cost_usd=round(float(pos.notional_usd or 0.0) * self.exit_cost_pct(pos) / 100.0, 6),
                 **self._adv_fields(adv, pos.notional_usd, min_adv),
             )
             best_desc = (f"更优年化 {best.coin}[价差]：市场净时薪 ${best_hourly:.4f}/h"
@@ -1121,9 +1285,15 @@ class RotationPolicy:
                     period_txt = f"净收益 {self.expected_net_pct(cand):+.3f}% 年化 {self.annualized_net_pct(cand):,.0f}%"
                 else:
                     if cand.mode == "funding":
-                        spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%"
-                                      f"（基差不计入成本，按不变记 0）"
-                                      if cand.price_gap_pct is not None else "")
+                        bd = self.candidate_basis_decision(cand) or {}
+                        if bd.get("available") and bd.get("applied"):
+                            basis_txt = (f"，基差预测 {bd.get('adjusted_expected_pnl_usd'):+.4f} USD"
+                                         f"（原始 {bd.get('raw_expected_pnl_usd')}，可信度 "
+                                         f"{bd.get('credibility')}，权重 {bd.get('credibility_weight')}）")
+                        else:
+                            basis_txt = "（基差预测不可用，按 0 退化原资金费模型）"
+                        spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%{basis_txt}"
+                                      if cand.price_gap_pct is not None else basis_txt)
                     else:
                         spread_txt = (f"，盘口价差 {cand.price_gap_pct:+.3f}%×折算 "
                                       f"{self.price_spread_haircut:g}")

@@ -728,7 +728,8 @@ def scenario_7_insufficient(results: list[bool]) -> None:
                and _approx(exp.get("expected_slippage_usd"), round(n * 0.0008, 6), 1e-9)
                and exp.get("horizon_key") == "24h"
                and exp.get("fields_independent") is True
-               and exp.get("basis_affects_trading_decision") is False)
+               and exp.get("basis_affects_trading_decision") is True
+               and (exp.get("basis_decision") or {}).get("available") is False)
         by = exp.get("by_horizon") or {}
         expect(results, "五期限均保留分量；资金费 1h/4h=0、8h/12h≈n×1%、24h≈n×3%",
                set(by) == {"1h", "4h", "8h", "12h", "24h"}
@@ -751,13 +752,14 @@ def scenario_7_insufficient(results: list[bool]) -> None:
                and eng.basis.store.count(pos.basis_identity) == 1)
         expect(results, "日志：开仓行综合预期基差为 —、净值为 —，并标注样本不足",
                any(_has(x, "样本不足，不输出预测值") for x in logs)
-               and any(_has(x, "综合预期[24h]", "基差 —", "= —（仅展示，不影响开仓）") for x in logs))
+               and any(_has(x, "综合预期[24h]", "基差 —", "= —", "决策用保守基差") for x in logs))
         line = format_basis_line(snap, "24h")
         expect(results, "展示行含历史样本不足与不输出预测值",
                _has(line, "历史样本不足", "样本不足，不输出预测值"))
         bm = eng.status_report().get("basis_model") or {}
-        expect(results, "状态报告：模型启用且声明不影响交易决策",
-               bm.get("enabled") is True and bm.get("affects_trading_decision") is False)
+        expect(results, "状态报告：模型启用且声明已接入交易决策（空历史时按 0 退化）",
+               bm.get("enabled") is True and bm.get("affects_trading_decision") is True
+               and bm.get("decision_enabled") is True and bm.get("decision_horizon") == "24h")
 
 
 # ====================================================================== 场景 8
@@ -1262,7 +1264,7 @@ def scenario_9_three_basis_calibers(results: list[bool]) -> None:
                    - float(pos.entry_expected_fees_usd) - float(pos.entry_expected_slippage_usd))) < 1e-4
                and _approx(pos.entry_expected_horizon_h, 24.0, 1e-9)
                and exp.get("fields_independent") is True
-               and exp.get("basis_affects_trading_decision") is False
+               and exp.get("basis_affects_trading_decision") is True
                and exp.get("horizon_key") == "24h")
         by = exp.get("by_horizon") or {}
         expect(results, "五期限综合预期均为 ok 且有基差/净值",
@@ -1270,22 +1272,23 @@ def scenario_9_three_basis_calibers(results: list[bool]) -> None:
                and all(by[k].get("status") == "ok"
                        and by[k].get("expected_basis_pnl_usd") is not None
                        and by[k].get("expected_net_pnl_usd") is not None
-                       and by[k].get("basis_affects_trading_decision") is False for k in by))
+                       and by[k].get("basis_affects_trading_decision") is True for k in by))
         snap = pos.last_basis_snapshot or {}
-        expect(results, "持仓基差快照：状态在 4 状态内、预测 24h 可用、声明不影响决策",
+        expect(results, "持仓基差快照：状态在 4 状态内、预测 24h 可用、保守预测收益已接入决策",
                pos.last_basis_state in B.BASIS_STATES
                and (snap.get("predictions") or {}).get("24h", {}).get("available") is True
-               and _has(snap.get("note") or "", "不参与开仓")
+               and isinstance(pos.last_basis_decision, dict) and pos.last_basis_decision.get("applied") is True
                and snap.get("state", {}).get("state_affects_trading_decision") is False
                and snap.get("history_key") == B.basis_key(A_IDENT))
         rep = eng.status_report().get("basis_model") or {}
-        expect(results, "状态报告：enabled、affects_trading_decision=False、24h、仓位状态映射",
-               rep.get("enabled") is True and rep.get("affects_trading_decision") is False
+        expect(results, "状态报告：enabled、affects_trading_decision=True、24h、仓位状态/决策映射",
+               rep.get("enabled") is True and rep.get("affects_trading_decision") is True
                and rep.get("expected_horizon") == "24h"
+               and (rep.get("position_decisions") or {}).get(pos.id) == pos.last_basis_decision
                and (rep.get("position_states") or {}).get(pos.id) == pos.last_basis_state)
-        expect(results, "日志：预检/开仓基差模型行、成交基差、仅展示不影响决策/开仓、已建仓",
-               any(_has(x, "基差模型 A", "仅展示，不影响决策") for x in logs)
-               and any(_has(x, "基差模型 开仓 A", "成交基差", "仅展示，不影响开仓") for x in logs)
+        expect(results, "日志：预检/开仓基差模型行、保守决策行、成交基差、已建仓",
+               any(_has(x, "基差决策 A[24h]") for x in logs)
+               and any(_has(x, "基差模型 开仓 A", "成交基差", "决策用保守基差") for x in logs)
                and any(_has(x, "✓ 已建仓 A") for x in logs))
         rows = _read_jsonl(Path(tmp) / "audit" / LEDGER_FILE)
         evs = _read_jsonl(Path(tmp) / "audit" / EVENTS_FILE)
@@ -1314,9 +1317,10 @@ def scenario_9_three_basis_calibers(results: list[bool]) -> None:
                and (open_ev[0].get("data") or {}).get("entry_executable_basis") is not None
                and (open_ev[0].get("data") or {}).get("entry_observation_basis") is not None)
         fc = (fc_ev[0].get("data") or {}).get("forecast") or {}
-        expect(results, "BASIS_FORECAST：预期基差独立字段非空且声明不影响交易决策",
+        expect(results, "BASIS_FORECAST：预期基差独立字段非空且声明已接入交易决策",
                fc.get("expected_basis_pnl_usd") is not None
-               and fc.get("basis_affects_trading_decision") is False)
+               and fc.get("basis_affects_trading_decision") is True
+               and isinstance(fc.get("basis_decision"), dict))
 
 
 # ====================================================================== 场景 10
@@ -1349,6 +1353,8 @@ def scenario_10_decision_invariant(results: list[bool]) -> None:
             cand_a.ts = clock.now()
             cand_b.ts = clock.now()
             pol = eng.policy
+            # 真实流程：决策前先按需挂载候选保守基差决策（run_once 1.75 步），再排序与预检
+            eng._basis_attach_candidates_for_decision([cand_a, cand_b], clock.now())
             pre = [(pol.expected_net_pct(o), pol.annualized_net_pct(o)) for o in (cand_a, cand_b)]
             why = eng._preflight(cand_a, 250.0)
             post = [(pol.expected_net_pct(o), pol.annualized_net_pct(o)) for o in (cand_a, cand_b)]
@@ -1356,9 +1362,14 @@ def scenario_10_decision_invariant(results: list[bool]) -> None:
             pre_ok.append(why == "")
             cand_a._b10 = (cand_a, why)
         expect(results, "三种基差历史下预检均通过", all(pre_ok), str(pre_ok))
-        expect(results, "排序指标（预期净收益率/年化）在预检前后与三种基差历史间完全一致",
-               rank_snap[0] == rank_snap[1] == rank_snap[2]
-               and rank_snap[0][0] == rank_snap[0][1])
+        # 新语义：预检前已挂载决策，排序指标不再受预检影响；且有利历史 > 无历史 > 不利历史
+        fav_pre, non_pre, adv_pre = rank_snap[0][0], rank_snap[2][0], rank_snap[1][0]
+        expect(results, "排序指标：预检前后一致；有利历史提升、不利历史降低候选净收益",
+               rank_snap[0][0] == rank_snap[0][1]
+               and rank_snap[1][0] == rank_snap[1][1]
+               and rank_snap[2][0] == rank_snap[2][1]
+               and fav_pre[0][0] > non_pre[0][0] > adv_pre[0][0],
+               f"fav={fav_pre[0][0]:+.4f} non={non_pre[0][0]:+.4f} adv={adv_pre[0][0]:+.4f}")
 
         # ---------- 预检附加的基差预期仅展示字段：fav / adv / none 三种状态 ----------
         # _preflight 接收的 cand 对象即被附加属性，重新构造以便断言
@@ -1373,9 +1384,9 @@ def scenario_10_decision_invariant(results: list[bool]) -> None:
         c_adv, _ = _pre_cand(adv[0])
         c_non, _ = _pre_cand(non[0])
         ef, ea, en = (c._basis_expected for c in (c_fav, c_adv, c_non))
-        expect(results, "预检综合预期：三种情况均声明字段独立、不影响决策，且保留全部 5 期限",
+        expect(results, "预检综合预期：三种情况均声明字段独立、已接入决策，且保留全部 5 期限",
                all(e.get("fields_independent") is True
-                   and e.get("basis_affects_trading_decision") is False
+                   and e.get("basis_affects_trading_decision") is True
                    and len(c._basis_snapshot.get("predictions") or {}) == 5
                    for c, e in ((c_fav, ef), (c_adv, ea), (c_non, en))))
         expect(results, "预期基差收益：有利历史 +0.12、不利历史 −0.12、空历史 None",
@@ -1412,8 +1423,9 @@ def scenario_10_decision_invariant(results: list[bool]) -> None:
                and _approx(by_a["24h"].get("expected_basis_pnl_usd"), -0.12, 1e-4)
                and by_a["24h"].get("basis_sample_count") == 695
                and by_a["24h"].get("basis_model_credibility") == "high")
-        expect(results, "预检日志声明仅展示不影响决策",
-               any(_has(x, "综合预期[24h]", "仅展示，不影响决策") for x in fav[4])
+        expect(results, "预检日志含保守基差决策行；空历史标注样本不足/退化",
+               any(_has(x, "基差决策 A[24h]", "保守调整") for x in fav[4])
+               and any(_has(x, "基差决策 A[24h]", "退化为原资金费收益模型") for x in non[4])
                and any(_has(x, "样本不足，不输出预测值") for x in non[4]))
 
         # ---------- 自动开仓结果在三种基差历史下完全一致 ----------
@@ -1480,8 +1492,8 @@ def scenario_10_decision_invariant(results: list[bool]) -> None:
                p_non.entry_expected_net_usd is None
                and (p_non.entry_expected_net or {}).get("status") == "basis_prediction_unavailable"
                and p_non.entry_expected_funding_usd is not None)
-        expect(results, "状态报告三种情况均声明基差模型不影响交易决策",
-               all(e[0].status_report()["basis_model"]["affects_trading_decision"] is False
+        expect(results, "状态报告三种情况均声明基差模型已接入交易决策",
+               all(e[0].status_report()["basis_model"]["affects_trading_decision"] is True
                    for e in engines))
 
 
@@ -1771,8 +1783,9 @@ def scenario_12_compat_state_monitor(results: list[bool]) -> None:
                and store.runtime_state == rs.NORMAL
                and _approx(pos.last_price_gap_pct, (1.0 - 1.0006) / 1.0006 * 100.0, 1e-9)
                and _approx(pos.last_basis_pnl_usd, exp_pnl1, 1e-6))
-        expect(results, "盯市日志：基差模型行 + 仅记录不触发平仓/轮换 + 盯市基差浮盈亏",
-               any(_has(x, "基差模型 A", "状态仅记录，不触发平仓/轮换") for x in logs)
+        expect(results, "盯市日志：基差模型行 + 状态仅记录不直接触发 + 基差决策行 + 盯市基差浮盈亏",
+               any(_has(x, "基差模型 A", "状态仅记录不直接触发平仓/轮换") for x in logs)
+               and any(_has(x, "基差决策 A[24h]") for x in logs)
                and any(_has(x, "盯市 A[", "基差浮盈亏(相对入场)") for x in logs))
 
         # 第二刷：累计 320s ≥ 300s 留痕一次；价差反转至 −0.1001%，判 EXTREME_ADVERSE，仍不强平

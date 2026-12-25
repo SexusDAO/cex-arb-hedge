@@ -257,6 +257,29 @@ BASIS_VELOCITY_WINDOW_H = _f("BASIS_VELOCITY_WINDOW_H", 1.0)
 BASIS_EXPECTED_HORIZON_H = _f("BASIS_EXPECTED_HORIZON_H", 24.0)   # 综合预期收益展示所用期限（1/4/8/12/24h 均保留）
 BASIS_HISTORY_DIR = DATA_DIR / "basis_history"
 
+# ---------------- 基差预测收益接入决策（保守模型：可信度折扣 + 有利概率门槛 + 尾部/波动惩罚） ----------------
+# 公式（详见 core/basis.py conservative_basis_expected_pnl）：
+#   raw = 预测的「从当前/入场到未来窗口末」的基差变化收益 USD（正=有利，负=不利）
+#   positive 部分：仅当样本 >= MIN_SAMPLES、可信度分 >= MIN_CRED、有利概率 >= MIN_FAV_PROB 时计入，
+#     计入额 = raw * clip(cred_score^CRED_POWER, CRED_FLOOR, 1) * horizon_weight
+#   negative 部分：全额计入（负向预期不打折，直接降低预期收益）
+#   tail_penalty = TAIL_PENALTY_MULT * adverse_scenario_loss_usd（不利尾部风险惩罚）
+#   vol_penalty  = VOL_PENALTY_COEF * qty_base * (std_pct/100) * reference_price_long（波动率惩罚）
+#   adjusted = positive(或 negative) - tail_penalty - vol_penalty
+# 预测不可用/样本不足/可执行基差不可得 → adjusted 不可用，策略安全退化为原资金费收益模型（基差记 0）。
+BASIS_DECISION_ENABLED = _b("BASIS_DECISION_ENABLED", True)
+BASIS_DECISION_TOP_N = _i("BASIS_DECISION_TOP_N", 10)            # 每轮按预排序最多为前 N 个资费候选按需计算基差预测
+BASIS_DECISION_MIN_SAMPLES = _i("BASIS_DECISION_MIN_SAMPLES", 24)  # 正向加成所需最少历史前瞻样本
+BASIS_DECISION_MIN_CREDIBILITY = _s("BASIS_DECISION_MIN_CREDIBILITY", "medium")  # 正向加成最低可信度档：very_low/low/medium/high
+BASIS_DECISION_CRED_FLOOR = _f("BASIS_DECISION_CRED_FLOOR", 0.35)  # 正向收益可信度权重下限（0~1）
+BASIS_DECISION_CRED_POWER = _f("BASIS_DECISION_CRED_POWER", 1.0)   # 可信度权重指数：weight = cred_score^power
+BASIS_DECISION_MIN_FAV_PROB = _f("BASIS_DECISION_MIN_FAV_PROB", 0.55)  # 有利方向发生概率下限，不足则正向加成=0
+BASIS_DECISION_TAIL_PENALTY_MULT = _f("BASIS_DECISION_TAIL_PENALTY_MULT", 0.5)  # 不利尾部（压力情景损失）惩罚系数
+BASIS_DECISION_VOL_PENALTY_COEF = _f("BASIS_DECISION_VOL_PENALTY_COEF", 0.10)   # 基差波动率（1σ）惩罚系数
+BASIS_DECISION_HORIZON_WEIGHTS = _s("BASIS_DECISION_HORIZON_WEIGHTS", "1h:0.4,4h:0.7,8h:0.85,12h:0.95,24h:1.0")  # 各预测周期可靠度权重（正向加成）
+BASIS_DECISION_BOOK_LIMIT = _i("BASIS_DECISION_BOOK_LIMIT", 20)   # 按需取盘口深度档数（算可执行基差 VWAP）
+BASIS_DECISION_PRICE_MODE = _b("BASIS_DECISION_PRICE_MODE", False)  # [默认关闭] 价差收敛仓是否也叠加基差预测（默认仅资费套利）
+
 
 def per_leg_notional_usd() -> float:
     """每腿目标名义仓位：ORDER_SIZE_USD 显式设置时优先，否则 本金/2 × 杠杆。"""

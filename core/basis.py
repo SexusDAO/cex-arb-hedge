@@ -13,7 +13,9 @@
 注意：BasisPnL 与两腿价格盈亏合计是同一笔钱的两种归因表达；总收益只能用两腿价格
 盈亏计算一次，BasisPnL 仅供独立归因/分析，绝不能再加一次。
 
-这里只做计算与字段输出，不参与候选排序、开仓、轮换、强平或任何交易决策。
+预测/统计与保守预期收益模型（conservative_basis_expected_pnl）供引擎在 policy 决策前按需
+调用，作为资费套利候选排序、开仓、持仓与轮换的收益因子；原始预测值本身仍只做记录/展示/审计。
+所有决策只用保守调整后的 adjusted_expected_pnl_usd，且预测不可用时安全退化为原资金费模型。
 """
 from __future__ import annotations
 
@@ -906,6 +908,175 @@ def expected_net_pnl(
     if extra:
         out.update(extra)
     return out
+
+
+# ------------------------------------------------------------------ 决策用保守预测收益模型
+CREDIBILITY_SCORES = {"very_low": 0.0, "low": 0.25, "medium": 0.50, "high": 0.75}
+HORIZON_WEIGHTS_DEFAULT = {1.0: 0.4, 4.0: 0.7, 8.0: 0.85, 12.0: 0.95, 24.0: 1.0}
+
+
+def parse_horizon_weights(raw: Any) -> dict[float, float]:
+    """解析 "1h:0.4,4h:0.7,..." 形式的周期权重；非法项忽略，缺失周期用默认值。"""
+    out = dict(HORIZON_WEIGHTS_DEFAULT)
+    if isinstance(raw, dict):
+        items = raw.items()
+    else:
+        items = []
+        for part in str(raw or "").split(","):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                items.append((k, v))
+    for k, v in items:
+        try:
+            h = float(str(k).strip().lower().rstrip("h"))
+            w = float(v)
+        except (TypeError, ValueError):
+            continue
+        if h > 0 and math.isfinite(w):
+            out[h] = max(0.0, min(1.0, w))
+    return out
+
+
+def decision_horizon(horizon_h: Any, available_horizons: Sequence[float] = HORIZONS_H
+                     ) -> tuple[str, float] | None:
+    """按策略实际持有周期选择最接近的预测窗口（1/4/8/12/24h）。"""
+    h = _finite(horizon_h)
+    if h is None or h <= 0:
+        return None
+    choices = [float(x) for x in available_horizons if float(x) > 0]
+    if not choices:
+        return None
+    best = min(choices, key=lambda x: (abs(x - h), x))
+    return _horizon_key(best), best
+
+
+def conservative_basis_expected_pnl(
+    prediction: dict[str, Any] | None,
+    *,
+    raw_pnl_usd: Any = None,
+    qty_base: Any = None,
+    reference_price_long: Any = None,
+    std_pct: Any = None,
+    horizon_h: Any = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """把历史基差预测转成「保守、可用于交易决策」的预期基差收益 USD。
+
+    口径说明：
+      - raw_pnl_usd 默认取 prediction["expected_pnl_usd"]，即「相对当前基差的前瞻变化」
+        收益（qty * 预期变化）；调用方若要评估「新开仓相对可执行入场基差」的收益，
+        应显式传入 prediction["expected_pnl_vs_entry_usd"]（其 entry_spread 必须是
+        可执行/成交基差）。绝不可把「相对入场的历史浮盈」当成未来收益重复计入。
+      - 正向收益：需样本数、模型可信度、有利概率全部达标，再乘以可信度折扣与周期权重；
+        数据不足/低可信度/有利概率不足时正向加成记 0（不伪造收益）。
+      - 负向收益：全额计入（不打折），确保不利预测真实降低预期收益与排名。
+      - 尾部风险惩罚：对压力情景损失追加 TAIL_PENALTY_MULT 倍惩罚。
+      - 波动率惩罚：按 30d 基差 1σ 对应的 USD 乘以 VOL_PENALTY_COEF 扣减。
+    预测不可用/无有效 raw → available=False, adjusted_pnl_usd=None（调用方按 0 退化处理）。
+    """
+    cfg = dict(config or {})
+    min_samples = int(cfg.get("min_samples", 24))
+    min_cred_label = str(cfg.get("min_credibility", "medium") or "medium").lower()
+    min_cred_score = float(cfg.get("min_credibility_score",
+                                   CREDIBILITY_SCORES.get(min_cred_label, 0.50)))
+    cred_floor = max(0.0, min(1.0, float(cfg.get("cred_floor", 0.35))))
+    cred_power = max(0.0, float(cfg.get("cred_power", 1.0)))
+    min_fav_prob = max(0.0, min(1.0, float(cfg.get("min_fav_prob", 0.55))))
+    tail_mult = max(0.0, float(cfg.get("tail_penalty_mult", 0.5)))
+    vol_coef = max(0.0, float(cfg.get("vol_penalty_coef", 0.10)))
+    weights = parse_horizon_weights(cfg.get("horizon_weights"))
+
+    base: dict[str, Any] = {
+        "available": False, "applied": False, "reason": "", "fallback": True,
+        "horizon_h": _finite(horizon_h), "horizon_key": (
+            _horizon_key(horizon_h) if _pos(horizon_h) is not None else None),
+        "raw_expected_pnl_usd": None, "adjusted_expected_pnl_usd": None,
+        "positive_part_usd": 0.0, "negative_part_usd": 0.0,
+        "credibility": None, "credibility_score": None, "credibility_weight": 0.0,
+        "favorable_probability": None, "min_fav_prob": min_fav_prob,
+        "horizon_weight": None, "tail_penalty_usd": 0.0, "vol_penalty_usd": 0.0,
+        "sample_count": 0, "min_samples": min_samples,
+        "formula": ("adjusted = positive_or_negative - tail_penalty - vol_penalty; "
+                    "positive = raw * clip(cred_score^power, floor, 1) * horizon_weight "
+                    "(only if samples>=min, cred>=min_cred, fav_prob>=min_fav_prob); "
+                    "negative = raw (full)"),
+    }
+    pred = prediction if isinstance(prediction, dict) else {}
+    if not pred.get("available"):
+        base["reason"] = str(pred.get("reason") or pred.get("status") or "prediction_unavailable")
+        return base
+    raw = _finite(raw_pnl_usd if raw_pnl_usd is not None else pred.get("expected_pnl_usd"))
+    if raw is None:
+        base["reason"] = "missing_expected_pnl"
+        return base
+    samples = int(pred.get("sample_count") or 0)
+    cred_label = str(pred.get("model_credibility") or "very_low").lower()
+    cred_score = _finite(pred.get("model_credibility_score"))
+    if cred_score is None:
+        cred_score = CREDIBILITY_SCORES.get(cred_label, 0.0)
+    fav_prob = _finite(pred.get("favorable_probability"))
+    h = _finite(horizon_h)
+    if h is None:
+        h = _finite(pred.get("horizon_h"))
+    h_weight = weights.get(float(h), HORIZON_WEIGHTS_DEFAULT.get(float(h), 0.5)) if h else 0.5
+    tail_loss = max(0.0, _finite(pred.get("adverse_scenario_loss_usd")) or 0.0)
+    tail_penalty = tail_mult * tail_loss
+    sigma_usd = 0.0
+    sig = _finite(std_pct)
+    q = _pos(qty_base)
+    px = _pos(reference_price_long)
+    if sig is not None and sig > 0 and q is not None and px is not None:
+        sigma_usd = q * (sig / 100.0) * px
+    vol_penalty = vol_coef * sigma_usd
+
+    base.update({
+        "available": True, "reason": "", "fallback": False,
+        "raw_expected_pnl_usd": _round(raw, 6),
+        "credibility": cred_label, "credibility_score": _round(cred_score, 6),
+        "favorable_probability": _round(fav_prob, 6),
+        "horizon_h": h, "horizon_key": _horizon_key(h) if h else None,
+        "horizon_weight": _round(h_weight, 6),
+        "sample_count": samples, "min_samples": min_samples,
+        "min_credibility": min_cred_label, "min_credibility_score": _round(min_cred_score, 6),
+        "tail_penalty_usd": _round(tail_penalty, 6),
+        "vol_penalty_usd": _round(vol_penalty, 6),
+        "basis_sigma_usd": _round(sigma_usd, 6),
+    })
+    if raw < 0:
+        negative = raw
+        positive = 0.0
+        base.update({
+            "applied": True, "negative_part_usd": _round(negative, 6),
+            "positive_part_usd": 0.0,
+            "adjusted_expected_pnl_usd": _round(negative - tail_penalty - vol_penalty, 6),
+            "gate_reason": "negative_full",
+        })
+        return base
+    # 正向收益：逐项门槛检查，任一不满足则正向加成 = 0（仍扣尾部/波动惩罚）
+    gates: list[str] = []
+    if samples < max(1, min_samples):
+        gates.append(f"samples {samples} < {max(1, min_samples)}")
+    if cred_score + 1e-12 < min_cred_score:
+        gates.append(f"credibility {cred_label}({cred_score:.2f}) < {min_cred_label}({min_cred_score:.2f})")
+    if fav_prob is None or fav_prob + 1e-12 < min_fav_prob:
+        gates.append(f"fav_prob {fav_prob if fav_prob is not None else '—'} < {min_fav_prob:g}")
+    if gates:
+        base.update({
+            "applied": True, "positive_part_usd": 0.0, "negative_part_usd": 0.0,
+            "credibility_weight": 0.0,
+            "adjusted_expected_pnl_usd": _round(0.0 - tail_penalty - vol_penalty, 6),
+            "gate_reason": "; ".join(gates), "positive_bonus_blocked": True,
+        })
+        return base
+    weight = min(1.0, max(cred_floor, (max(0.0, cred_score) ** cred_power) * h_weight))
+    positive = raw * weight
+    base.update({
+        "applied": True, "positive_part_usd": _round(positive, 6), "negative_part_usd": 0.0,
+        "credibility_weight": _round(weight, 6),
+        "adjusted_expected_pnl_usd": _round(positive - tail_penalty - vol_penalty, 6),
+        "gate_reason": "positive_discounted",
+    })
+    return base
 
 
 # ------------------------------------------------------------------ 持仓基差状态
