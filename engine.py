@@ -52,8 +52,9 @@ from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_H
                               settlement_guard_until)
 from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_usd,
                          funding_carry_gone, funding_forward_net_pct, funding_hourly_usd,
-                         next_funding_income_usd, oneway_fee_pct,
-                         position_entry_price_gap_pct, price_carry_gone, trade_cost_pct)
+                         horizon_yield_pct, leg_spread_pct, next_funding_income_usd,
+                         oneway_fee_pct, position_entry_price_gap_pct, price_carry_gone,
+                         roundtrip_friction_pct, trade_cost_pct)
 from core.state import Position, StateStore
 from executor.atomic_order import (CLOSE_NAKED, NAKED, NO_QTY, PARTIAL_CLOSED, PARTIAL_FAILED,
                                    PARTIAL_NAKED, PARTIAL_UNCERTAIN, AtomicHedgeExecutor,
@@ -3407,6 +3408,23 @@ class ArbEngine:
                     return (f"{ex} {sym} 盘口价差 {sp:.3f}% > 上限 "
                             f"{settings.MAX_LEG_SPREAD_PCT:g}%（盘口偏薄，拒绝开仓）")
 
+        if settings.MAX_TICK_RATIO_BPS > 0:
+            for ex, sym in quote_legs:
+                bid = float(books[ex][0] or 0.0)
+                if bid <= 0:
+                    continue
+                try:
+                    rules = self.clients[ex].instrument(sym)
+                    tick = float(getattr(rules, "price_tick", 0.0) or 0.0)
+                except Exception as exc:  # noqa: BLE001
+                    self._log(f"  ! {ex} {sym} 合约最小跳动查询异常：{str(exc)[:120]}（跳过 tick 检查）")
+                    tick = 0.0
+                if tick > 0:
+                    ratio_bps = tick / bid * 10000.0
+                    if ratio_bps > settings.MAX_TICK_RATIO_BPS + 1e-9:
+                        return (f"{ex} {sym} 最小价格跳动 {tick:g} 占价格 {ratio_bps:.2f}bps > 上限 "
+                                f"{settings.MAX_TICK_RATIO_BPS:g}bps（粗 tick 结构性摩擦过大，拒绝开仓）")
+
         lx, sx = legs[0][0], legs[1][0]
         basis_order_books: dict[str, Any] = {}
         basis_leg_params: dict[str, tuple[float, float, float]] = {}
@@ -3453,6 +3471,29 @@ class ArbEngine:
             elif live_expected <= 0:
                 return (f"实时净期望 {live_expected:+.4f}% ≤ 0（{self.policy.horizon_h:g}h 资费收益"
                         f"不足以覆盖往返交易成本；基差按中性不计入，拒绝开仓）")
+
+            if mode != "price":
+                if (settings.ENTRY_MAX_NEG_SPREAD_PCT > 0
+                        and live_spread < -settings.ENTRY_MAX_NEG_SPREAD_PCT - 1e-9):
+                    return (f"资费模式实时可执行交叉价差 {live_spread:+.4f}% 低于 "
+                            f"-{settings.ENTRY_MAX_NEG_SPREAD_PCT:g}% 下限（入场负基差过大，拒绝开仓）")
+                if settings.MIN_FUNDING_FRICTION_RATIO > 0:
+                    long_spread = leg_spread_pct(*books[lx])
+                    short_spread = leg_spread_pct(*books[sx])
+                    friction_pct = roundtrip_friction_pct(
+                        lx, sx, self.fee_bps, long_spread, short_spread)
+                    horizon_h = max(float(self.policy.horizon_h or 0.0), 1e-9)
+                    expected_funding_pct = horizon_yield_pct(cand.gap_8h_pct, horizon_h)
+                    need_pct = friction_pct * settings.MIN_FUNDING_FRICTION_RATIO
+                    if expected_funding_pct + 1e-9 < need_pct:
+                        return (f"资费收益不足以覆盖往返硬摩擦：{horizon_h:g}h 预期 "
+                                f"{expected_funding_pct:+.4f}% < 硬摩擦 {friction_pct:.4f}%"
+                                f"（双边 taker 费 + 两腿盘口宽度）× "
+                                f"{settings.MIN_FUNDING_FRICTION_RATIO:g} = {need_pct:.4f}%（拒绝开仓）")
+                    self._log(
+                        f"  摩擦覆盖 {cand.coin}：{horizon_h:g}h 预期资费 "
+                        f"{expected_funding_pct:+.4f}% ≥ 往返硬摩擦 {friction_pct:.4f}% × "
+                        f"{settings.MIN_FUNDING_FRICTION_RATIO:g}（门槛 {need_pct:.4f}%）")
 
             # ---------- 盘口深度 / VWAP 冲击（按整笔目标名义额逐档吃单） ----------
             if settings.ENTRY_DEPTH_CHECK:

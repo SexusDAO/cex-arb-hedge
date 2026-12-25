@@ -291,12 +291,17 @@ reduce-only **市价兜底**补齐，仍有残余 → `CLOSE_NAKED`（引擎随�
      - 交易所时间戳年龄 `now − exchange_ts > MAX_BOOK_AGE_MS + MAX_CROSS_EXCHANGE_SKEW_MS`（默认 3000ms）→ 拒绝（「交易所盘口时间戳过期」）
      - 两腿 `exchange_ts` 时间偏差 `> MAX_CROSS_EXCHANGE_SKEW_MS`（默认 1000ms）→ 拒绝（「两腿盘口时间偏差…数据不同步」）
      - 两项配置任一设 `0` 即关闭对应检查；缺少元数据时跳过（兼容测试桩/不支持时间戳的客户端）
-   - 原有单腿盘口价差 `MAX_LEG_SPREAD_PCT` 检查照旧
+   - 单腿盘口价差 `MAX_LEG_SPREAD_PCT`（默认 0.35%）：超过视为盘口偏薄/断层拒绝开仓
+   - 粗 tick 检查 `MAX_TICK_RATIO_BPS`（默认 10bps）：`price_tick / 买一价 × 10000` 超过上限即拒绝（GALA 形态拦截，正常山寨约 0.5–2bps）；两腿取查到的最小跳动，查询异常跳过该腿
    - **漂移**：信号带 `price_gap_pct` 且 `ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT > 0`（默认 1%）时，
      `|实时价差 − 信号价差|` 超上限 → 拒绝（信号过期/盘口变化）；设为 0 可关闭
    - **实时净期望/保本下限**：策略用实时价差重算 `live_expected`：
      - **资费仓**：基差按「不变」情景记 0、不计入成本，`live_expected` 只由资费收益 − 往返交易成本决定，与价差无关，
-       不设价差保本下限，仅要求 `live_expected > 0`；预检日志列出基差三情景（不变 $0 / 收敛至0盈亏 / 顺向盈亏）
+       不设价差保本下限，仅要求 `live_expected > 0`；预检日志列出基差三情景（不变 $0 / 收敛至0盈亏 / 顺向盈亏）。
+       另加两道资费模式专属门（均可用 `0` 关闭）：
+       - **负价差下限** `ENTRY_MAX_NEG_SPREAD_PCT`（默认 0.15%）：实时可执行交叉价差 `< -0.15%` 拒绝开仓
+       - **摩擦覆盖** `MIN_FUNDING_FRICTION_RATIO`（默认 1.3）：`horizon_yield_pct(gap_8h, ROTATE_HORIZON_H)` ≥
+         `roundtrip_friction_pct`（4 笔 taker + 两腿盘口宽度）× 1.3 才允许开仓；否则拒绝并打印预期/硬摩擦/门槛
      - **价差仓**：按 haircut 折算并用实时价差重算收敛期与净期望，要求 `live_spread > 0` 且
        `live_spread > min_spread + 1e-9`、`live_expected > 0`，否则拒绝
 4. **盘口深度 / VWAP 冲击**（`ENTRY_DEPTH_CHECK=true` 默认开启）：分别查两腿前 `ENTRY_DEPTH_LIMIT`（默认 20）档，
@@ -416,6 +421,17 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 - Gate→Binance 提现测试：Gate 候选链 `POLYGON=True, ARBITRUM=True`（均 enabled）→ 选择 Polygon；Gate 合约→现货 48.59U（`transferId 2002292179119`）；提交 API 提现 48.59U（地址 0x3b71…，手续费估算 0.05）被 Gate 明确拒绝：`HTTP 400 INVALID_PARAM_VALUE: Error: please try again after 24 hours.`（Gate 账户级 24 小时提现限制，与链无关；已保存地址 `verified=1`，最近提现记录仅 02:08 人工提现 w106660628）。脚本按预设回滚 Gate 现货→合约 48.59U（`transferId 2002286103455` 成功），Gate 合约可用恢复 48.59495672，无在途提现；未换链重试。当前资金留在 Gate 合约，等待 24h 限制解除后可用 API 提现，或人工提现 48.59U 到币安（Polygon fee 约 0.05）。
 - 全量回归：18 个离线自检脚本全部通过（含新增 `test_transfer_fallback.py` 36/36、`test_transfers.py` 65/65）。
 
+### 微观结构与摩擦覆盖入场门（GALA 磨损复盘后的落地，2026-12-26）
+- **实盘磨损复盘**：Round3（Bybit/OKX）+ Round4（Bybit/Gate）两轮 250U/腿 6x GALA 合计磨损 2.2393U = 手续费 1.0502U（47%）+ 价差/tick 1.1892U（53%）。Round4 的 1.3691U 与公式 `250U × [2×(5.5+5.0)bps + 0.1125% + 0.225%] = 1.369U` 完全吻合；Round3 的 0.345U 为开平间隔内不利漂移。现有开仓（`ScaledHedgeExecutor` 分批 IOC 限价）与平仓（`close_position(prefer_limit=True)`）都是限价立即吃单（本质 taker），成交价=或优于限价，**不是挂单方式导致滑点**；磨损来自 4 笔 taker 费 + 粗 tick/盘口宽度。
+- **落地位置**：`signals/listener.py` 只有聚合信号、没有盘口与 tick，因此四道门都放在 `engine._preflight`（开仓前最后一道、有实时 `books` 与 `instrument()`）：
+  1. `MAX_LEG_SPREAD_PCT` 默认 2.0 → **0.35%**（单腿买一卖一价差上限；样本 BTW/INIT/PLAY <0.1%，不误杀正常山寨）
+  2. `MAX_TICK_RATIO_BPS` 默认 **10bps**：`price_tick / 买一价 × 10000` 超限拒绝。标定：Binance 永续 24h 成交额 >$5M 的 207 个标的中仅 4 个 >10bps（TOSHIUSDT 14.5、GPROUSDT 14.0、GALAUSDT 11.2、ATOMUSDT 10.5），只拦约 2%；GALA 实测 1e-6/0.000889=11.25bps 被拦，BTW 1.1bps / INIT 0.56bps / PLAY 1.16bps 放行
+  3. `ENTRY_MAX_NEG_SPREAD_PCT` 默认 **0.15%**：资费模式实时可执行交叉价差低于 −0.15% 拒绝（比提案 0.08% 宽松，避免拦掉正常小幅负价差机会）
+  4. `MIN_FUNDING_FRICTION_RATIO` 默认 **1.3**：`horizon_yield_pct(gap_8h, ROTATE_HORIZON_H=24h)` ≥ `roundtrip_friction_pct`（4 笔 taker + 两腿盘口宽度）× 1.3 才开仓；采用与决策一致的 24h 持有期口径（不照搬提案固定 8h），高资费山寨（如 24h 预期 1.2%）不会被误杀；`policy.py` 新增 `leg_spread_pct` / `roundtrip_friction_pct`
+  - 四道门均以 `0` 关闭；第 3/4 道只作用于 funding 模式，price 模式保留现有「实时价差 > 0 且 > 保本下限」逻辑；第 1/2 道对所有模式生效
+- **方案对照**：优化四（运行期孤立持仓对账 `runtime_reconcile`→`EXTERNAL_POSITION_TAMPERED`/HALTED + `MIN_HOLD_MIN` 最短持有、资费衰减等待结算）仓库中已实现，未重复加；优化三（Maker-Taker 混合对冲，P2）**暂缓**：需 post-only 挂单/成交事件轮询/单腿裸露回补，改动面与实盘风险大，先保持现有两腿 IOC 限价双 taker 的确定性执行。
+- 新增离线自检 `test_microstructure_filters.py` 19/19 通过（含 Round4 数字对账、GALA 拦截、正常山寨放行与开仓、三道开关置 0 放行、门槛比例边界）。
+
 ### 资费套利入场时点（混合结算周期放宽 + 4h/8h 最后 1 小时）
 - **混合周期提前入场**：A 腿 1h 周期、B 腿 4h/8h 周期时，不再强制两腿都等到最后 1 小时；只要
   **1h 短周期腿是收款腿**（多腿 `rate_8h < 0` 或空腿 `rate_8h > 0`）即可放行，即使 B 腿尚未到结算窗口、
@@ -519,7 +535,10 @@ COOLDOWN_MIN=30            # 平仓后同币冷却分钟
 OPEN_FAIL_COOLDOWN_MIN=5   # 开仓失败冷却分钟
 MAX_OPENS_PER_DAY=12       # 单日开仓上限
 SLIPPAGE_BPS=2             # 成本估算单腿滑点
-MAX_LEG_SPREAD_PCT=2.0     # 单腿盘口价差上限（%），超过拒开；0=不限
+MAX_LEG_SPREAD_PCT=0.35    # 单腿盘口价差上限（%），超过拒开；0=不限
+MAX_TICK_RATIO_BPS=10.0    # 最小价格跳动/买一价上限（bps），粗 tick 拒开；0=不限
+ENTRY_MAX_NEG_SPREAD_PCT=0.15  # 资费模式实时可执行交叉价差最大负值（%），超过拒开；0=不限
+MIN_FUNDING_FRICTION_RATIO=1.3  # 持有期预期资费 ≥ 往返硬摩擦×倍数才开仓；0=不限
 MAX_BOOK_AGE_MS=2000       # 盘口数据最大年龄（ms，本地接收/交易所时间戳），过期拒开；0=关闭
 MAX_CROSS_EXCHANGE_SKEW_MS=1000  # 两腿盘口交易所时间戳最大偏差（ms），超限视为不同步拒开；0=关闭
 ORDER_TIMEOUT_S=5          # 下单 POST 短超时（秒）

@@ -103,7 +103,10 @@ LEG_TIMEOUT_S = _f("LEG_TIMEOUT_S", 5.0)
 UNWIND_DEADLINE_S = _f("UNWIND_DEADLINE_S", 1.0)     # 单腿保护网目标时限
 UNWIND_HARD_LIMIT_S = _f("UNWIND_HARD_LIMIT_S", 3.0)  # 兜底上限，超时告警
 MAX_SLIPPAGE_BPS = _f("MAX_SLIPPAGE_BPS", 30.0)
-MAX_LEG_SPREAD_PCT = _f("MAX_LEG_SPREAD_PCT", 2.0)   # 单腿盘口买一卖一价差上限（%），超过视为薄盘口拒绝开仓；0=不限制
+MAX_LEG_SPREAD_PCT = _f("MAX_LEG_SPREAD_PCT", 0.35)  # 单腿盘口买一卖一价差上限（%），超过视为薄盘口/断层拒绝开仓；0=不限制
+MAX_TICK_RATIO_BPS = _f("MAX_TICK_RATIO_BPS", 10.0)  # 最小价格跳动/买一价上限（bps），拦截 GALA 这类粗 tick 结构性摩擦；0=不限制
+ENTRY_MAX_NEG_SPREAD_PCT = _f("ENTRY_MAX_NEG_SPREAD_PCT", 0.15)  # 资费模式实时可执行交叉价差允许的最大负值（%），超过拒绝；0=不限制
+MIN_FUNDING_FRICTION_RATIO = _f("MIN_FUNDING_FRICTION_RATIO", 1.3)  # 持有期预期资费 ≥ 往返硬摩擦×此倍数才允许开仓；0=不限制
 MAX_BOOK_AGE_MS = _f("MAX_BOOK_AGE_MS", 2000.0)      # 盘口数据最大年龄（ms，接收时间/交易所时间戳），过期拒开；0=关闭
 MAX_CROSS_EXCHANGE_SKEW_MS = _f("MAX_CROSS_EXCHANGE_SKEW_MS", 1000.0)  # 两腿盘口交易所时间戳最大偏差（ms），超限视为不同步拒开；0=关闭
 # 开仓前实时复验（fail-closed）：盘口取不到/信号价差漂移/实时净期望<=0 一律拒绝开仓

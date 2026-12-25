@@ -80,6 +80,23 @@ def roundtrip_cost_pct(opp: Opportunity, fee_bps: dict[str, float], slippage_bps
             + trade_cost_pct(opp.long.exchange, opp.short.exchange, fee_bps, slippage_bps))
 
 
+def leg_spread_pct(bid: float, ask: float) -> float:
+    """单腿盘口买一卖一价差（% of mid）；数据无效返回 0。"""
+    bid = float(bid or 0.0)
+    ask = float(ask or 0.0)
+    mid = (bid + ask) / 2.0
+    if bid <= 0 or ask <= 0 or ask < bid or mid <= 0:
+        return 0.0
+    return (ask - bid) / mid * 100.0
+
+
+def roundtrip_friction_pct(long_ex: str, short_ex: str, fee_bps: dict[str, float],
+                           long_spread_pct: float = 0.0, short_spread_pct: float = 0.0) -> float:
+    """往返硬摩擦 %：双边开平 4 笔 taker 费 + 两腿盘口宽度（两腿各一笔 taker 已按宽度成交）。"""
+    fees = 2.0 * oneway_fee_pct(long_ex, short_ex, fee_bps)
+    return fees + max(0.0, float(long_spread_pct or 0.0)) + max(0.0, float(short_spread_pct or 0.0))
+
+
 def basis_pnl_pct(entry_gap_pct: float, current_gap_pct: float) -> float:
     """未实现/已实现基差盈亏 %（相对单腿名义）：入场价差 − 当前价差，正=朝有利方向。"""
     return float(entry_gap_pct) - float(current_gap_pct)

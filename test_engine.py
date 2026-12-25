@@ -1353,7 +1353,9 @@ def scenario_basis_neutral_funding(results: list[bool]) -> None:
            and abs(basis_pnl_usd(-1.5, -2.0, 250.0) - 1.25) < 1e-9,
            f"scen={scen}")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    # 关闭负价差上限，单独验证「资费仓基差不计入交易成本」口径；上限由 test_microstructure_filters 覆盖
+    with settings_override(ENTRY_MAX_NEG_SPREAD_PCT=0.0, MIN_FUNDING_FRICTION_RATIO=0.0), \
+            tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
         clients["binance"].set_price(1.0, symbol="DUSDT")
