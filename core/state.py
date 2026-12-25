@@ -76,6 +76,7 @@ class Position:
     funding_est_usd: float = 0.0
     funding_accrued_until: float = 0.0
     low_apr_streak: int = 0
+    funding_flip_streak: int = 0   # 连续资费翻转为亏损(gap≤0)的刷新轮数；默认 1 轮即直接找机会平仓/轮换
     # 强平预防 / 分级减仓 / 补保证金 / 恢复
     orig_qty_base: float = 0.0
     orig_notional_usd: float = 0.0
@@ -93,6 +94,26 @@ class Position:
     cashflow_settlements: list[dict[str, Any]] = field(default_factory=list)
     entry_expected_net_pct: float | None = None
     entry_conv_note: str = ""
+    # 基差收益模型（第一阶段仅记录/展示/审计，不参与任何交易决策）；全部带默认值兼容旧仓位
+    basis_identity: dict[str, Any] = field(default_factory=dict)
+    entry_observation_basis: dict[str, Any] = field(default_factory=dict)
+    entry_executable_basis: dict[str, Any] = field(default_factory=dict)
+    entry_fill_basis: dict[str, Any] = field(default_factory=dict)
+    entry_basis_pct: float | None = None
+    entry_basis_spread: float | None = None
+    basis_arrival_refs: dict[str, Any] = field(default_factory=dict)
+    last_observation_basis: dict[str, Any] = field(default_factory=dict)
+    last_executable_basis: dict[str, Any] = field(default_factory=dict)
+    last_basis_snapshot: dict[str, Any] = field(default_factory=dict)
+    last_basis_state: str = ""
+    last_basis_update_ts: float = 0.0
+    entry_expected_basis_usd: float | None = None
+    entry_expected_funding_usd: float | None = None
+    entry_expected_fees_usd: float | None = None
+    entry_expected_slippage_usd: float | None = None
+    entry_expected_net_usd: float | None = None
+    entry_expected_horizon_h: float = 24.0
+    entry_expected_net: dict[str, Any] = field(default_factory=dict)
 
     @property
     def pairs(self) -> frozenset[str]:

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import sys
 import time
 import uuid
@@ -25,8 +26,11 @@ from pathlib import Path
 
 from config import settings
 from config.console import ensure_utf8_stdout
+from core import basis as B
 from core import runtime_state as rs
 from core.alerts import AlertManager
+from core.basis_history import (BasisHistoryProvider, BasisHistoryService, BasisHistoryStore,
+                                format_basis_line)
 from core.cashflow import (format_cashflow_line, record_settlement, simulate_candidate_cashflow,
                            simulate_position_cashflow, summarize_settlements)
 from core.data_quality import (check_contract_specs, check_feed_status, check_funding_freshness,
@@ -116,6 +120,8 @@ class ArbEngine:
         price_conv_top_n: int | None = None,
         ledger: AuditLedger | None = None,
         funding_history: FundingHistoryProvider | None = None,
+        basis_service: BasisHistoryService | None = None,
+        heartbeat_path: str | Path | None = None,
     ) -> None:
         self.listener = listener
         self.executor = executor
@@ -147,10 +153,28 @@ class ArbEngine:
         # 独立审计账本（默认不启用，避免测试/临时实例写盘；main 显式注入开启）
         self.ledger = ledger
         self.funding_history = funding_history
+        # 基差收益模型（第一阶段仅记录/展示/审计；默认离线安全：内存存储、不联网、不回填）
+        self.basis = basis_service if basis_service is not None else BasisHistoryService(
+            store=BasisHistoryStore(None), provider=None,
+            enabled=bool(getattr(settings, "BASIS_MODEL_ENABLED", True)), backfill_enabled=False,
+        )
+        self._basis_audit_sig: dict[str, str] = {}
         self._run_id = ""
         self._run_seq = 0
         self._spike_log: dict[str, tuple[str, float]] = {}
         self._cashflow_sig: dict[str, str] = {}
+        # 工作流维护：心跳文件 / 维护模式 / 有限轮次结束后自动转维护
+        self.heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
+        self.maintain_only = False
+        self.exit_after_iterations = False
+        self._hb_started_wall = 0.0
+        self._hb_cycle = 0
+        self._hb_last_cycle_ts = 0.0
+        self._hb_last_guard_ts = 0.0
+        self._hb_errors = 0
+        self._hb_last_error = ""
+        self._hb_last_error_ts = 0.0
+        self._stop_position_warned = False
 
     # ------------------------------------------------------------------ 日志
     def _log(self, msg: str = "") -> None:
@@ -185,6 +209,145 @@ class ArbEngine:
         except Exception:  # noqa: BLE001
             return False
 
+    # ------------------------------------------------------------------ 心跳 / 仓位维护
+    def _heartbeat_write(self, *, running: bool = True, mode: str = "cycle",
+                         exit_reason: str = "") -> None:
+        """原子写心跳文件（不阻塞交易；任何异常吞掉）。"""
+        path = self.heartbeat_path
+        if path is None:
+            return
+        pos_list = [{
+            "id": p.id, "coin": p.coin, "status": p.status,
+            "long_exchange": p.long_exchange, "short_exchange": p.short_exchange,
+            "short_symbol": p.short_symbol, "mode": p.mode,
+        } for p in self.store.positions]
+        now_wall = time.time()
+        payload = {
+            "pid": os.getpid(),
+            "running": bool(running),
+            "started_wall_ts": self._hb_started_wall or now_wall,
+            "wall_ts": now_wall,
+            "ts": self._now(),
+            "mode": mode,
+            "cycle": self._hb_cycle,
+            "exit_reason": exit_reason,
+            "state": self._runtime_state(),
+            "halted": bool(self.store.halted),
+            "maintain_only": bool(self.maintain_only),
+            "open_positions": len(pos_list),
+            "positions": pos_list,
+            "last_cycle_ts": self._hb_last_cycle_ts,
+            "last_guard_ts": self._hb_last_guard_ts,
+            "consecutive_errors": self._hb_errors,
+            "last_error": self._hb_last_error,
+            "last_error_ts": self._hb_last_error_ts,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _read_json_dict(path: Path | None) -> dict | None:
+        if path is None:
+            return None
+        try:
+            if not path.exists():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def heartbeat_report(self) -> dict:
+        """读取心跳并与当前账本持仓对照，给出是否失维护的诊断。"""
+        stale_s = max(1.0, float(getattr(settings, "HEARTBEAT_STALE_S", 60.0)))
+        data = self._read_json_dict(self.heartbeat_path)
+        cur_pos = len([p for p in self.store.positions if p.status == "OPEN"])
+        path_txt = str(self.heartbeat_path) if self.heartbeat_path else ""
+        if data is None:
+            warn = ""
+            if cur_pos > 0:
+                warn = (f"仍有 {cur_pos} 个持仓，但未发现引擎心跳文件（{path_txt or '未配置'}）："
+                        f"持仓可能未被巡检维护，请启动引擎常驻运行")
+            return {
+                "path": path_txt, "exists": False, "running": False, "stale": True,
+                "age_s": None, "stale_after_s": stale_s, "open_positions": cur_pos,
+                "warning": warn,
+            }
+        wall_ts = float(data.get("wall_ts") or 0.0)
+        age = max(0.0, time.time() - wall_ts) if wall_ts > 0 else None
+        running = bool(data.get("running"))
+        stale = (not running) or (age is None) or (age > stale_s)
+        hb_pos = int(data.get("open_positions") or 0)
+        warn = ""
+        if cur_pos > 0 and stale:
+            state_txt = ("上次引擎进程已退出" if not running
+                         else f"心跳已停止 {age:.0f}s（阈值 {stale_s:g}s）")
+            warn = (f"仍有 {cur_pos} 个持仓，但{state_txt}：持仓可能未被巡检维护，"
+                    f"请尽快启动引擎（python engine.py 或 --maintain-only）")
+        elif cur_pos > 0 and hb_pos != cur_pos:
+            warn = f"心跳记录持仓 {hb_pos} 与账本持仓 {cur_pos} 不一致"
+        return {
+            "path": path_txt, "exists": True, "running": running, "stale": bool(stale),
+            "age_s": (round(age, 3) if age is not None else None),
+            "stale_after_s": stale_s, "mode": data.get("mode", ""),
+            "ts": data.get("ts"), "wall_ts": data.get("wall_ts"),
+            "pid": data.get("pid"), "cycle": data.get("cycle"),
+            "open_positions": hb_pos, "state": data.get("state"),
+            "halted": bool(data.get("halted")),
+            "maintain_only": bool(data.get("maintain_only")),
+            "last_cycle_ts": data.get("last_cycle_ts"),
+            "last_guard_ts": data.get("last_guard_ts"),
+            "consecutive_errors": data.get("consecutive_errors"),
+            "last_error": data.get("last_error", ""),
+            "exit_reason": data.get("exit_reason", ""),
+            "warning": warn,
+        }
+
+    def check_stale_maintenance_on_start(self) -> str:
+        """启动时若仍有持仓但上次引擎心跳缺失/过期/已退出，显著告警并审计。"""
+        if not self.store.positions or self.store.halted:
+            return ""
+        rep = self.heartbeat_report()
+        if rep.get("exists") is False:
+            msg = (f"⚠ 启动检查：账本仍有 {len(self.store.positions)} 个持仓，但未发现上次引擎心跳文件"
+                   f"（{rep.get('path')}）→ 持仓可能在上次进程退出后一直未被巡检维护；"
+                   f"本次启动将立即恢复 5s 巡检维护")
+        elif rep.get("stale"):
+            age = rep.get("age_s")
+            age_txt = "未知" if age is None else f"{age:.0f}s"
+            state_txt = ("上次进程已退出" if not rep.get("running")
+                         else f"心跳已停止 {age_txt}（阈值 {rep.get('stale_after_s', 0):g}s）")
+            msg = (f"⚠ 启动检查：账本仍有 {len(self.store.positions)} 个持仓，但{state_txt}"
+                   f" → 持仓可能未被巡检维护；本次启动将立即恢复 5s 巡检维护")
+        else:
+            return ""
+        self._log(msg)
+        self._audit_event("STALE_MAINTENANCE_ON_START", {
+            "heartbeat": rep,
+            "positions": [{"id": p.id, "coin": p.coin} for p in self.store.positions],
+        })
+        self._notify(msg, key="stale-maintenance", level="WARN", force=True)
+        return msg
+
+    def _report_stop_with_positions(self, reason: str) -> None:
+        """进程退出时仍有持仓且未停机：显著告警/审计（幂等，避免重复）。"""
+        if self._stop_position_warned or not self.store.positions or self.store.halted:
+            return
+        self._stop_position_warned = True
+        coins = ", ".join(p.coin for p in self.store.positions)
+        msg = (f"! 引擎退出时仍有 {len(self.store.positions)} 个持仓未被维护：{coins}；"
+               f"5s 巡检/离场策略已停止，请常驻运行 python engine.py 或 --maintain-only 保持维护")
+        self._log(msg)
+        self._audit_event("ENGINE_STOP_WITH_POSITIONS", {
+            "reason": str(reason or ""),
+            "positions": [{"id": p.id, "coin": p.coin} for p in self.store.positions],
+        })
+        self._notify(msg, key="stop-with-positions", level="CRITICAL", force=True)
 
     # ------------------------------------------------------------------ 审计 / 状态机
     def _begin_run(self, now: float) -> str:
@@ -216,6 +379,539 @@ class ArbEngine:
                              event_id=event_id, ts=self._now())
         except Exception:  # noqa: BLE001
             pass
+
+    # ------------------------------------------------------------------ 基差收益模型辅助（仅分析/记录，不参与决策）
+    @staticmethod
+    def _basis_horizon_key(h: float) -> str:
+        return f"{float(h):g}h"
+
+    @classmethod
+    def _basis_expected_horizon(cls) -> tuple[str, float]:
+        try:
+            want = float(getattr(settings, "BASIS_EXPECTED_HORIZON_H", 24.0))
+        except Exception:  # noqa: BLE001
+            want = 24.0
+        for h in B.HORIZONS_H:
+            if abs(float(h) - want) < 1e-9:
+                return cls._basis_horizon_key(h), float(h)
+        return "24h", 24.0
+
+    def _basis_leg_mult(self, ex: str, leg) -> tuple[float, float]:
+        """返回 (价格乘数, 张→币数量乘数)，口径与开仓预检/分批执行器一致。"""
+        pm = float(getattr(leg, "mult", 1.0) or 1.0)
+        if pm <= 0:
+            pm = 1.0
+        qm = pm
+        client = self.clients.get(str(ex).lower())
+        if client is not None and getattr(client, "live", False):
+            try:
+                client.instrument(leg.symbol)
+                qm = float(client.contract_mult(leg.symbol) or 1.0)
+            except Exception:  # noqa: BLE001
+                qm = 1.0
+        return pm, (qm if qm > 0 else 1.0)
+
+    @staticmethod
+    def _basis_compact_pred(p: dict | None) -> dict:
+        if not isinstance(p, dict):
+            return {}
+        keep = (
+            "available", "status", "reason", "horizon_h", "horizon_key",
+            "expected_change_pct", "expected_spread_change", "expected_pnl_usd",
+            "median_change_pct", "median_spread_change", "median_pnl_usd",
+            "favorable_probability", "adverse_probability", "neutral_probability",
+            "adverse_scenario_loss_usd", "sample_count", "historical_samples",
+            "conditional_sample_count", "similar_state_used", "similar_state_insufficient",
+            "model_credibility", "model_credibility_score", "model_credibility_note",
+            "current_basis_pct", "current_spread", "reference_price_long", "qty_base",
+            "entry_spread", "expected_exit_spread", "expected_pnl_vs_entry_usd",
+            "median_pnl_vs_entry_usd", "adverse_scenario_loss_vs_entry_usd",
+            "scenarios",
+        )
+        out = {k: p.get(k) for k in keep if k in p}
+        model = p.get("model") or {}
+        out["lookahead_free"] = model.get("lookahead_free")
+        out["last_outcome_ts"] = model.get("last_outcome_ts")
+        out["method"] = model.get("method")
+        return out
+
+    @classmethod
+    def _basis_compact_snapshot(cls, snap: dict | None) -> dict:
+        if not isinstance(snap, dict):
+            return {}
+        preds = snap.get("predictions") or {}
+        return {
+            "as_of": snap.get("as_of"),
+            "status": snap.get("status"),
+            "identity": snap.get("identity") or {},
+            "history_key": snap.get("history_key") or "",
+            "history": snap.get("history") or {},
+            "current": snap.get("current") or {},
+            "stats": snap.get("stats") or {},
+            "state": snap.get("state") or {},
+            "basis_state": snap.get("basis_state") or "",
+            "insufficient": bool(snap.get("insufficient")),
+            "predictions": {k: cls._basis_compact_pred(v) for k, v in preds.items()},
+            "note": snap.get("note") or "",
+        }
+
+    def _basis_expected_payload(self, snapshot: dict | None, funding_forecast: dict | None, *,
+                                notional: float, long_exchange: str, short_exchange: str) -> dict:
+        """ExpectedNetPnL = ExpectedFundingPnL + ExpectedBasisPnL - ExpectedFees - ExpectedSlippage。
+
+        各分量独立保存；预测不可用（样本不足）时基差与综合净收益均为 None，不伪造 0。
+        """
+        sel_key, sel_h = self._basis_expected_horizon()
+        try:
+            preds = (snapshot or {}).get("predictions") or {}
+            fh = (funding_forecast or {}).get("horizons") or {}
+            n = float(notional or 0.0)
+            oneway = float(oneway_fee_pct(long_exchange, short_exchange, self.fee_bps))
+            fee_usd = n * oneway / 100.0 * 2.0
+            slip_bps = float(self.policy.slippage_bps)
+            slippage_usd = 4.0 * n * slip_bps / 1e4
+            by: dict[str, dict] = {}
+            for hval in B.HORIZONS_H:
+                hk = self._basis_horizon_key(hval)
+                p = preds.get(hk) if isinstance(preds.get(hk), dict) else {}
+                fund = (fh.get(hk) or {}).get("net_usd") if isinstance(fh.get(hk), dict) else None
+                basis_usd = None
+                if p.get("available"):
+                    basis_usd = p.get("expected_pnl_vs_entry_usd")
+                    if basis_usd is None:
+                        basis_usd = p.get("expected_pnl_usd")
+                extra = {
+                    "horizon_key": hk,
+                    "basis_prediction_status": p.get("status") or ("ok" if p.get("available") else "unavailable"),
+                    "basis_model_credibility": p.get("model_credibility"),
+                    "basis_sample_count": p.get("sample_count"),
+                    "basis_conditional_sample_count": p.get("conditional_sample_count"),
+                    "basis_expected_pnl_vs_entry_usd": p.get("expected_pnl_vs_entry_usd"),
+                    "basis_median_pnl_usd": p.get("median_pnl_usd"),
+                    "basis_adverse_scenario_loss_usd": p.get("adverse_scenario_loss_usd"),
+                    "fee_bps_used": round(oneway, 6),
+                    "slippage_bps_used": slip_bps,
+                    "funding_source": "cashflow_simulation_same_formula",
+                    "basis_affects_trading_decision": False,
+                }
+                by[hk] = B.expected_net_pnl(
+                    expected_funding_pnl_usd=fund, expected_basis_pnl_usd=basis_usd,
+                    expected_fees_usd=fee_usd, expected_slippage_usd=slippage_usd,
+                    horizon_h=float(hval), extra=extra,
+                )
+            sel = dict(by.get(sel_key) or by.get("24h") or {})
+            sel["horizon_key"] = sel_key
+            sel["horizon_h"] = sel_h
+            sel["by_horizon"] = by
+            sel["basis_affects_trading_decision"] = False
+            sel["note"] = ("仅展示/记录/审计；预期基差收益独立于资金费；"
+                           "不参与候选排序、开仓、轮换或强平")
+            return sel
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "expected_net_pnl_usd": None, "expected_funding_pnl_usd": None,
+                "expected_basis_pnl_usd": None, "expected_fees_usd": None,
+                "expected_slippage_usd": None, "horizon_key": sel_key, "horizon_h": sel_h,
+                "status": "error", "error": str(exc)[:200],
+                "basis_affects_trading_decision": False,
+                "formula": "ExpectedNetPnL = ExpectedFundingPnL + ExpectedBasisPnL - ExpectedFees - ExpectedSlippage",
+            }
+
+    @staticmethod
+    def _basis_arrival_refs_from_books(*, lx: str, sx: str, long_symbol: str, short_symbol: str,
+                                       books: dict, pm_l: float, pm_s: float,
+                                       now: float, source: str = "preflight_bbo") -> dict:
+        out = {
+            "ts": round(float(now), 3), "source": source, "valid": False,
+            "long": {"exchange": lx, "symbol": long_symbol, "price_mult": pm_l, "bid": None, "ask": None},
+            "short": {"exchange": sx, "symbol": short_symbol, "price_mult": pm_s, "bid": None, "ask": None},
+        }
+        try:
+            if lx in books:
+                bid, ask = books[lx]
+                out["long"]["bid"], out["long"]["ask"] = float(bid), float(ask)
+            if sx in books:
+                bid, ask = books[sx]
+                out["short"]["bid"], out["short"]["ask"] = float(bid), float(ask)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            out["valid"] = bool(
+                out["long"]["bid"] > 0 and out["long"]["ask"] > 0
+                and out["short"]["bid"] > 0 and out["short"]["ask"] > 0
+            )
+        except Exception:  # noqa: BLE001
+            out["valid"] = False
+        return out
+
+    @staticmethod
+    def _basis_ref_prices(refs: dict | None) -> tuple[float, float, float, float] | None:
+        if not isinstance(refs, dict) or not refs.get("valid"):
+            return None
+        try:
+            lb = float(refs["long"]["bid"])
+            la = float(refs["long"]["ask"])
+            sb = float(refs["short"]["bid"])
+            sa = float(refs["short"]["ask"])
+        except Exception:  # noqa: BLE001
+            return None
+        if lb <= 0 or la <= 0 or sb <= 0 or sa <= 0:
+            return None
+        return lb, la, sb, sa
+
+    @classmethod
+    def _basis_slippage_attribution(
+        cls, pos: Position, *,
+        entry_price_long: float, entry_price_short: float,
+        qty_long_base: float, qty_short_base: float,
+        exit_price_long: float | None = None, exit_price_short: float | None = None,
+        exit_arrival_refs: dict | None = None,
+        notional_usd: float | None = None,
+    ) -> dict:
+        """实际滑点：只有存在可靠开/平仓前盘口基准时才计算；缺失返回 None，不伪造。"""
+        pm_l = float(pos.price_mult_long or 1.0) or 1.0
+        pm_s = float(pos.price_mult_short or 1.0) or 1.0
+        ql = float(qty_long_base or 0.0)
+        qs = float(qty_short_base or 0.0)
+        entry_refs = getattr(pos, "basis_arrival_refs", None)
+        entry_ref = cls._basis_ref_prices(entry_refs)
+        exit_ref = cls._basis_ref_prices(exit_arrival_refs)
+        entry_usd = None
+        exit_usd = None
+        entry_detail: dict = {"available": False, "usd": None, "long_bps": None, "short_bps": None,
+                              "source": (entry_refs or {}).get("source") if isinstance(entry_refs, dict) else None,
+                              "benchmark_ts": (entry_refs or {}).get("ts") if isinstance(entry_refs, dict) else None}
+        exit_detail: dict = {"available": False, "usd": None, "long_bps": None, "short_bps": None,
+                             "source": (exit_arrival_refs or {}).get("source") if isinstance(exit_arrival_refs, dict) else None,
+                             "benchmark_ts": (exit_arrival_refs or {}).get("ts") if isinstance(exit_arrival_refs, dict) else None}
+        if entry_ref is not None and ql >= 0 and qs >= 0:
+            lb, la, sb, sa = entry_ref
+            ask_l = la / pm_l
+            bid_s = sb / pm_s
+            long_usd = (float(entry_price_long) - ask_l) * ql
+            short_usd = (bid_s - float(entry_price_short)) * qs
+            entry_usd = long_usd + short_usd
+            entry_detail.update({
+                "available": True, "usd": round(entry_usd, 6),
+                "long_bps": (round((float(entry_price_long) - ask_l) / ask_l * 1e4, 4) if ask_l > 0 else None),
+                "short_bps": (round((bid_s - float(entry_price_short)) / bid_s * 1e4, 4) if bid_s > 0 else None),
+                "long_usd": round(long_usd, 6), "short_usd": round(short_usd, 6),
+                "long_benchmark": "arrival_ask", "short_benchmark": "arrival_bid",
+                "long_arrival_coin": round(ask_l, 10), "short_arrival_coin": round(bid_s, 10),
+            })
+        if exit_ref is not None and exit_price_long is not None and exit_price_short is not None and ql >= 0 and qs >= 0:
+            lb, la, sb, sa = exit_ref
+            bid_l = lb / pm_l
+            ask_s = sa / pm_s
+            long_usd = (bid_l - float(exit_price_long)) * ql
+            short_usd = (float(exit_price_short) - ask_s) * qs
+            exit_usd = long_usd + short_usd
+            exit_detail.update({
+                "available": True, "usd": round(exit_usd, 6),
+                "long_bps": (round((bid_l - float(exit_price_long)) / bid_l * 1e4, 4) if bid_l > 0 else None),
+                "short_bps": (round((float(exit_price_short) - ask_s) / ask_s * 1e4, 4) if ask_s > 0 else None),
+                "long_usd": round(long_usd, 6), "short_usd": round(short_usd, 6),
+                "long_benchmark": "arrival_bid", "short_benchmark": "arrival_ask",
+                "long_arrival_coin": round(bid_l, 10), "short_arrival_coin": round(ask_s, 10),
+            })
+        if entry_usd is not None and exit_usd is not None:
+            total = entry_usd + exit_usd
+            status = "ok"
+        else:
+            total = None
+            if entry_usd is None and exit_usd is None:
+                status = "benchmark_unavailable"
+            elif entry_usd is None:
+                status = "entry_benchmark_unavailable"
+            else:
+                status = "exit_benchmark_unavailable"
+        pct = None
+        if total is not None and notional_usd is not None and float(notional_usd) > 0:
+            pct = round(total / float(notional_usd) * 100.0, 6)
+        return {
+            "actual_slippage_usd": (round(total, 6) if total is not None else None),
+            "actual_slippage_status": status,
+            "actual_slippage_entry_usd": (round(entry_usd, 6) if entry_usd is not None else None),
+            "actual_slippage_exit_usd": (round(exit_usd, 6) if exit_usd is not None else None),
+            "actual_slippage_pct_of_notional": pct,
+            "actual_slippage_attribution_only": True,
+            "actual_slippage_included_in_price_pnl": True,
+            "actual_slippage_detail": {
+                "sign_convention": "positive=滑点成本（相对到达盘口更差），negative=价格改善",
+                "entry": entry_detail, "exit": exit_detail,
+            },
+            "actual_slippage_note": "仅使用可靠的执行前盘口基准计算；基准缺失返回 None，不伪造；仅归因，已包含在两腿成交价中",
+        }
+
+    def _basis_preflight_attach(self, cand: Opportunity, notional: float, now: float,
+                                books: dict, order_books: dict, leg_params: dict) -> None:
+        """开仓预检时附加观察/可执行基差与预测（仅展示/缓存到 candidate，不改变返回值）。"""
+        lx, sx = cand.long.exchange.lower(), cand.short.exchange.lower()
+        if lx in leg_params:
+            pm_l, qm_l, top_l = leg_params[lx]
+        else:
+            pm_l, qm_l = self._basis_leg_mult(lx, cand.long)
+            top_l = 0.0
+        if sx in leg_params:
+            pm_s, qm_s, top_s = leg_params[sx]
+        else:
+            pm_s, qm_s = self._basis_leg_mult(sx, cand.short)
+            top_s = 0.0
+        ident = B.basis_identity(
+            cand.coin.upper(), lx, cand.long.symbol, sx, cand.short.symbol,
+            pm_l, pm_s, qm_l, qm_s,
+        )
+        bid_l, ask_l = books.get(lx, (0.0, 0.0))
+        bid_s, ask_s = books.get(sx, (0.0, 0.0))
+        mid_l_raw = ((bid_l + ask_l) / 2.0) if (bid_l > 0 and ask_l > 0) else float(cand.long.price or 0.0)
+        mid_s_raw = ((bid_s + ask_s) / 2.0) if (bid_s > 0 and ask_s > 0) else float(cand.short.price or 0.0)
+        mid_l_coin = (mid_l_raw / pm_l) if mid_l_raw > 0 else None
+        mid_s_coin = (mid_s_raw / pm_s) if mid_s_raw > 0 else None
+        obs_source = "preflight_bbo_mid" if (lx in books and sx in books) else "signal_mark"
+        obs = self.basis.observe(
+            ident, price_long=mid_l_coin, price_short=mid_s_coin, now=now,
+            source=obs_source, persist=False,
+        )
+        exec_basis: dict
+        if lx in order_books and sx in order_books:
+            top_l_px = top_l if top_l > 0 else float(order_books[lx][1][0][0])
+            top_s_px = top_s if top_s > 0 else float(order_books[sx][0][0][0])
+            ql_exec = notional / (top_l_px / pm_l) if top_l_px > 0 else 0.0
+            qs_exec = notional / (top_s_px / pm_s) if top_s_px > 0 else 0.0
+            exec_basis = B.executable_basis(
+                long_book=order_books[lx], short_book=order_books[sx],
+                long_side=BUY, short_side=SELL,
+                qty_long_base=ql_exec, qty_short_base=qs_exec,
+                long_price_mult=pm_l, short_price_mult=pm_s,
+                long_qty_mult=qm_l, short_qty_mult=qm_s,
+                phase="open", ts=now,
+            )
+        else:
+            exec_basis = {
+                "available": False, "reason": "order_book_unavailable", "phase": "open",
+                "price_basis": "order_book_vwap_per_coin", "spread": None, "basis_pct": None,
+            }
+        q_l_ref = (notional / mid_l_coin) if (mid_l_coin and mid_l_coin > 0) else None
+        q_s_ref = (notional / mid_s_coin) if (mid_s_coin and mid_s_coin > 0) else None
+        qty_ref = min(q_l_ref, q_s_ref) if (q_l_ref and q_s_ref) else (q_l_ref or q_s_ref)
+        entry_spread_ref = exec_basis.get("spread") if exec_basis.get("available") else obs.get("spread")
+        entry_pct_ref = exec_basis.get("basis_pct") if exec_basis.get("available") else obs.get("basis_pct")
+        snap = self.basis.analyze(
+            ident, now=now, current=obs, qty_base=qty_ref,
+            entry_spread=entry_spread_ref, entry_basis_pct=entry_pct_ref,
+            backfill=True, persist_current=False, source=obs_source,
+        )
+        funding_fc = simulate_candidate_cashflow(cand, notional, now, tuple(B.HORIZONS_H))
+        expected = self._basis_expected_payload(
+            snap, funding_fc, notional=notional, long_exchange=lx, short_exchange=sx)
+        cand._basis_identity = ident
+        cand._basis_observation = obs
+        cand._basis_executable = exec_basis
+        cand._basis_snapshot = snap
+        cand._basis_expected = expected
+        cand._basis_arrival_refs = self._basis_arrival_refs_from_books(
+            lx=lx, sx=sx, long_symbol=cand.long.symbol, short_symbol=cand.short.symbol,
+            books=books, pm_l=pm_l, pm_s=pm_s, now=now, source="preflight_bbo",
+        )
+        key = expected.get("horizon_key") or "24h"
+        if exec_basis.get("available"):
+            exec_txt = (f"可执行基差 {exec_basis['basis_pct']:+.4f}%"
+                        f"(spread {exec_basis['spread']:+.6g}, "
+                        f"多VWAP {exec_basis['long'].get('vwap_coin'):.6g}/"
+                        f"空VWAP {exec_basis['short'].get('vwap_coin'):.6g})")
+        else:
+            exec_txt = f"可执行基差不可用（{exec_basis.get('reason') or 'no_book'}）"
+
+        def _usd(v) -> str:
+            return "—" if v is None else f"${float(v):+.4f}"
+
+        self._log(
+            f"  基差模型 {cand.coin}：{exec_txt} | {format_basis_line(snap, key)} | "
+            f"综合预期[{key}] 资金费 {_usd(expected.get('expected_funding_pnl_usd'))} + "
+            f"基差 {_usd(expected.get('expected_basis_pnl_usd'))} − "
+            f"手续费 {_usd(expected.get('expected_fees_usd'))} − "
+            f"滑点 {_usd(expected.get('expected_slippage_usd'))} = "
+            f"{_usd(expected.get('expected_net_pnl_usd'))}（仅展示，不影响决策）"
+        )
+
+    def _basis_update_position(self, pos: Position, now: float, *, price_long_coin: float | None,
+                               price_short_coin: float | None, source: str = "pair_quote_mark") -> None:
+        """持仓观察基差留痕 + 统计/预测/状态更新；仅记录/展示/审计，不触发任何交易动作。"""
+        if not getattr(self.basis, "enabled", False):
+            return
+        pm_l = float(pos.price_mult_long or 1.0) or 1.0
+        pm_s = float(pos.price_mult_short or 1.0) or 1.0
+        qm_l = float(pos.qty_mult_long or pm_l) or 1.0
+        qm_s = float(pos.qty_mult_short or pm_s) or 1.0
+        ident = B.basis_identity(
+            pos.coin, pos.long_exchange, pos.long_symbol, pos.short_exchange, pos.short_symbol,
+            pm_l, pm_s, qm_l, qm_s,
+        )
+        if not isinstance(pos.basis_identity, dict) or not pos.basis_identity.get("coin"):
+            pos.basis_identity = ident
+        else:
+            ident = pos.basis_identity
+        if price_long_coin is None or price_short_coin is None or price_long_coin <= 0 or price_short_coin <= 0:
+            return
+        obs = self.basis.observe(
+            ident, price_long=price_long_coin, price_short=price_short_coin,
+            now=now, source=source, persist=True,
+        )
+        if not obs.get("available"):
+            return
+        entry_pct = B._finite(pos.entry_basis_pct)
+        if entry_pct is None and pos.entry_price_long > 0 and pos.entry_price_short > 0:
+            legacy = B.observation_basis(
+                pos.entry_price_long, pos.entry_price_short, ts=pos.entry_ts,
+                source="legacy_entry_price", price_mult_long=1.0, price_mult_short=1.0,
+            )
+            entry_pct = B._finite(legacy.get("basis_pct"))
+            pos.entry_basis_pct = entry_pct
+            if pos.entry_basis_spread is None:
+                pos.entry_basis_spread = legacy.get("spread")
+        entry_spread = B._finite(pos.entry_basis_spread)
+        base_l = float(pos.qty_long_base or pos.qty or abs(pos.qty_long) or 0.0)
+        base_s = float(pos.qty_short_base or pos.qty or abs(pos.qty_short) or 0.0)
+        qty_base = min(base_l, base_s) if (base_l > 0 and base_s > 0) else (base_l or base_s or None)
+        snap = self.basis.analyze(
+            ident, now=now, current=obs, qty_base=qty_base,
+            entry_spread=entry_spread, entry_basis_pct=entry_pct,
+            backfill=True, persist_current=False, source=source,
+        )
+        compact = self._basis_compact_snapshot(snap)
+        prev_state = pos.last_basis_state or ""
+        had_snapshot = bool(pos.last_basis_snapshot)
+        pos.last_observation_basis = obs
+        pos.last_basis_snapshot = compact
+        pos.last_basis_state = str((snap.get("state") or {}).get("state") or "")
+        pos.last_basis_update_ts = now
+        key = self._basis_expected_horizon()[0]
+        self._log(f"  基差模型 {pos.coin}：{format_basis_line(snap, key)} | "
+                  f"状态仅记录，不触发平仓/轮换")
+        state_changed = pos.last_basis_state != prev_state
+        if obs.get("persisted") or state_changed or not had_snapshot:
+            sig_payload = {
+                "state": pos.last_basis_state,
+                "obs_pct": round(float(obs.get("basis_pct") or 0.0), 6),
+                "sample_count": (snap.get("stats") or {}).get("sample_count"),
+                "median_30d_pct": (snap.get("stats") or {}).get("median_30d_pct"),
+                "std_pct": (snap.get("stats") or {}).get("std_pct"),
+                "pred": {k: {kk: (v or {}).get(kk) for kk in
+                             ("available", "expected_pnl_usd", "expected_pnl_vs_entry_usd",
+                              "favorable_probability", "model_credibility", "sample_count")}
+                         for k, v in (compact.get("predictions") or {}).items() if isinstance(v, dict)},
+            }
+            sig = json.dumps(sig_payload, sort_keys=True, ensure_ascii=False, default=str)
+            if self._basis_audit_sig.get(pos.id) != sig:
+                self._basis_audit_sig[pos.id] = sig
+                self._audit_event("BASIS_SNAPSHOT", {
+                    "position_id": pos.id, "coin": pos.coin, "source": "position_monitor",
+                    "basis_state": pos.last_basis_state,
+                    "persisted": bool(obs.get("persisted")), **compact,
+                    "note": "仅记录/展示/审计，不参与开仓、排序、轮换或强制平仓",
+                }, trade_id=pos.id)
+
+    def _basis_open_attach(self, pos: Position, cand: Opportunity, now: float, *,
+                           px_l_native: float, px_s_native: float,
+                           pm_l: float, pm_s: float, qm_l: float, qm_s: float,
+                           base_l: float, base_s: float, filled_notional: float) -> dict:
+        """实际开仓时写入三口径基差（观察/可执行/成交）与独立预期收益字段；仅记录/审计。"""
+        lx, sx = pos.long_exchange.lower(), pos.short_exchange.lower()
+        pm_l = float(pm_l or 1.0) or 1.0
+        pm_s = float(pm_s or 1.0) or 1.0
+        qm_l = float(qm_l or pm_l) or 1.0
+        qm_s = float(qm_s or pm_s) or 1.0
+        ident = B.basis_identity(
+            pos.coin, lx, pos.long_symbol, sx, pos.short_symbol, pm_l, pm_s, qm_l, qm_s)
+        pre_obs = getattr(cand, "_basis_observation", None)
+        if isinstance(pre_obs, dict) and pre_obs.get("available"):
+            try:
+                entry_obs = self.basis.observe(
+                    ident, price_long=pre_obs.get("price_long"), price_short=pre_obs.get("price_short"),
+                    now=now, source=str(pre_obs.get("source") or "preflight_bbo_mid"),
+                    persist=True, force=True,
+                )
+            except Exception:  # noqa: BLE001
+                entry_obs = dict(pre_obs)
+        else:
+            try:
+                entry_obs = self.basis.observe(
+                    ident, price_long=float(cand.long.price or 0.0) / pm_l,
+                    price_short=float(cand.short.price or 0.0) / pm_s,
+                    now=now, source="signal_mark_entry", persist=True, force=True,
+                )
+            except Exception:  # noqa: BLE001
+                entry_obs = dict(pre_obs) if isinstance(pre_obs, dict) else {}
+        pre_exec = getattr(cand, "_basis_executable", None)
+        if isinstance(pre_exec, dict):
+            entry_exec = dict(pre_exec)
+        else:
+            entry_exec = {
+                "available": False, "reason": "preflight_order_book_unavailable", "phase": "open",
+                "price_basis": "order_book_vwap_per_coin", "spread": None, "basis_pct": None,
+            }
+        entry_fill = B.fill_basis(
+            avg_price_long=px_l_native, avg_price_short=px_s_native,
+            long_price_mult=pm_l, short_price_mult=pm_s, ts=now, phase="entry",
+        )
+        refs = getattr(cand, "_basis_arrival_refs", None)
+        if not isinstance(refs, dict):
+            refs = self._basis_arrival_refs_from_books(
+                lx=lx, sx=sx, long_symbol=pos.long_symbol, short_symbol=pos.short_symbol,
+                books={}, pm_l=pm_l, pm_s=pm_s, now=now,
+            )
+        matched = min(float(base_l or 0.0), float(base_s or 0.0)) or None
+        if entry_fill.get("available"):
+            entry_spread = entry_fill.get("spread")
+            entry_pct = entry_fill.get("basis_pct")
+        elif entry_exec.get("available"):
+            entry_spread = entry_exec.get("spread")
+            entry_pct = entry_exec.get("basis_pct")
+        else:
+            entry_spread = entry_obs.get("spread") if isinstance(entry_obs, dict) else None
+            entry_pct = entry_obs.get("basis_pct") if isinstance(entry_obs, dict) else None
+        pre_snap = getattr(cand, "_basis_snapshot", None)
+        try:
+            snap = self.basis.analyze(
+                ident, now=now, current=entry_obs if isinstance(entry_obs, dict) else {},
+                qty_base=matched, entry_spread=entry_spread, entry_basis_pct=entry_pct,
+                backfill=not isinstance(pre_snap, dict), persist_current=False,
+                source=str((entry_obs or {}).get("source") or "open"),
+            )
+        except Exception:  # noqa: BLE001
+            snap = dict(pre_snap) if isinstance(pre_snap, dict) else {}
+        funding_fc = simulate_position_cashflow(pos, now, tuple(B.HORIZONS_H))
+        expected = self._basis_expected_payload(
+            snap, funding_fc, notional=filled_notional, long_exchange=lx, short_exchange=sx)
+        compact = self._basis_compact_snapshot(snap)
+        state = str((snap.get("state") or {}).get("state") or "")
+        pos.basis_identity = ident
+        pos.entry_observation_basis = entry_obs if isinstance(entry_obs, dict) else {}
+        pos.entry_executable_basis = entry_exec
+        pos.entry_fill_basis = entry_fill
+        pos.entry_basis_pct = B._finite(entry_pct)
+        pos.entry_basis_spread = B._finite(entry_spread)
+        pos.basis_arrival_refs = refs
+        pos.last_observation_basis = pos.entry_observation_basis
+        pos.last_executable_basis = entry_exec
+        pos.last_basis_snapshot = compact
+        pos.last_basis_state = state
+        pos.last_basis_update_ts = now
+        pos.entry_expected_basis_usd = expected.get("expected_basis_pnl_usd")
+        pos.entry_expected_funding_usd = expected.get("expected_funding_pnl_usd")
+        pos.entry_expected_fees_usd = expected.get("expected_fees_usd")
+        pos.entry_expected_slippage_usd = expected.get("expected_slippage_usd")
+        pos.entry_expected_net_usd = expected.get("expected_net_pnl_usd")
+        try:
+            pos.entry_expected_horizon_h = float(expected.get("horizon_h") or 24.0)
+        except Exception:  # noqa: BLE001
+            pos.entry_expected_horizon_h = 24.0
+        pos.entry_expected_net = expected
+        return {
+            "identity": ident, "observation": pos.entry_observation_basis,
+            "executable": entry_exec, "fill": entry_fill,
+            "snapshot": compact, "expected": expected, "state": state, "arrival_refs": refs,
+        }
 
     def _set_state(self, state: str, reason: str, now: float, *,
                    manual: bool = False, force: bool = False) -> bool:
@@ -274,6 +970,25 @@ class ArbEngine:
             "ledger": led_summary,
             "ledger_verify": ({"ok": led_verify.get("ok"), "issues": led_verify.get("issues", [])[:20]}
                               if isinstance(led_verify, dict) else None),
+            "basis_model": {
+                "enabled": bool(getattr(self.basis, "enabled", False)),
+                "backfill_enabled": bool(getattr(self.basis, "backfill_enabled", False)),
+                "history_days": float(getattr(settings, "BASIS_HISTORY_DAYS", 30.0)),
+                "bar_minutes": float(getattr(settings, "BASIS_BAR_MIN", 60.0)),
+                "expected_horizon": self._basis_expected_horizon()[0],
+                "affects_trading_decision": False,
+                "position_states": {p.id: p.last_basis_state for p in self.store.positions
+                                    if p.last_basis_state},
+                "note": "第一阶段仅数据/分析/展示/审计；按需拉取公开K线，不落全市场数据",
+            },
+            "heartbeat": self.heartbeat_report(),
+            "maintenance": {
+                "open_positions": len([p for p in self.store.positions if p.status == "OPEN"]),
+                "maintain_only": bool(self.maintain_only),
+                "exit_after_iterations": bool(self.exit_after_iterations),
+                "heartbeat_stale": bool(self.heartbeat_report().get("stale")),
+                "warning": self.heartbeat_report().get("warning", ""),
+            },
         }
 
     # ------------------------------------------------------------------ 单轮
@@ -351,6 +1066,13 @@ class ArbEngine:
         # ---------- 3. 决策 ----------
         positions = list(self.store.positions)
         actions = self.policy.decide(positions=positions, opps=res.opportunities, store=self.store, now=now)
+        if self.maintain_only:
+            skipped_opens = [a for a in actions if a.type == "OPEN"]
+            if skipped_opens:
+                actions = [a for a in actions if a.type != "OPEN"]
+                if not actions:
+                    actions = [Action("NONE", reason="维护模式：跳过新开仓，仅维护现有持仓")]
+                self._log(f"维护模式：跳过 {len(skipped_opens)} 个新开仓动作（只维护现有持仓，不开新仓）")
         self._audit_decisions(actions, positions, now)
 
         # ---------- 4. 执行 ----------
@@ -896,6 +1618,8 @@ class ArbEngine:
                 pos.low_apr_streak = (
                     pos.low_apr_streak + 1
                     if funding_carry_gone(apr, gap, self.policy.exit_min_apr, fwd_net) else 0)
+                pos.funding_flip_streak = (
+                    int(getattr(pos, "funding_flip_streak", 0) or 0) + 1 if gap <= 0.0 else 0)
             price_gap = None
             basis_pnl = None
             if ll.price and sl.price and ll.price > 0 and sl.price > 0:
@@ -937,6 +1661,18 @@ class ArbEngine:
                 f"时薪 ${pos.funding_hourly_usd:+.4f}/h 下一笔资费 ${pos.next_funding_income_usd:+.4f}"
                 f"{spread_profit_txt}{basis_txt} | 累计预估资费 ${pos.funding_est_usd:+.4f}{cashflow_txt}"
             )
+            try:
+                if ll.price and sl.price and ll.price > 0 and sl.price > 0:
+                    obs_pm_l = float(pos.price_mult_long or ll.mult or 1.0) or 1.0
+                    obs_pm_s = float(pos.price_mult_short or sl.mult or 1.0) or 1.0
+                    self._basis_update_position(
+                        pos, now,
+                        price_long_coin=float(ll.price) / obs_pm_l,
+                        price_short_coin=float(sl.price) / obs_pm_s,
+                        source="pair_quote_mark",
+                    )
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------------ 实时费率档
     def _refresh_fees(self, opps: list[Opportunity], now: float) -> None:
@@ -1069,6 +1805,8 @@ class ArbEngine:
                             f"{settings.MAX_LEG_SPREAD_PCT:g}%（盘口偏薄，拒绝开仓）")
 
         lx, sx = legs[0][0], legs[1][0]
+        basis_order_books: dict[str, Any] = {}
+        basis_leg_params: dict[str, tuple[float, float, float]] = {}
         if lx in books and sx in books:
             pm_l = float(cand.long.mult or 1.0) or 1.0
             pm_s = float(cand.short.mult or 1.0) or 1.0
@@ -1150,6 +1888,15 @@ class ArbEngine:
                                 f"{max_impact:g}bps（拒绝开仓）")
                     self._log(f"  深度检查 {ex} {sym}：{side} {target_native:g} 张，"
                               f"VWAP {vwap:.6g}，冲击 {impact_bps:.2f}bps ≤ {max_impact:g}bps")
+                    basis_order_books[ex] = book
+                    basis_leg_params[ex] = (pm, qm, top)
+
+        if lx in books and sx in books:
+            try:
+                self._basis_preflight_attach(
+                    cand, notional, self._now(), books, basis_order_books, basis_leg_params)
+            except Exception:  # noqa: BLE001
+                pass
 
         margin_need = notional / max(self.leverage, 1e-9)
         need = margin_need * (1.0 + settings.MARGIN_BUFFER_PCT / 100.0)
@@ -1341,6 +2088,14 @@ class ArbEngine:
                 entry_expected_net_pct=self._safe_expected(cand),
                 entry_conv_note=str(getattr(cand, "conv_note", "") or ""),
             )
+            try:
+                self._basis_open_attach(
+                    pos, cand, now, px_l_native=px_l_native, px_s_native=px_s_native,
+                    pm_l=pm_l, pm_s=pm_s, qm_l=qty_mult.get(lx, 1.0), qm_s=qty_mult.get(sx, 1.0),
+                    base_l=base_l, base_s=base_s, filled_notional=filled_notional,
+                )
+            except Exception:  # noqa: BLE001
+                pass
             init_forecast = simulate_position_cashflow(pos, now, tuple(settings.CASHFLOW_HORIZONS_H))
             pos.cashflow_forecast = init_forecast
             self._cashflow_sig[pos.id] = json.dumps({
@@ -1392,6 +2147,21 @@ class ArbEngine:
                     for b in report.batches
                 ],
                 "cashflow_forecast": init_forecast,
+                "basis_identity": pos.basis_identity,
+                "entry_observation_basis": pos.entry_observation_basis,
+                "entry_executable_basis": pos.entry_executable_basis,
+                "entry_fill_basis": pos.entry_fill_basis,
+                "entry_basis_pct": pos.entry_basis_pct,
+                "entry_basis_spread": pos.entry_basis_spread,
+                "basis_arrival_refs": pos.basis_arrival_refs,
+                "basis_state": pos.last_basis_state,
+                "basis_snapshot": pos.last_basis_snapshot,
+                "entry_expected_net": pos.entry_expected_net,
+                "entry_expected_basis_usd": pos.entry_expected_basis_usd,
+                "entry_expected_funding_usd": pos.entry_expected_funding_usd,
+                "entry_expected_fees_usd": pos.entry_expected_fees_usd,
+                "entry_expected_slippage_usd": pos.entry_expected_slippage_usd,
+                "entry_expected_net_usd": pos.entry_expected_net_usd,
                 "candidate": self._audit_opp(cand),
                 "run_id": self._run_id,
             }
@@ -1402,12 +2172,56 @@ class ArbEngine:
                 "settlements_summary": summarize_settlements(pos.cashflow_settlements),
                 "note": "第一阶段仅展示/审计，不参与开仓/轮换决策",
             }, trade_id=pos.id)
+            try:
+                if isinstance(pos.last_basis_snapshot, dict) and pos.last_basis_snapshot:
+                    self._audit_event("BASIS_OPEN_SNAPSHOT", {
+                        "position_id": pos.id, "coin": pos.coin, "source": "open",
+                        "entry_observation_basis": pos.entry_observation_basis,
+                        "entry_executable_basis": pos.entry_executable_basis,
+                        "entry_fill_basis": pos.entry_fill_basis,
+                        "basis_identity": pos.basis_identity,
+                        **pos.last_basis_snapshot,
+                        "note": "观察/可执行/成交三口径基差分开记录；仅记录/审计，不影响开仓",
+                    }, trade_id=pos.id)
+                if isinstance(pos.entry_expected_net, dict) and pos.entry_expected_net:
+                    self._audit_event("BASIS_FORECAST", {
+                        "position_id": pos.id, "coin": pos.coin, "source": "open",
+                        "forecast": pos.entry_expected_net,
+                        "note": ("综合预期仅展示/审计；预期基差收益独立于资金费保存；"
+                                 "不参与排序、开仓、轮换或强平"),
+                    }, trade_id=pos.id)
+            except Exception:  # noqa: BLE001
+                pass
             self._log(f"  ✓ 已建仓 {pos.coin} 多 {base_l:g} 币(${usd_l:.2f}) / 空 {base_s:g} 币(${usd_s:.2f}) "
                       f"每腿名义≈${filled_notional:.2f} 均价价差 {entry_gap if entry_gap is not None else 0:+.4f}% "
                       f"入场费≈${entry_fee:.3f}（预估），开仓交易成本≈${filled_notional * entry_cost_pct_val / 100.0:.3f}"
                       f"（{entry_cost_pct_val:.3f}%，仅两腿taker+滑点；基差不计入成本） | "
                       f"基差情景（未实现）：不变 $0 / 收敛至0 ${entry_scen['converge']:+.2f} / "
                       f"顺向 ${entry_scen['favorable']:+.2f}")
+            try:
+                if isinstance(pos.last_basis_snapshot, dict) and pos.last_basis_snapshot:
+                    key = self._basis_expected_horizon()[0]
+                    fill_pct = (pos.entry_fill_basis or {}).get("basis_pct")
+                    fill_txt = "—" if fill_pct is None else f"{float(fill_pct):+.4f}%"
+                    exp = pos.entry_expected_net or {}
+
+                    def _bu(v) -> str:
+                        return "—" if v is None else f"${float(v):+.4f}"
+
+                    self._log(
+                        f"  基差模型 开仓 {pos.coin}：成交基差 {fill_txt} | "
+                        f"{format_basis_line({'stats': pos.last_basis_snapshot.get('stats') or {},
+                                              'state': {'state': pos.last_basis_state},
+                                              'predictions': pos.last_basis_snapshot.get('predictions') or {},
+                                              'current': pos.last_basis_snapshot.get('current') or {}}, key)} | "
+                        f"综合预期[{key}] 资金费 {_bu(exp.get('expected_funding_pnl_usd'))} + "
+                        f"基差 {_bu(exp.get('expected_basis_pnl_usd'))} − "
+                        f"手续费 {_bu(exp.get('expected_fees_usd'))} − "
+                        f"滑点 {_bu(exp.get('expected_slippage_usd'))} = "
+                        f"{_bu(exp.get('expected_net_pnl_usd'))}（仅展示，不影响开仓）"
+                    )
+            except Exception:  # noqa: BLE001
+                pass
             return report
 
         if report.state == UNCERTAIN:
@@ -1515,6 +2329,88 @@ class ArbEngine:
         total = price_pnl - fee_total + pos.funding_est_usd
         entry_gap = position_entry_price_gap_pct(pos)
         exit_gap = ((exit_s - exit_l) / exit_l * 100.0) if exit_l > 0 else None
+        pnl_long_leg = (exit_l - pos.entry_price_long) * base_l
+        pnl_short_leg = (pos.entry_price_short - exit_s) * base_s
+        basis_attr: dict = {}
+        entry_fill_basis: dict = dict(pos.entry_fill_basis) if isinstance(pos.entry_fill_basis, dict) and pos.entry_fill_basis else {}
+        exit_fill_basis: dict = {}
+        slippage_attr: dict = {}
+        try:
+            attr = B.basis_pnl_attribution(
+                entry_price_long=pos.entry_price_long, entry_price_short=pos.entry_price_short,
+                exit_price_long=exit_l, exit_price_short=exit_s,
+                qty_long_base=base_l, qty_short_base=base_s,
+            )
+            basis_attr = attr if attr.get("available") else {}
+            if not entry_fill_basis:
+                entry_fill_basis = B.fill_basis(
+                    avg_price_long=pos.entry_price_long * pm_l,
+                    avg_price_short=pos.entry_price_short * pm_s,
+                    long_price_mult=pm_l, short_price_mult=pm_s, ts=pos.entry_ts, phase="entry",
+                )
+            exit_fill_basis = B.fill_basis(
+                avg_price_long=exit_l_native, avg_price_short=exit_s_native,
+                long_price_mult=pm_l, short_price_mult=pm_s, ts=now, phase="exit",
+            )
+            slippage_attr = self._basis_slippage_attribution(
+                pos, entry_price_long=pos.entry_price_long, entry_price_short=pos.entry_price_short,
+                qty_long_base=base_l, qty_short_base=base_s,
+                exit_price_long=exit_l, exit_price_short=exit_s,
+                exit_arrival_refs=getattr(report, "_basis_arrival_refs", None),
+                notional_usd=pos.notional_usd,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        settlements = list(getattr(pos, "cashflow_settlements", []) or [])
+        funding_summary = summarize_settlements(settlements)
+        funding_diff = sum(float(e.get("diff_usd") or 0.0) for e in settlements
+                           if e.get("diff_usd") is not None)
+        has_settlements = bool(funding_summary.get("count"))
+        actual_funding_net = funding_summary.get("actual_usd") if has_settlements else None
+        actual_funding_income = funding_summary.get("income_usd") if has_settlements else None
+        actual_funding_expense = funding_summary.get("expense_usd") if has_settlements else None
+        basis_compact = {
+            "basis_identity": pos.basis_identity or {},
+            "entry_observation_basis": pos.entry_observation_basis or {},
+            "entry_executable_basis": pos.entry_executable_basis or {},
+            "entry_fill_basis": entry_fill_basis,
+            "exit_fill_basis": exit_fill_basis,
+            "entry_basis_pct": basis_attr.get("entry_basis_pct", pos.entry_basis_pct),
+            "exit_basis_pct": basis_attr.get("exit_basis_pct"),
+            "entry_basis_spread": pos.entry_basis_spread,
+            "exit_basis_spread": basis_attr.get("exit_spread"),
+            "basis_pct_change": basis_attr.get("basis_pct_change"),
+            "basis_spread_change": basis_attr.get("spread_change"),
+            "price_pnl_long_usd": round(pnl_long_leg, 5),
+            "price_pnl_short_usd": round(pnl_short_leg, 5),
+            "basis_pnl_usd": round(price_pnl, 5),
+            "basis_pnl_attribution_only": True,
+            "basis_pnl_included_in_price_pnl": True,
+            "matched_basis_qty_base": basis_attr.get("matched_basis_qty_base"),
+            "matched_basis_pnl_usd": (round(float(basis_attr["matched_basis_pnl_usd"]), 5)
+                                      if basis_attr.get("matched_basis_pnl_usd") is not None else None),
+            "residual_base_qty": basis_attr.get("residual_base_qty"),
+            "residual_leg": basis_attr.get("residual_leg"),
+            "residual_price_pnl_usd": (round(float(basis_attr["residual_price_pnl_usd"]), 5)
+                                       if basis_attr.get("residual_price_pnl_usd") is not None else None),
+            "actual_funding_income_usd": actual_funding_income,
+            "actual_funding_expense_usd": actual_funding_expense,
+            "actual_funding_net_usd": actual_funding_net,
+            "funding_used_in_total_usd": round(pos.funding_est_usd, 5),
+            "actual_slippage_usd": slippage_attr.get("actual_slippage_usd"),
+            "actual_slippage_status": slippage_attr.get("actual_slippage_status"),
+            "actual_slippage_entry_usd": slippage_attr.get("actual_slippage_entry_usd"),
+            "actual_slippage_exit_usd": slippage_attr.get("actual_slippage_exit_usd"),
+            "entry_expected_basis_usd": pos.entry_expected_basis_usd,
+            "entry_expected_funding_usd": pos.entry_expected_funding_usd,
+            "entry_expected_fees_usd": pos.entry_expected_fees_usd,
+            "entry_expected_slippage_usd": pos.entry_expected_slippage_usd,
+            "entry_expected_net_usd": pos.entry_expected_net_usd,
+            "entry_expected_horizon_h": pos.entry_expected_horizon_h,
+            "basis_attribution_vs_expected_usd": (
+                round(price_pnl - float(pos.entry_expected_basis_usd), 5)
+                if pos.entry_expected_basis_usd is not None else None),
+        }
         trade = {
             "id": pos.id,
             "coin": pos.coin,
@@ -1540,13 +2436,10 @@ class ArbEngine:
             "fee_usd": round(fee_total, 5),
             "funding_est_usd": round(pos.funding_est_usd, 5),
             "total_est_usd": round(total, 5),
+            **basis_compact,
             "reason": reason,
         }
         self.store.record_trade(trade)
-        settlements = list(getattr(pos, "cashflow_settlements", []) or [])
-        funding_summary = summarize_settlements(settlements)
-        funding_diff = sum(float(e.get("diff_usd") or 0.0) for e in settlements
-                           if e.get("diff_usd") is not None)
         ledger_close = dict(trade)
         ledger_close.update({
             "status": "CLOSED",
@@ -1574,6 +2467,22 @@ class ArbEngine:
             "final_net_pct_on_notional": (
                 round(total / pos.notional_usd * 100.0, 5) if pos.notional_usd > 0 else None),
             "rotation_reason": reason,
+            "basis_pnl_formula": basis_attr.get("formula") or (
+                "BasisPnL = Q_long*(P_long_exit-P_long_entry) + Q_short*(P_short_entry-P_short_exit); "
+                "attribution only, already included in price_pnl_usd"),
+            "basis_pnl_double_counted": False,
+            "net_formula": ("final_net_usd = price_pnl_usd - entry_fee_usd - exit_fee_usd + "
+                            "funding_used_in_total_usd; basis_pnl_usd == price_pnl_usd is attribution only "
+                            "and is NOT added again"),
+            "basis_arrival_refs": pos.basis_arrival_refs or {},
+            "actual_slippage_detail": slippage_attr.get("actual_slippage_detail") or {},
+            "actual_slippage_pct_of_notional": slippage_attr.get("actual_slippage_pct_of_notional"),
+            "actual_slippage_attribution_only": True,
+            "actual_slippage_included_in_price_pnl": True,
+            "actual_slippage_note": slippage_attr.get("actual_slippage_note") or "",
+            "entry_expected_net": pos.entry_expected_net or {},
+            "basis_state_last": pos.last_basis_state or "",
+            "basis_snapshot_last": pos.last_basis_snapshot or {},
             "exit_orders": {
                 "long": self._order_dict(report.long_close),
                 "short": self._order_dict(report.short_close),
@@ -1585,6 +2494,18 @@ class ArbEngine:
             f"  $ 已实现（预估）{pos.coin}：基差/价差 {price_pnl:+.4f} + 资费 {pos.funding_est_usd:+.4f} "
             f"− 手续费 {fee_total:.4f} = {total:+.4f} USD | 持有 {(now - pos.entry_ts) / 60.0:.1f} 分钟"
         )
+        try:
+            slp_txt = ("基准不足(未计算)" if slippage_attr.get("actual_slippage_usd") is None
+                       else f"${float(slippage_attr['actual_slippage_usd']):+.4f}")
+            self._log(
+                f"  $ 基差归因 {pos.coin}：多腿 ${pnl_long_leg:+.4f} + 空腿 ${pnl_short_leg:+.4f} = "
+                f"基差收益 ${price_pnl:+.4f}（与两腿价格盈亏同源，已含在总收益中，不重复计入） | "
+                f"成交基差 {basis_compact.get('entry_basis_pct') if basis_compact.get('entry_basis_pct') is not None else 0:+.4f}%"
+                f"→{basis_compact.get('exit_basis_pct') if basis_compact.get('exit_basis_pct') is not None else 0:+.4f}% | "
+                f"实际滑点 {slp_txt}（{slippage_attr.get('actual_slippage_status') or 'n/a'}，仅归因）"
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ 强平预防：分级减仓 / 划转 / 恢复
     def _log_periodic(self, key: str, msg: str, now: float) -> None:
@@ -1768,7 +2689,81 @@ class ArbEngine:
         fee_total = entry_fee_alloc + exit_fee_l + exit_fee_s
         price_pnl = pnl_l + pnl_s
         total = price_pnl - fee_total + funding_alloc
-
+        basis_attr: dict = {}
+        entry_fill_basis: dict = dict(pos.entry_fill_basis) if isinstance(pos.entry_fill_basis, dict) and pos.entry_fill_basis else {}
+        exit_fill_basis: dict = {}
+        slippage_attr: dict = {}
+        try:
+            attr = B.basis_pnl_attribution(
+                entry_price_long=pos.entry_price_long, entry_price_short=pos.entry_price_short,
+                exit_price_long=exit_l, exit_price_short=exit_s,
+                qty_long_base=closed_l, qty_short_base=closed_s,
+            )
+            basis_attr = attr if attr.get("available") else {}
+            if not entry_fill_basis:
+                entry_fill_basis = B.fill_basis(
+                    avg_price_long=pos.entry_price_long * pm_l,
+                    avg_price_short=pos.entry_price_short * pm_s,
+                    long_price_mult=pm_l, short_price_mult=pm_s, ts=pos.entry_ts, phase="entry",
+                )
+            exit_l_native = float(rep.avg_price_long) if rep.avg_price_long > 0 else exit_l * pm_l
+            exit_s_native = float(rep.avg_price_short) if rep.avg_price_short > 0 else exit_s * pm_s
+            exit_fill_basis = B.fill_basis(
+                avg_price_long=exit_l_native, avg_price_short=exit_s_native,
+                long_price_mult=pm_l, short_price_mult=pm_s, ts=now, phase="exit",
+            )
+            slippage_attr = self._basis_slippage_attribution(
+                pos, entry_price_long=pos.entry_price_long, entry_price_short=pos.entry_price_short,
+                qty_long_base=closed_l, qty_short_base=closed_s,
+                exit_price_long=exit_l, exit_price_short=exit_s,
+                exit_arrival_refs=getattr(rep, "_basis_arrival_refs", None),
+                notional_usd=(pos.notional_usd * frac if pos.notional_usd else None),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        settlements = list(getattr(pos, "cashflow_settlements", []) or [])
+        funding_summary = summarize_settlements(settlements)
+        has_settlements = bool(funding_summary.get("count"))
+        actual_funding_alloc = (funding_summary.get("actual_usd", 0.0) * frac) if has_settlements else None
+        actual_funding_income_alloc = (funding_summary.get("income_usd", 0.0) * frac) if has_settlements else None
+        actual_funding_expense_alloc = (funding_summary.get("expense_usd", 0.0) * frac) if has_settlements else None
+        basis_compact = {
+            "basis_identity": pos.basis_identity or {},
+            "entry_observation_basis": pos.entry_observation_basis or {},
+            "entry_executable_basis": pos.entry_executable_basis or {},
+            "entry_fill_basis": entry_fill_basis,
+            "exit_fill_basis": exit_fill_basis,
+            "entry_basis_pct": basis_attr.get("entry_basis_pct", pos.entry_basis_pct),
+            "exit_basis_pct": basis_attr.get("exit_basis_pct"),
+            "entry_basis_spread": pos.entry_basis_spread,
+            "exit_basis_spread": basis_attr.get("exit_spread"),
+            "basis_pct_change": basis_attr.get("basis_pct_change"),
+            "basis_spread_change": basis_attr.get("spread_change"),
+            "basis_pnl_usd": round(price_pnl, 5),
+            "basis_pnl_attribution_only": True,
+            "basis_pnl_included_in_price_pnl": True,
+            "matched_basis_qty_base": basis_attr.get("matched_basis_qty_base"),
+            "matched_basis_pnl_usd": (round(float(basis_attr["matched_basis_pnl_usd"]), 5)
+                                      if basis_attr.get("matched_basis_pnl_usd") is not None else None),
+            "residual_base_qty": basis_attr.get("residual_base_qty"),
+            "residual_leg": basis_attr.get("residual_leg"),
+            "residual_price_pnl_usd": (round(float(basis_attr["residual_price_pnl_usd"]), 5)
+                                       if basis_attr.get("residual_price_pnl_usd") is not None else None),
+            "actual_funding_income_usd": actual_funding_income_alloc,
+            "actual_funding_expense_usd": actual_funding_expense_alloc,
+            "actual_funding_net_usd": actual_funding_alloc,
+            "funding_used_in_total_usd": round(funding_alloc, 5),
+            "actual_slippage_usd": slippage_attr.get("actual_slippage_usd"),
+            "actual_slippage_status": slippage_attr.get("actual_slippage_status"),
+            "actual_slippage_entry_usd": slippage_attr.get("actual_slippage_entry_usd"),
+            "actual_slippage_exit_usd": slippage_attr.get("actual_slippage_exit_usd"),
+            "entry_expected_basis_usd": pos.entry_expected_basis_usd,
+            "entry_expected_funding_usd": pos.entry_expected_funding_usd,
+            "entry_expected_fees_usd": pos.entry_expected_fees_usd,
+            "entry_expected_slippage_usd": pos.entry_expected_slippage_usd,
+            "entry_expected_net_usd": pos.entry_expected_net_usd,
+            "entry_expected_horizon_h": pos.entry_expected_horizon_h,
+        }
         trace = {
             "id": pos.id, "kind": "partial_delever", "delever_step": step,
             "coin": pos.coin, "mode": pos.mode,
@@ -1787,6 +2782,7 @@ class ArbEngine:
             "net_leg_pnl_long_usd": round(net_l, 5),
             "net_leg_pnl_short_usd": round(net_s, 5),
             "total_est_usd": round(total, 5),
+            **basis_compact,
             "reason": f"分级减仓第{step}次：{reason}",
         }
         self.store.record_trade(trace)
@@ -1801,8 +2797,22 @@ class ArbEngine:
             "exit_fee_short_usd": round(exit_fee_s, 6),
             "fee_source": "taker_fee_bps_estimate",
             "basis_pnl_usd": round(price_pnl, 5),
-            "funding_settlements_summary": summarize_settlements(
-                list(getattr(pos, "cashflow_settlements", []) or [])),
+            "basis_pnl_formula": basis_attr.get("formula") or (
+                "BasisPnL = Q_long*(P_long_exit-P_long_entry) + Q_short*(P_short_entry-P_short_exit); "
+                "attribution only, already included in price_pnl_usd"),
+            "basis_pnl_double_counted": False,
+            "net_formula": ("final_net_usd = price_pnl_usd - entry_fee_alloc_usd - exit_fee_long_usd - "
+                            "exit_fee_short_usd + funding_used_in_total_usd; basis_pnl_usd is attribution only "
+                            "and is NOT added again"),
+            "basis_arrival_refs": pos.basis_arrival_refs or {},
+            "actual_slippage_detail": slippage_attr.get("actual_slippage_detail") or {},
+            "actual_slippage_pct_of_notional": slippage_attr.get("actual_slippage_pct_of_notional"),
+            "actual_slippage_attribution_only": True,
+            "actual_slippage_included_in_price_pnl": True,
+            "actual_slippage_note": slippage_attr.get("actual_slippage_note") or "",
+            "entry_expected_net": pos.entry_expected_net or {},
+            "basis_state_last": pos.last_basis_state or "",
+            "funding_settlements_summary": funding_summary,
             "entry_expected_net_pct": pos.entry_expected_net_pct,
             "entry_conv_note": pos.entry_conv_note or "",
             "exit_price_long_native": rep.avg_price_long,
@@ -2566,38 +3576,165 @@ class ArbEngine:
             f"（资费 {self.store.funding_usd:+.4f}）{extra}"
         )
 
-    # ------------------------------------------------------------------ 常驻
+    # ------------------------------------------------------------------ 常驻 / 工作流维护
     def run_forever(self, iterations: int | None = None, interval: float | None = None) -> None:
+        """常驻循环：异常隔离 + 心跳 + 维护模式。
+
+        - run_once / run_guard_once 异常均被隔离（记录/告警/审计），不退出进程，下一拍继续维护
+        - 维护模式（maintain_only / 有限轮次用完仍有持仓自动转入）：只维护现有持仓，跳过新开空仓
+        - 只有停机（halted）或显式退出（--exit-after-iterations / 维护模式持仓清零）才结束
+        """
         interval = settings.POLL_INTERVAL if interval is None else float(interval)
         guard_interval = max(0.1, float(settings.MONITOR_INTERVAL_S))
         n = 0
         next_cycle = time.monotonic()
-        while iterations is None or n < iterations:
-            now_m = time.monotonic()
-            if n == 0 or now_m >= next_cycle:
-                n += 1
-                self._log(f"===== 第 {n} 轮 =====")
-                out = self.run_once()
-                if out.get("halted"):
-                    self._log("引擎已停机：人工排查后加 --clear-halt 再启动")
-                    break
-                if iterations is not None and n >= iterations:
-                    break
-                next_cycle = time.monotonic() + interval
-                continue
+        exit_reason = "finished"
+        self._hb_started_wall = time.time()
+        self._hb_cycle = 0
+        self._hb_errors = 0
+        self._hb_last_error = ""
+        self._hb_last_error_ts = 0.0
+        self._hb_last_cycle_ts = 0.0
+        self._hb_last_guard_ts = 0.0
+        maintain_only = bool(self.maintain_only)
+        if maintain_only and not self.store.positions:
+            self._log("维护模式：当前无持仓，无需维护，退出")
+            exit_reason = "maintain_flat"
+            self._heartbeat_write(running=False, mode="stopped", exit_reason=exit_reason)
+            return
+        if maintain_only:
+            self._log(f"维护模式：仅维护 {len(self.store.positions)} 个现有持仓（每 {guard_interval:g}s 巡检 + "
+                      f"每 {interval:g}s 盯市/离场策略，禁止新开空仓；持仓清零或停机后退出）")
+        self._heartbeat_write(mode="start")
+        try:
+            while iterations is None or n < iterations or maintain_only:
+                now_m = time.monotonic()
+                if n == 0 or now_m >= next_cycle:
+                    if maintain_only and not self.store.positions:
+                        self._log("维护模式：持仓已清零，退出")
+                        exit_reason = "maintain_flat"
+                        break
+                    n += 1
+                    self._hb_cycle = n
+                    self._log(f"===== 第 {n} 轮 =====")
+                    self._heartbeat_write(mode="cycle_start")
+                    try:
+                        out = self.run_once()
+                    except Exception as exc:  # noqa: BLE001
+                        n = max(0, n - 1)
+                        self._hb_errors += 1
+                        err_txt = f"run_once: {type(exc).__name__}: {exc}"
+                        self._hb_last_error = err_txt
+                        self._hb_last_error_ts = self._now()
+                        self._log(f"  ! 第 {n + 1} 轮执行异常（已隔离，引擎不退出，继续维护；"
+                                  f"连续异常 {self._hb_errors} 次）：{err_txt}")
+                        self._audit_event("ENGINE_ERROR", {
+                            "phase": "run_once", "cycle": n + 1, "error": err_txt,
+                            "consecutive_errors": self._hb_errors,
+                            "open_positions": len(self.store.positions),
+                            "note": "异常已隔离，下一拍重试并保持持仓巡检维护",
+                        })
+                        if self._hb_errors == 1 or self._hb_errors % 10 == 0:
+                            self._notify(
+                                f"引擎执行异常（已隔离继续维护，连续 {self._hb_errors} 次）：{err_txt}",
+                                key="engine-error-run-once", level="CRITICAL", force=self._hb_errors == 1,
+                            )
+                        try:
+                            self.store.save()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._heartbeat_write(mode="cycle_error")
+                        if maintain_only and not self.store.positions:
+                            self._log("维护模式：持仓已清零，退出")
+                            exit_reason = "maintain_flat"
+                            break
+                        next_cycle = time.monotonic() + interval
+                        continue
+                    self._hb_errors = 0
+                    self._hb_last_cycle_ts = self._now()
+                    self._heartbeat_write(mode="cycle_done")
+                    if out.get("halted") or self.store.halted:
+                        self._log("引擎已停机：人工排查后加 --clear-halt 再启动")
+                        exit_reason = "halted"
+                        break
+                    if maintain_only and not self.store.positions:
+                        self._log("维护模式：持仓已清零，退出")
+                        exit_reason = "maintain_flat"
+                        break
+                    if iterations is not None and n >= iterations and not maintain_only:
+                        if self.store.positions:
+                            if (bool(getattr(settings, "MAINTAIN_AFTER_ITERATIONS", True))
+                                    and not bool(self.exit_after_iterations)):
+                                maintain_only = True
+                                self.maintain_only = True
+                                msg = (f"迭代轮数 {iterations} 已到，但仍有 {len(self.store.positions)} 个持仓 "
+                                       f"→ 自动进入维护模式（每 {guard_interval:g}s 巡检 + 每 {interval:g}s "
+                                       f"盯市/离场策略，禁止新开空仓；持仓清零或停机后退出）")
+                                self._log(msg)
+                                self._audit_event("MAINTAIN_MODE", {
+                                    "reason": "iterations_done_with_positions",
+                                    "iterations": int(iterations),
+                                    "positions": [{"id": p.id, "coin": p.coin}
+                                                  for p in self.store.positions],
+                                })
+                                self._notify(msg, key="maintain-mode", level="WARN")
+                                self._heartbeat_write(mode="maintain_start")
+                            else:
+                                self._report_stop_with_positions("exit_after_iterations")
+                                exit_reason = "exit_after_iterations"
+                                break
+                        else:
+                            exit_reason = "iterations_done"
+                            break
+                    next_cycle = time.monotonic() + interval
+                    continue
 
-            if self.store.positions:
-                guard = self.run_guard_once()
-                if guard.get("halted"):
-                    self._log("引擎已停机：人工排查后加 --clear-halt 再启动")
-                    break
-            remaining = max(0.0, next_cycle - time.monotonic())
-            time.sleep(min(guard_interval, remaining) if remaining > 0 else 0.05)
+                if self.store.positions:
+                    try:
+                        guard = self.run_guard_once()
+                    except Exception as exc:  # noqa: BLE001
+                        self._hb_errors += 1
+                        err_txt = f"guard_once: {type(exc).__name__}: {exc}"
+                        self._hb_last_error = err_txt
+                        self._hb_last_error_ts = self._now()
+                        self._log(f"  ! 持仓巡检异常（已隔离，下一拍继续巡检维护；"
+                                  f"连续异常 {self._hb_errors} 次）：{err_txt}")
+                        self._audit_event("ENGINE_ERROR", {
+                            "phase": "guard_once", "cycle": n, "error": err_txt,
+                            "consecutive_errors": self._hb_errors,
+                            "open_positions": len(self.store.positions),
+                            "note": "巡检异常已隔离，下一拍继续巡检持仓",
+                        })
+                        if self._hb_errors == 1 or self._hb_errors % 10 == 0:
+                            self._notify(
+                                f"持仓巡检异常（已隔离并继续重试，连续 {self._hb_errors} 次）：{err_txt}",
+                                key="engine-error-guard-once", level="CRITICAL",
+                                force=self._hb_errors == 1,
+                            )
+                    else:
+                        self._hb_errors = 0
+                        self._hb_last_guard_ts = self._now()
+                        if guard.get("halted") or self.store.halted:
+                            self._log("引擎已停机：人工排查后加 --clear-halt 再启动")
+                            exit_reason = "halted"
+                            break
+                    self._heartbeat_write(mode="guard")
+                else:
+                    self._heartbeat_write(mode="idle")
+                remaining = max(0.0, next_cycle - time.monotonic())
+                time.sleep(min(guard_interval, remaining) if remaining > 0 else 0.05)
+        finally:
+            self._heartbeat_write(running=False, mode="stopped", exit_reason=exit_reason)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="CEX 跨所资费套利 24/7 引擎（默认 DRY_RUN 纸面）")
-    ap.add_argument("--iterations", type=int, default=0, help="运行轮数，0=常驻")
+    ap.add_argument("--iterations", type=int, default=0,
+                    help="运行轮数，0=常驻；有限轮次结束后若仍有持仓将自动进入维护模式（见 --exit-after-iterations）")
+    ap.add_argument("--maintain-only", action="store_true",
+                    help="维护模式：只维护现有持仓（5s 巡检+盯市/离场策略，禁止新开空仓）；无持仓直接退出，持仓清零或停机后退出")
+    ap.add_argument("--exit-after-iterations", action="store_true",
+                    help="--iterations 用完后即使仍有持仓也立即退出（默认自动进入维护模式；退出会显著告警）")
     ap.add_argument("--interval", type=float, default=settings.POLL_INTERVAL, help="轮询间隔秒")
     ap.add_argument("--pages", type=int, default=settings.PAGES, help="每轮信号拉取页数")
     ap.add_argument("--min-apr", type=float, default=None, help="覆盖 MIN_APR")
@@ -2653,11 +3790,27 @@ def main(argv: list[str] | None = None) -> int:
     price_history = SpreadHistoryProvider() if settings.PRICE_CONV_ENABLED else None
     ledger = AuditLedger(state_path.parent)
     funding_history = FundingHistoryProvider() if settings.FUNDING_SPIKE_ENABLED else None
+    basis_service = None
+    try:
+        basis_enabled = bool(getattr(settings, "BASIS_MODEL_ENABLED", True))
+        basis_backfill = bool(getattr(settings, "BASIS_BACKFILL_ENABLED", True))
+        basis_store = BasisHistoryStore(state_path.parent / "basis_history")
+        basis_provider = BasisHistoryProvider() if (basis_enabled and basis_backfill) else None
+        basis_service = BasisHistoryService(
+            store=basis_store, provider=basis_provider,
+            enabled=basis_enabled, backfill_enabled=basis_backfill,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"基差模型初始化失败（已禁用，不影响交易）：{exc}")
+        basis_service = BasisHistoryService(enabled=False, backfill_enabled=False)
     log_file = None if args.no_log_file else settings.LOG_DIR / f"engine_{datetime.now():%Y%m%d}.log"
     engine = ArbEngine(listener, executor, clients, store, policy,
                        log_fn=print, log_file=log_file, pages=args.pages,
                        price_history=price_history, ledger=ledger,
-                       funding_history=funding_history)
+                       funding_history=funding_history, basis_service=basis_service,
+                       heartbeat_path=state_path.parent / f"{state_path.stem}_heartbeat.json")
+    engine.maintain_only = bool(args.maintain_only)
+    engine.exit_after_iterations = bool(args.exit_after_iterations)
     if args.clear_halt:
         engine._audit_event("STATE_TRANSITION", {
             "from": rs.HALTED, "to": clear_next, "reason": "人工清除停机",
@@ -2695,6 +3848,9 @@ def main(argv: list[str] | None = None) -> int:
         elif not store.positions and cur == rs.RECOVERING:
             engine._set_state(rs.NORMAL, "启动对账通过且无持仓，恢复 NORMAL", engine._now())
 
+    if rec.ok:
+        engine.check_stale_maintenance_on_start()
+
     live = any(c.live for c in clients.values())
     if live and settings.SANDBOX:
         mode = "模拟盘 DEMO（SANDBOX=true，不碰真钱）"
@@ -2728,8 +3884,14 @@ def main(argv: list[str] | None = None) -> int:
     entry_suffix = (" " + " ".join(entry_extras)) if entry_extras else ""
     print(f"入场：APR≥{listener.min_apr:.0f}% 成交额≥${listener.min_vol_usd:,.0f} "
           f"费率差≥{listener.min_gap_8h:g}%/8h{entry_suffix}")
-    print(f"退出：资费仓 gap≤0 或 APR<{policy.exit_min_apr:g}% 或未来{policy.horizon_h:g}h"
-          f"扣平仓成本净收益≤0 ×{policy.exit_confirm_cycles}轮确认；"
+    decay_rule_txt = (
+        f"资费衰减但仍为正(gap>0 且 APR<{policy.exit_min_apr:g}% 或未来{policy.horizon_h:g}h"
+        f"净收益≤0)→先吃完一次资费再与市场比较"
+        if policy.funding_decay_wait_settlement
+        else f"资费衰减×{policy.exit_confirm_cycles}轮确认退出"
+    )
+    print(f"退出：资费仓 资费翻转为亏损(gap≤0)→直接找机会平仓/轮换（确认 "
+          f"{max(1, int(policy.funding_flip_confirm_cycles))} 轮）；{decay_rule_txt}；"
           f"价差仓资费转负×{policy.price_exit_confirm_cycles}轮确认"
           f"（负资费入场需再恶化>{policy.price_neg_carry_worsen_exit_pct:g}%/8h） | "
           f"轮换：按年化净收益比较（资费仓两腿结算后比{policy.horizon_h:g}h共同窗口增量净收益，"
@@ -2754,7 +3916,11 @@ def main(argv: list[str] | None = None) -> int:
           f"价差极端变动≥{settings.HEDGE_GAP_EXTREME_PCT:g}%/强平距离≤{settings.HEDGE_LIQ_DIST_CLOSE_PCT:g}% → 立即市价平仓"
           f"{basis_risk_txt} | "
           f"结算前 {settings.EXIT_SETTLE_PRE_S:g}s / 后 {settings.EXIT_SETTLE_POST_S:g}s 保护{settle_scope} | "
-          f"数据连续失败≥{settings.MONITOR_STALE_PAUSE_CYCLES}轮自动暂停决策（恢复后自动继续）")
+          f"数据连续失败≥{settings.MONITOR_STALE_PAUSE_CYCLES}轮自动暂停决策（恢复后自动继续） | "
+          f"心跳 {engine.heartbeat_path}（过期阈值 {settings.HEARTBEAT_STALE_S:g}s） | "
+          f"轮次用完仍有持仓→{'自动进入维护模式' if settings.MAINTAIN_AFTER_ITERATIONS else '退出并告警'}"
+          f"{'（本次 --exit-after-iterations 强制退出）' if args.exit_after_iterations else ''}"
+          f"{'；本次 --maintain-only 仅维护现有持仓' if args.maintain_only else ''}")
     if settings.DELEVER_ENABLED:
         xfer = (f"盈利腿直连划转（{settings.TRANSFER_NETWORK}，最低提现 ${settings.TRANSFER_MIN_WITHDRAW_USDT:g}）"
                 if settings.TRANSFER_ENABLED else "直连划转已关闭")
@@ -2771,19 +3937,51 @@ def main(argv: list[str] | None = None) -> int:
           f"资费仓无价差保本下限、基差不计入成本；价差仓需高于保本下限） | "
           f"深度VWAP冲击≤{settings.ENTRY_MAX_DEPTH_IMPACT_BPS:g}bps（{'开' if settings.ENTRY_DEPTH_CHECK else '关'}） | "
           f"收益腿TTF保护 {settings.PROFIT_LEG_TTF_GUARD_S:g}s | {engine.alerts.describe()}")
+    print(f"基差模型：{'开启' if basis_service.enabled else '关闭'}（第一阶段仅记录/展示/审计，不参与排序/开仓/轮换/强平） | "
+          f"按需拉取交易所公开 {settings.BASIS_BAR_MIN:g}m K 线 "
+          f"{settings.BASIS_HISTORY_DAYS:g}d（不落全市场） | 缓存 {settings.BASIS_CACHE_S:g}s | "
+          f"持仓留痕间隔 {settings.BASIS_LIVE_RECORD_INTERVAL_S:g}s | "
+          f"历史目录 {state_path.parent / 'basis_history'} | 综合预期窗口 {engine._basis_expected_horizon()[0]}")
     print(f"状态文件 {store.path} | 间隔 {args.interval:g}s")
     print("=" * 100)
     if store.halted:
         engine._log(f"[已停机] {store.halt_reason} —— 排查后加 --clear-halt 恢复")
 
+    stop_reason = "process_exit"
+    rc = 0
     try:
         engine.run_forever(iterations=args.iterations or None, interval=args.interval)
+        if store.halted:
+            stop_reason = "halted"
+        elif store.positions:
+            stop_reason = ("exit_after_iterations" if engine.exit_after_iterations
+                           else "stopped_with_open_positions")
+        else:
+            stop_reason = ("maintain_flat" if engine.maintain_only else "iterations_done")
+        engine._report_stop_with_positions(stop_reason)
     except KeyboardInterrupt:
+        stop_reason = "keyboard_interrupt"
         engine._log("收到 Ctrl+C，保存状态退出")
+        engine._report_stop_with_positions(stop_reason)
+    except Exception as exc:  # noqa: BLE001
+        stop_reason = f"fatal_error: {type(exc).__name__}: {exc}"
+        rc = 1
+        err_txt = f"{type(exc).__name__}: {exc}"
+        engine._log(f"! 引擎主循环异常退出：{err_txt}")
+        engine._audit_event("ENGINE_FATAL", {"error": err_txt, "reason": stop_reason})
+        engine._notify(f"引擎主循环异常退出：{err_txt}", key="engine-fatal", level="CRITICAL", force=True)
+        engine._report_stop_with_positions(stop_reason)
     finally:
-        store.save()
+        try:
+            store.save()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            engine._heartbeat_write(running=False, mode="stopped", exit_reason=stop_reason)
+        except Exception:  # noqa: BLE001
+            pass
         engine.alerts.close(timeout=2.0)
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """24 小时引擎 + 轮换策略自检（全纸面 + 合成信号源 + 假时钟，不联网、不下真单）。
 
 场景：
-  A. 完整生命周期：开 A → 最短持有期内不轮换 → 换到更优 B → 优势消失 2 轮确认平仓 → 冷却 → 再开 A
+  A. 完整生命周期：开 A → 最短持有期内不轮换 → 换到更优 B → 资费翻转为亏损当轮平仓 → 冷却 → 再开 A
   B. 候选优势不足以覆盖切换成本 → 继续持有
   C. 平仓遇单腿拒单 → 补单成功
   D. 平仓某腿持续拒单 → CLOSE_NAKED → 引擎停机且持久化
@@ -198,7 +198,7 @@ def expect(results: list[bool], title: str, cond: bool, detail: str = "") -> Non
 
 # ====================================================================== 场景 A
 def scenario_lifecycle(results: list[bool]) -> None:
-    print("\n场景 A：开仓 → 最短持有 → 轮换更优 → 优势消失平仓 → 冷却 → 再开仓")
+    print("\n场景 A：开仓 → 最短持有 → 轮换更优 → 资费翻转为亏损立即平仓 → 冷却 → 再开仓")
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
@@ -290,43 +290,36 @@ def scenario_lifecycle(results: list[bool]) -> None:
                out["actions"][0].type == "HOLD" and total_calls(clients) == calls0,
                f"{out['actions'][0].type} {out['actions'][0].reason}")
 
-        # ---- 第 5 轮（+23min）：B 费率崩塌 → 第 1 轮只记 streak，不平仓 ----
+        # ---- 第 5 轮（+23min）：B 资费直接翻转为亏损（gap -0.5≤0）→ 当轮直接 CLOSE ----
         clock.advance(2 * 60)
         src.opps = []
         src.quotes = {"B": [make_quote("B", [("gate", -0.5, 2.0), ("bybit", -1.0, 2.0)])]}
         out = eng.run_once()
-        expect(results, "优势消失第 1 轮：待确认，不平仓",
-               out["actions"][0].type == "HOLD" and "待确认 1/2" in out["actions"][0].reason
-               and len(store.positions) == 1,
-               f"{out['actions'][0].type} {out['actions'][0].reason}")
-        expect(results, "持仓实时 APR 转负", store.positions[0].last_apr_pct < 0,
-               f"{store.positions[0].last_apr_pct:.1f}%")
-
-        # ---- 第 6 轮（+24min）：连续第 2 轮低于阈值 → CLOSE ----
-        clock.advance(60)
-        out = eng.run_once()
         act = out["actions"][0]
-        expect(results, "优势消失连续 2 轮 → CLOSE", act.type == "CLOSE", f"{act.type} {act.reason}")
+        expect(results, "资费翻转为亏损（gap≤0）→ 当轮直接 CLOSE",
+               act.type == "CLOSE" and "资费翻转为亏损" in act.reason
+               and "直接平仓" in act.reason and "无合格替代" in act.reason,
+               f"{act.type} {act.reason}")
         expect(results, "B 已平仓、客户端全部归零",
                len(store.positions) == 0 and is_flat(clients),
                f"positions={len(store.positions)}")
         trade_b = store.trades[-1] if store.trades else {}
-        expect(results, "B 的平仓记录入账（原因含优势消失）",
+        expect(results, "B 的平仓记录入账（原因含资费翻转为亏损、含资费预估）",
                len(store.trades) == 2 and trade_b.get("coin") == "B"
-               and "优势消失" in trade_b.get("reason", "")
+               and "资费翻转为亏损" in trade_b.get("reason", "")
                and trade_b.get("funding_est_usd", 0) > 0,
                str({k: trade_b.get(k) for k in ("coin", "held_min", "funding_est_usd", "reason")}))
         expect(results, "B 进入冷却", store.in_cooldown("B", clock.now()))
 
-        # ---- 第 7 轮（+25min）：空仓、无信号 → NONE ----
-        clock.advance(60)
+        # ---- 第 6 轮（+25min）：空仓、无信号 → NONE ----
+        clock.advance(2 * 60)
         src.quotes = {}
         out = eng.run_once()
         expect(results, "空仓且无候选 → NONE",
                out["actions"][0].type == "NONE" and len(store.positions) == 0,
                f"{out['actions'][0].type} {out['actions'][0].reason}")
 
-        # ---- 第 8 轮（+56min）：A 冷却期满（到 +50min）→ 重新开仓 ----
+        # ---- 第 7 轮（+56min）：A 冷却期满（到 +50min）→ 重新开仓 ----
         clock.advance(31 * 60)
         src.opps = [opp_a()]
         src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
@@ -382,16 +375,11 @@ def scenario_close_retry(results: list[bool]) -> None:
         src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
         src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
         eng.run_once()
-        # 费率差归零 → 2 轮确认后平仓
+        # 费率差归零（gap=0 翻转为亏损）→ 当轮直接平仓；bybit 平空腿的 BUY reduce-only 第一次被拒 → 补单
         clock.advance(60)
         src.opps = []
         src.quotes = {"A": [make_quote("A", [("binance", -2.0, 1.0), ("bybit", -2.0, 1.0)])]}
-        out = eng.run_once()
-        expect(results, "第 1 轮低于阈值只待确认", out["actions"][0].type == "HOLD"
-               and len(store.positions) == 1)
-        # 第 2 轮：bybit 平空腿的 BUY reduce-only 第一次被拒
         clients["bybit"].reject(BUY, times=1)
-        clock.advance(60)
         out = eng.run_once()
         rep = out["reports"][0]
         expect(results, "首轮单腿拒单 → 补单后 CLOSED",
@@ -416,8 +404,6 @@ def scenario_close_naked_halt(results: list[bool]) -> None:
         clock.advance(60)
         src.opps = []
         src.quotes = {"A": [make_quote("A", [("binance", -2.0, 1.0), ("bybit", -2.0, 1.0)])]}
-        eng.run_once()
-        clock.advance(60)
         clients["bybit"].reject(BUY, times=10 ** 6)   # bybit 空头腿永远平不掉
         out = eng.run_once()
         rep = out["reports"][0]
@@ -525,13 +511,11 @@ def scenario_multiplier(results: list[bool]) -> None:
                and abs(pos.notional_usd - exp_notional) < 4.0,
                f"qty={pos.qty:g} 多/空={pos.qty_long_base:g}/{pos.qty_short_base:g} "
                f"notional={pos.notional_usd:.2f}" if pos else "no pos")
-        # 费率差归零 2 轮 → 平仓，两腿各自归零
+        # 费率差归零（gap=0 翻转亏损）→ 当轮直接平仓，两腿各自归零
         clock.advance(60)
         src.opps = []
         src.quotes = {"T": [make_quote("T", [("binance", -1.0, px_unit, 1.0),
                                              ("bybit", -1.0, px_1000, 1000.0)])]}
-        eng.run_once()
-        clock.advance(60)
         out = eng.run_once()
         rep = out["reports"][0] if out["reports"] else None
         expect(results, "乘数不同的仓位也能干净平掉（两腿归零、有成交记录）",
@@ -1462,7 +1446,7 @@ def scenario_funding_hard_exit_and_rotate_window(results: list[bool]) -> None:
            pol.funding_carry_gone(p_rev) and "资费反转" in why_rev and "≤ 0" in why_rev,
            f"reason={why_rev}")
 
-    # 引擎：exit_min_apr=0 时仅因未来窗口扣平仓成本净收益 ≤ 0 也会确认退出
+    # 引擎：资费衰减但仍为正收益 → 暂不退出，先吃完一次资费再与市场比较
     with tempfile.TemporaryDirectory() as tmp:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(
@@ -1475,13 +1459,17 @@ def scenario_funding_hard_exit_and_rotate_window(results: list[bool]) -> None:
                f"action={out['actions'][0].type}")
         clock.advance(60)
         src.opps = []
-        src.quotes = {"A": [make_quote("A", [("binance", -0.01, 1.0), ("bybit", 0.0, 1.0)])]}
+        next_ts = BASE_T + 3600.0  # 两腿尚未完成开仓后首次结算
+        src.quotes = {"A": [make_quote("A", [
+            ("binance", -0.01, 1.0, 1.0, 8.0, next_ts),
+            ("bybit", 0.0, 1.0, 1.0, 8.0, next_ts),
+        ])]}
         out = eng.run_once()
         act = out["actions"][0]
-        expect(results, "引擎盯市 gap=1/1：未来净收益 -0.115% ≤ 0 → 连续 1 轮确认 CLOSE",
-               act.type == "CLOSE" and "优势消失" in act.reason
-               and "未来24h扣平仓成本净收益" in act.reason and "≤ 0" in act.reason
-               and len(store.positions) == 0 and is_flat(clients),
+        expect(results, "引擎盯市 gap=+0.01：衰减但仍为正收益且未吃资费 → HOLD 等吃完一次资费再比较",
+               act.type == "HOLD" and "资费衰减但仍为正收益" in act.reason
+               and "先吃完一次资费" in act.reason and "仍为正收益暂不退出" in act.reason
+               and len(store.positions) == 1 and not is_flat(clients),
                f"action={act.type} reason={act.reason}")
 
     # 引擎：共同 24h 窗口增量净收益 + 最小优势门槛（默认 max($0.10, 0.10%×250=$0.25)）

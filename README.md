@@ -36,6 +36,8 @@ core/runtime_state.py       五态运行状态机定义 NORMAL/DEGRADED/RECOVERI
 core/policy.py              轮换决策：开仓 / 持有 / 优势消失平仓 / 更优机会轮换（纯逻辑可测）
 core/funding.py             直连白名单划转状态机（期货→现货→提现→到账→现货→期货；防重复提现/持久化）
 core/maintenance.py         启动强制对账、收益腿 TTF 保护、结算窗口、5 秒持仓巡检与分级风控
+core/basis.py               基差收益模型：归一化/三口径基差/1-24h 预测/三情景综合预期/平仓归因/持仓监控/基差状态
+core/basis_history.py       按需向五所公开 K 线拉取两腿历史并缓存；仅候选/开仓/持仓组合实时留痕与账本关联
 core/alerts.py              单向 Webhook 告警（通用/Telegram/Discord/企业微信；未配置关闭、异步去重、脱敏日志）
 core/data_quality.py        开仓前数据质量独立硬门槛（无综合评分；任一关键项失败即拒开）
 core/cashflow.py            资金费逐笔现金流模拟 6/12/24h + 已观测结算对账（只展示/审计，不改决策）
@@ -60,6 +62,9 @@ test_delever.py             强平预防自检（分级减仓/直连划转/防�
 test_maintenance.py         维护自检（结算窗口、启动对账、收益腿 TTF、持仓巡检等）
 test_optimizations.py       本轮优化自检（实时复验/深度、强对账、幂等单号/结果不明/查单恢复、五所查单撤单、盘口时间戳质量、单向告警、TTF，全离线）
 test_new_features.py        审查项 1/2/4/5/6/7/8 独立场景自检（多窗口统计/现金流/尖峰/数据质量/账本/状态机/离线回测，全离线）
+test_basis_model.py         基差收益模型 12 场景自检（对齐/三口径/预测/综合预期/归因/监控/不变项，全离线）
+test_funding_rules.py       资费翻转/衰减规则自检（翻转当轮平仓或轮换、衰减先吃完一次资费再比较、旧开关回退、价差仓不变）
+test_workflow_maintenance.py 工作流维护自检（异常隔离/心跳/有限轮次自动维护/退出告警/--maintain-only/启动 stale 检查）
 testnet_probe.py            模拟盘联调探针（只打各所 testnet/demo：只读检查 + 可选最小下单往返）
 ```
 
@@ -82,6 +87,9 @@ python test_maintenance.py      # 维护：结算窗口 / 启动对账 / 收益�
 python test_optimizations.py    # 本轮优化：实时复验与深度 / 启动强对账 / 幂等与结果不明 / 告警 / TTF
 python test_new_features.py     # 审查项 1/2/4/5/6/7/8 全部场景（全离线）
 python test_new_features.py 8   # 单独跑第 8 项（可传任意子集：1 2 4 5 6 7 8）
+python test_basis_model.py      # 基差收益模型 12 场景（全离线）
+python test_funding_rules.py    # 资费翻转/衰减退出规则（全离线）
+python test_workflow_maintenance.py  # 巡检维护/心跳/异常隔离/有限轮次自动维护（全离线）
 
 # 2.5) 模拟盘联调（先在 .env 填 *_SANDBOX_API_* 模拟盘密钥；只打模拟盘，不碰实盘）
 python testnet_probe.py                 # 只读：连通 / 合约规格 / 盘口 / 余额 / 费率档 / 设杠杆
@@ -90,7 +98,9 @@ python testnet_probe.py --exchanges bybit,okx --order
 
 # 3) 24 小时引擎（默认纸面 DRY_RUN，每 60 秒一轮）
 python engine.py                          # 常驻；Ctrl+C 保存状态退出
-python engine.py --iterations 3 --interval 10   # 只跑 3 轮冒烟
+python engine.py --iterations 3 --interval 10   # 只跑 3 轮冒烟；用完仍有持仓默认自动转维护模式直至持仓清零
+python engine.py --iterations 1 --exit-after-iterations   # 跑完指定轮次强制退出（仍有持仓会 CRITICAL 告警；也可设 MAINTAIN_AFTER_ITERATIONS=false）
+python engine.py --maintain-only          # 只维护现有持仓：跳过所有新开仓动作，运行 5s 巡检+周期盯市/离场，持仓清零后退出
 python engine.py --reset-state            # 清空纸面状态重来
 python engine.py --clear-halt             # 人工处理完裸仓/对账问题后解除停机
 python engine.py --reconcile              # 仅核对账本与交易所实际持仓并退出（0=一致，2=不一致/查询失败；不改账本/仓位）
@@ -281,7 +291,9 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 
 | 情况 | 动作 | 条件 |
 |---|---|---|
-| 资费仓优势消失 | **CLOSE / ROTATE** | 硬退出条件任一成立并连续 `EXIT_CONFIRM_CYCLES` 轮确认：基差资费 `gap_8h ≤ 0`（反转/消失）或 `live_APR < EXIT_MIN_APR`（默认 60%）或未来 `ROTATE_HORIZON_H` 扣平仓成本净收益 `≤ 0`；有合格资费候选直接换，否则平仓 |
+| 资费仓翻转为亏损 | **CLOSE / ROTATE** | 实时 `gap_8h ≤ 0`（多腿付费/空腿收款倒挂，直接资费亏损）连续 `FUNDING_FLIP_EXIT_CONFIRM_CYCLES`（默认 1=当轮直接执行）后立刻处理：有合格资费候选且允许开新仓 → ROTATE 换盈利机会；无合格替代/基差告警/风险暂停/单日上限 → 直接 CLOSE 寻找下一个盈利机会；`gap` 回升为正收益时翻转计数清零；仍受结算窗口/TTF 执行保护 |
+| 资费衰减但仍盈利 | **HOLD / CLOSE / ROTATE** | `gap_8h > 0` 但 `live_APR < EXIT_MIN_APR` 或未来 `ROTATE_HORIZON_H` 扣平仓成本净收益 `≤ 0`：默认（`FUNDING_DECAY_WAIT_SETTLEMENT=true`）先持有，**吃完一次资费**（两腿均完成开仓后各自首次结算）再与市场候选按共同窗口增量比较，更优才换、否则继续持有；设为 `false` 回退旧行为（连续 `EXIT_CONFIRM_CYCLES` 轮确认退出） |
+| 资费仓原优势消失确认 | **CLOSE / ROTATE** | 未启用衰减等待结算时（`FUNDING_DECAY_WAIT_SETTLEMENT=false`）：`gap_8h ≤ 0`、`live_APR < EXIT_MIN_APR` 或未来窗口净收益 `≤ 0` 连续 `EXIT_CONFIRM_CYCLES` 轮确认后退出；有合格候选直接换，否则平仓 |
 | 资费仓更优机会 | **ROTATE** | 两腿都完成结算 + 满 `MIN_HOLD_MIN` 后，候选池与当前仓在同一未来窗口 `ROTATE_HORIZON_H` 比较「共同窗口增量 USD」（`rotate_advantage_usd`）并降序选最优；增量需 `≥ max(ROTATE_MIN_ADVANTAGE_USD, ROTATE_MIN_ADVANTAGE_PCT%×名义)` 才换；旧仓平仓成本在两分支抵消，沉没开仓成本不重复扣。年化只用于展示，不用于已有持仓的换仓排序 |
 | 价差仓资费消失 | **HOLD / CLOSE / ROTATE** | 正资费入场仓：`funding_carry_gone`（`gap_8h ≤ 0`、或低于 `PRICE_EXIT_MIN_APR`、或未来窗口扣平仓成本净收益 `≤ 0`）连续 `PRICE_EXIT_CONFIRM_CYCLES` 轮确认后退出；入场即负资费仓：两腿资费比入场再恶化超过 `PRICE_NEG_CARRY_WORSEN_EXIT_PCT`（默认 1%/8h）并连续确认才退出；有合格资费候选则换 |
 | 价差仓价差收窄 | **HOLD / ROTATE** | `剩余价差收敛面值 × PRICE_SPREAD_HAIRCUT + 下一笔资费触发` **严格小于**市场最优资费套利的共同窗口净收益 USD（候选与备选同样按 `rotate_advantage_usd` 降序、且增量需超过上述最小优势）时，平价差仓转做套利；否则继续持有 |
@@ -327,6 +339,20 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
   再评估；过期时间戳按该腿结算周期（1/4/8h）滚动到下一次结算再判断
 - 延后时日志记录 `离场保护：...普通/轮换离场延后至 HH:MM:SS 再评估（紧急风控/分级减仓不受限）`
 - **紧急风控、分级减仓、强平/ADL 处理不受 TTF 窗口限制**，始终优先执行；TTF 只影响普通 `CLOSE` / `ROTATE`
+
+### 巡检维护、心跳与异常隔离（工作流不中断）
+- **异常隔离不退出**：每轮 `run_once` 与每拍 5 秒持仓巡检 `run_guard_once` 均单独 try/except；异常只记录日志、写账本 `ENGINE_ERROR`（`phase="run_once"` / `"guard_once"`）、发 `engine-error-*` CRITICAL 告警并继续下一轮/下一拍，绝不因单次网络/接口异常停止维护；`halted`、裸仓等账本级异常仍按原规则停机。
+- **心跳文件**：引擎运行时原子写 `<state 文件名>_heartbeat.json`（默认 `data/state_heartbeat.json`；随 `--state` 变化），包含 `pid/running/mode/cycle/open_positions/positions/halted/maintain_only/last_cycle_ts/last_guard_ts/consecutive_errors/last_error/exit_reason` 等；正常退出在 `finally` 中写 `running=false`。`--status` 输出 `heartbeat` / `maintenance` 字段与诊断告警。
+- **启动 stale 检查**：有持仓启动时若未发现心跳文件、上次进程已退出（`running=false`）或心跳停止超过 `HEARTBEAT_STALE_S`（默认 60s）→ 日志 ⚠、账本 `STALE_MAINTENANCE_ON_START`、`stale-maintenance` WARN 告警，提示持仓可能未被巡检维护并立即恢复巡检；心跳的 `open_positions`/`positions` 与当前账本不一致时同样告警。
+- **有限轮次自动维护**：`--iterations N` 用完仍有持仓时，默认（`MAINTAIN_AFTER_ITERATIONS=true` 且未加 `--exit-after-iterations`）自动进入维护模式：继续每 `MONITOR_INTERVAL_S` 巡检 + 每轮盯市/离场策略（可 ROTATE/CLOSE），**禁止新开空仓**（跳过 OPEN 动作），直到持仓清零（`exit_reason="maintain_flat"`）或引擎停机（`halted`）；进入时写 `MAINTAIN_MODE` 审计与 `maintain-mode` WARN 告警。
+- **强制退出持仓告警**：加 `--exit-after-iterations` 或设 `MAINTAIN_AFTER_ITERATIONS=false` 时，轮次用完立即退出；若仍有持仓 → 日志 `! 引擎退出时仍有 n 个持仓未被维护…`、账本 `ENGINE_STOP_WITH_POSITIONS`、`stop-with-positions` CRITICAL 告警（同一进程内幂等）；`halted` 退出同样写心跳 `exit_reason="halted"`。
+- **`--maintain-only`**：独立维护模式，不要求先开仓/轮次；跳过空仓新开仓动作（`act.type=="OPEN"`），仅维持现有持仓的 5 秒巡检、盯市与离场/轮换（`CLOSE` 直接平仓；`ROTATE` 为先平旧后开新的换仓，不增加仓位名额，仍按策略与最小优势门槛执行）；无持仓时立即退出（`maintain_flat`）。
+
+### 基差收益模型（`core/basis.py` / `core/basis_history.py`，只记录/展示/审计）
+- **数据来源**：不本地保存全市场历史；仅在候选开仓前、实际开仓、持仓时按需向两腿交易所公开 1h K 线接口拉取最近 `BASIS_HISTORY_DAYS=30` 天历史，按时间戳对齐并归一化为可执行基差；同组合缓存复用（`BASIS_CACHE_S`），失败按 `BASIS_BACKFILL_RETRY_S` 重试；**ArtemonTools 不参与可执行/成交基差**。
+- **三口径**：观察基差 `observation_basis`、可执行基差 `executable_basis`（按盘口/滑点/费用可成交口径）、成交基差 `fill_basis`；基差身份 `basis_identity` 含两腿交易所/合约/乘数/数量对齐。
+- **预测与状态**：固定 1/4/8/12/24h 期限 `HORIZONS_H` 输出预测；统计样本不足标 `insufficient` 不输出预测值；基差状态 `FAVORABLE / NEUTRAL / ADVERSE / EXTREME_ADVERSE`，三情景（不变/收敛至0/顺向）与综合预期 `expected_net_pnl`；持仓监控 `position_basis_snapshot`、实际收益归因 `basis_pnl_attribution` / `directional_basis_pnl`。
+- **实时留痕**：仅实际开仓/持仓组合按 `BASIS_LIVE_RECORD_INTERVAL_S` 记录观察点并写账本关联 `trade_id`（`BASIS_*` 事件），历史落盘 `data/basis_history/`；所有新字段仅用于记录/展示/审计，**不改变候选排序与自动交易决策**。
 
 ### 风控闸
 - **最少持有期** `MIN_HOLD_MIN`：期内不因「更优机会」轮换，但仍响应「优势消失」
@@ -405,6 +431,10 @@ PRICE_CONV_SANITY_TOL_PCT=2.0  # 历史最新价差与信号偏差绝对容差�
 PRICE_CONV_SANITY_RATIO=0.5    # 或按信号价差比例容差
 MONITOR_STALE_WARN_CYCLES=3
 MONITOR_STALE_PAUSE_CYCLES=12  # 连续取不到完整持仓/标记价 → 自动暂停决策，恢复自动继续
+FUNDING_FLIP_EXIT_CONFIRM_CYCLES=1  # 资费翻转为亏损(gap≤0)连续 N 轮确认后直接平仓/轮换（默认 1=当轮）
+FUNDING_DECAY_WAIT_SETTLEMENT=true  # 资费衰减但仍为正：true=先吃完一次资费再比较；false=旧行为
+MAINTAIN_AFTER_ITERATIONS=true      # --iterations 用完后仍有持仓自动进入维护模式（禁止新开空仓，直到清零/停机）
+HEARTBEAT_STALE_S=60                # 心跳过期阈值（秒）；启动/--status 据此告警有持仓但未维护
 MAX_FUNDING_AGE_S=180          # 资金费率信号最大年龄（秒），超过拒绝开仓；0=关闭
 MAX_CONTRACT_MULT_DIFF_PCT=1.0 # 信号乘数 vs 交易所实时规格允许偏差（%）
 FUNDING_SPIKE_ENABLED=true     # 72h 资金费尖峰检测（只记录/告警，不改排序与开仓）

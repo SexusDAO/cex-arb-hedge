@@ -125,6 +125,14 @@ PAGES = _i("PAGES", 1)                              # 每轮信号拉取页数�
 MAX_POSITIONS = _i("MAX_POSITIONS", 1)              # 同时持有的对冲仓位上限
 EXIT_MIN_APR = _f("EXIT_MIN_APR", 60.0)             # 持仓实时 APR 低于此值 → 优势消失，准备平仓
 EXIT_CONFIRM_CYCLES = _i("EXIT_CONFIRM_CYCLES", 2)  # 连续 N 轮低于阈值才确认，防单次抖动
+# 资费直接翻转为亏损(gap≤0)：连续 N 轮确认后直接找机会平仓/轮换；1=当轮直接执行
+FUNDING_FLIP_EXIT_CONFIRM_CYCLES = _i("FUNDING_FLIP_EXIT_CONFIRM_CYCLES", 1)
+# 资费衰减但仍为正收益(gap>0 且 APR<EXIT_MIN_APR 或未来净收益≤0)：True=先吃完一次资费再比较；False=旧行为按 EXIT_CONFIRM_CYCLES 退出
+FUNDING_DECAY_WAIT_SETTLEMENT = _b("FUNDING_DECAY_WAIT_SETTLEMENT", True)
+# --iterations 有限轮次用完后仍有持仓：True=自动进入维护模式（只维护不新开空仓）直到清零/停机；False=直接退出
+MAINTAIN_AFTER_ITERATIONS = _b("MAINTAIN_AFTER_ITERATIONS", True)
+# 心跳文件 <state名>_heartbeat.json 过期阈值（秒）；启动/状态检查据此判断持仓是否失维护
+HEARTBEAT_STALE_S = _f("HEARTBEAT_STALE_S", 60.0)
 EXIT_ON_INTERVAL_CHANGE = _b("EXIT_ON_INTERVAL_CHANGE", False)  # [默认关闭] 结算周期中途变化立即 CLOSE；关闭时仅记录告警
 ROTATE_HORIZON_H = _f("ROTATE_HORIZON_H", 24.0)     # 轮换按多少小时摊销「平旧+开新」成本
 ROTATE_COST_MULT = _f("ROTATE_COST_MULT", 1.5)      # 旧轮换安全倍数（现改为净时薪/价差对比，保留兼容）
@@ -231,6 +239,23 @@ def _horizons() -> tuple[float, ...]:
 
 CASHFLOW_HORIZONS_H = _horizons()
 CASHFLOW_LOG = _b("CASHFLOW_LOG", True)                       # 持仓每轮是否在日志打印 6/12/24h 预测
+
+# ---------------- 基差收益模型（第一阶段仅数据/分析/展示/审计，不参与开仓/排序/轮换/风控决策） ----------------
+BASIS_MODEL_ENABLED = _b("BASIS_MODEL_ENABLED", True)
+BASIS_BACKFILL_ENABLED = _b("BASIS_BACKFILL_ENABLED", True)       # 仅在候选/持仓组合上按需拉取公开 1h K 线，不落全市场
+BASIS_HISTORY_DAYS = _f("BASIS_HISTORY_DAYS", 30.0)
+BASIS_BAR_MIN = _f("BASIS_BAR_MIN", 60.0)
+BASIS_CACHE_S = _f("BASIS_CACHE_S", 900.0)                        # 同腿 K 线内存缓存秒数（按需刷新）
+BASIS_LIVE_RECORD_INTERVAL_S = _f("BASIS_LIVE_RECORD_INTERVAL_S", 300.0)  # 仅持仓/开仓实时观察留痕间隔
+BASIS_BACKFILL_RETRY_S = _f("BASIS_BACKFILL_RETRY_S", 900.0)
+BASIS_MIN_STATS_SAMPLES_24H = _i("BASIS_MIN_STATS_SAMPLES_24H", 12)
+BASIS_MIN_STATS_SAMPLES_7D = _i("BASIS_MIN_STATS_SAMPLES_7D", 48)
+BASIS_MIN_STATS_SAMPLES_30D = _i("BASIS_MIN_STATS_SAMPLES_30D", 120)
+BASIS_PRED_MIN_SAMPLES = _i("BASIS_PRED_MIN_SAMPLES", 24)
+BASIS_PRED_MIN_COND_SAMPLES = _i("BASIS_PRED_MIN_COND_SAMPLES", 8)
+BASIS_VELOCITY_WINDOW_H = _f("BASIS_VELOCITY_WINDOW_H", 1.0)
+BASIS_EXPECTED_HORIZON_H = _f("BASIS_EXPECTED_HORIZON_H", 24.0)   # 综合预期收益展示所用期限（1/4/8/12/24h 均保留）
+BASIS_HISTORY_DIR = DATA_DIR / "basis_history"
 
 
 def per_leg_notional_usd() -> float:

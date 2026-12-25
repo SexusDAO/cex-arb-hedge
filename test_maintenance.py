@@ -336,8 +336,8 @@ def scenario_settlement_guard(results: list[bool]) -> None:
         src.opps = []
         src.quotes = {"A": [make_quote("A", [("binance", -2.0, 1.0), ("bybit", -2.0, 1.0)])]}
         clock.advance(60)
-        eng.run_once()                       # 优势消失第 1 轮待确认
-        clock.advance(60)                    # t = BASE_T + 120，处于结算后窗口
+        eng.run_once()                       # 资费翻转为亏损：策略直接 CLOSE，但落在结算后窗口被延后
+        clock.advance(60)                    # t = BASE_T + 120，仍处于结算后窗口
         calls0 = total_calls(clients)
         out = eng.run_once()
         expect(results, "结算后 120s 策略要 CLOSE 但被离场保护延后，不下单、仓位保留",
@@ -394,11 +394,10 @@ def scenario_risk_pause_and_cost(results: list[bool]) -> None:
             "A": [make_quote("A", [("binance", -2.0, 1.0), ("bybit", -2.0, 1.0)])],
             "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
         }
-        eng.run_once()
-        clock.advance(60)
         out = eng.run_once()
-        expect(results, "风险暂停期：旧仓优势消失时只平仓、不轮换开新仓",
-               out["actions"][0].type == "CLOSE" and "风险暂停期间不开新仓" in out["actions"][0].reason
+        expect(results, "风险暂停期：旧仓资费翻转为亏损当轮立即只平仓、不轮换开新仓",
+               out["actions"][0].type == "CLOSE" and "资费翻转为亏损" in out["actions"][0].reason
+               and "风险暂停期间不开新仓" in out["actions"][0].reason
                and len(store.positions) == 0 and is_flat(clients) and store.daily.get("opens") == 1,
                f"{out['actions'][0].type} {out['actions'][0].reason} opens={store.daily.get('opens')}")
 

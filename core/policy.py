@@ -10,9 +10,14 @@
   0. [可选，默认关闭] 结算周期中途变化（交易所自动切 1h/4h 等）：
      仅当 EXIT_ON_INTERVAL_CHANGE=true 时 CLOSE 退出重估；默认只记录，
      继续按实时 APR 优势消失、结算窗口和风控规则处理。
-  1. 优势消失：资费仓 gap 反转/≤0、实时 APR < exit_min_apr、或未来 horizon_h
-     扣未来平仓成本后的净收益 ≤ 0，连续 exit_confirm_cycles 轮 →
-     有合格候选则 ROTATE，没有则 CLOSE。价差仓由价差仓资费失效规则处理。
+  1. 资费翻转亏损（gap ≤ 0，资费已倒挂）：直接找机会平仓/换仓（默认 1 轮确认，
+     FUNDING_FLIP_EXIT_CONFIRM_CYCLES），有合格候选则 ROTATE，没有/风险暂停/基差告警/
+     单日上限则 CLOSE；执行仍受结算窗口/收益腿 TTF 保护约束。
+  1a. 资费衰减但仍为正收益（gap > 0，但 APR < exit_min_apr 或未来 horizon_h 扣平仓
+     成本净收益 ≤ 0）：暂不退出，先持有到两腿都完成开仓后首次资费结算（吃完一次资费），
+     之后再按第 2 条共同窗口增量比较决定继续持有/轮换；关闭
+     FUNDING_DECAY_WAIT_SETTLEMENT 时回退旧规则（× exit_confirm_cycles 轮退出）。
+     价差仓由价差仓资费失效规则处理（不变）。
   2. 更优机会（已有持仓按同一未来窗口的共同窗口增量 USD 排序，年化只用于展示）：
      - 资费仓：两腿都完成结算后，按同一未来窗口（默认 ROTATE_HORIZON_H=24h）
        比较「继续持有净收益」与「平旧换新净收益」的增量 USD；两分支都持有到共同
@@ -187,6 +192,18 @@ def funding_carry_gone(apr_pct: float, gap_8h_pct: float, min_apr: float,
             or forward_net_pct <= 0.0)
 
 
+def funding_flip_loss(gap_8h_pct: float) -> bool:
+    """资费是否已直接翻转为亏损：空腿收款抵不过多腿付费（gap ≤ 0）。"""
+    return float(gap_8h_pct) <= 0.0
+
+
+def funding_decay_only(gap_8h_pct: float, apr_pct: float, min_apr: float,
+                       forward_net_pct: float) -> bool:
+    """资费衰减但仍为正收益：gap > 0 且（APR 低于阈值 或 未来扣平仓成本净收益 ≤ 0）。"""
+    return (float(gap_8h_pct) > 0.0
+            and (float(apr_pct) < float(min_apr) or float(forward_net_pct) <= 0.0))
+
+
 def position_leg_rates(pos: Position) -> tuple[float, float]:
     lr, sr = pos.last_long_rate_8h_pct, pos.last_short_rate_8h_pct
     gap = float(pos.last_gap_8h_pct or 0.0)
@@ -271,6 +288,8 @@ class RotationPolicy:
         *,
         exit_min_apr: float | None = None,
         exit_confirm_cycles: int | None = None,
+        funding_flip_confirm_cycles: int | None = None,
+        funding_decay_wait_settlement: bool | None = None,
         horizon_h: float | None = None,
         cost_mult: float | None = None,
         min_hold_min: float | None = None,
@@ -291,6 +310,12 @@ class RotationPolicy:
         self.exit_min_apr = settings.EXIT_MIN_APR if exit_min_apr is None else float(exit_min_apr)
         self.exit_confirm_cycles = (settings.EXIT_CONFIRM_CYCLES if exit_confirm_cycles is None
                                     else int(exit_confirm_cycles))
+        self.funding_flip_confirm_cycles = (
+            settings.FUNDING_FLIP_EXIT_CONFIRM_CYCLES if funding_flip_confirm_cycles is None
+            else int(funding_flip_confirm_cycles))
+        self.funding_decay_wait_settlement = (
+            settings.FUNDING_DECAY_WAIT_SETTLEMENT if funding_decay_wait_settlement is None
+            else bool(funding_decay_wait_settlement))
         self.horizon_h = settings.ROTATE_HORIZON_H if horizon_h is None else float(horizon_h)
         self.cost_mult = settings.ROTATE_COST_MULT if cost_mult is None else float(cost_mult)
         self.min_hold_min = settings.MIN_HOLD_MIN if min_hold_min is None else float(min_hold_min)
@@ -361,6 +386,29 @@ class RotationPolicy:
         if fwd <= 0.0:
             parts.append(f"未来{self.horizon_h:g}h扣平仓成本净收益 {fwd:+.3f}% ≤ 0")
         return f"优势消失(gap {gap:+.4f}%/8h，{'，'.join(parts)})"
+
+    def funding_flip_reason(self, pos: Position) -> str | None:
+        """资费直接翻转为亏损（gap ≤ 0）的说明；未翻转返回 None。"""
+        gap = float(pos.last_gap_8h_pct or 0.0)
+        if not funding_flip_loss(gap):
+            return None
+        apr = float(pos.last_apr_pct or 0.0)
+        return (f"资费翻转为亏损(gap {gap:+.4f}%/8h ≤ 0，APR {apr:,.0f}%；"
+                f"多腿 {pos.long_exchange} 付费/空腿 {pos.short_exchange} 收款已倒挂)")
+
+    def funding_decay_reason(self, pos: Position) -> str | None:
+        """资费衰减但仍为正收益（gap > 0 且 APR 低/未来净收益 ≤ 0）的说明；否则 None。"""
+        gap = float(pos.last_gap_8h_pct or 0.0)
+        apr = float(pos.last_apr_pct or 0.0)
+        fwd = self.funding_forward_net_pct(pos)
+        if not funding_decay_only(gap, apr, self.exit_min_apr, fwd):
+            return None
+        parts: list[str] = []
+        if apr < self.exit_min_apr:
+            parts.append(f"APR {apr:,.0f}% < {self.exit_min_apr:g}%")
+        if fwd <= 0.0:
+            parts.append(f"未来{self.horizon_h:g}h扣平仓成本净收益 {fwd:+.3f}% ≤ 0")
+        return f"资费衰减但仍为正收益(gap {gap:+.4f}%/8h，{'，'.join(parts)})"
 
     @staticmethod
     def basis_warn_active(pos: Position, now: float) -> bool:
@@ -839,10 +887,14 @@ class RotationPolicy:
                 continue
 
             # ---------------- 资费仓位规则 ----------------
-            # 1) 优势消失：资费反转/≤0、APR 低于阈值、或未来窗口扣平仓成本净收益 ≤ 0
-            exit_why = self.funding_exit_reason(pos)
-            if exit_why is not None:
-                if pos.low_apr_streak >= self.exit_confirm_cycles:
+            # 1) 资费直接翻转为亏损（gap ≤ 0）：找机会直接平仓/换仓，不再等旧衰减确认轮数
+            gap_now = float(pos.last_gap_8h_pct or 0.0)
+            decay_ready_why: str | None = None
+            if funding_flip_loss(gap_now):
+                flip_why = self.funding_flip_reason(pos) or f"资费翻转为亏损(gap {gap_now:+.4f}%/8h ≤ 0)"
+                confirm = max(1, int(self.funding_flip_confirm_cycles))
+                seen = max(int(getattr(pos, "funding_flip_streak", 0) or 0), 1)
+                if seen >= confirm:
                     cand, cand_fallbacks = (
                         exit_choice(pos, cands)
                         if (self._daily_ok(store, now) and not risk_paused and not basis_warn)
@@ -857,24 +909,79 @@ class RotationPolicy:
                             live_apr_pct=pos.last_apr_pct,
                             gain_pct=round(self.gain_pct(pos, cand), 4),
                             cost_pct=round(self.switch_cost_pct(pos, cand), 4),
-                            reason=(f"{exit_why}，连续 {pos.low_apr_streak} 轮 → 平掉换更优 "
+                            reason=(f"{flip_why}，连续 {seen} 轮 → 直接平掉换盈利机会 "
                                     f"{cand.coin} ({self.candidate_label(cand)})"),
                         ))
                     else:
                         tail = ("基差风险告警期间不开新仓 → 平仓" if basis_warn
                                 else ("风险暂停期间不开新仓 → 平仓" if risk_paused
-                                      else "无合格替代 → 平仓"))
+                                      else ("单日开仓已达上限 → 平仓" if not self._daily_ok(store, now)
+                                            else "无合格替代 → 平仓")))
                         actions.append(Action(
                             "CLOSE", position_id=pos.id, coin=pos.coin,
                             live_apr_pct=pos.last_apr_pct,
-                            reason=f"{exit_why}，连续 {pos.low_apr_streak} 轮，{tail}",
+                            reason=f"{flip_why}，连续 {seen} 轮 → 直接平仓，寻找下一个盈利机会（{tail}）",
                         ))
                 else:
                     actions.append(Action(
                         "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
-                        reason=(f"{exit_why}，待确认 {pos.low_apr_streak}/{self.exit_confirm_cycles}"),
+                        reason=f"{flip_why}，待确认 {seen}/{confirm}",
                     ))
                 continue
+
+            # 1a) 资费衰减但仍为正收益（gap > 0）：先吃完一次资费再与市场比较，不提前退出
+            decay_why = self.funding_decay_reason(pos)
+            if decay_why is not None and self.funding_decay_wait_settlement:
+                if not funding_both_legs_settled(pos):
+                    actions.append(Action(
+                        "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
+                        reason=(f"{decay_why}；仍为正收益暂不退出，先吃完一次资费"
+                                f"（两腿均完成开仓后首次结算）再与市场比较"
+                                f"（多腿 {pos.last_settlement_long_ts:g} / "
+                                f"空腿 {pos.last_settlement_short_ts:g}）"),
+                    ))
+                    continue
+                decay_ready_why = decay_why   # 已吃完一次资费：进入下方共同窗口比较
+
+            # 1b) 旧行为回退（FUNDING_DECAY_WAIT_SETTLEMENT=false）：衰减按 exit_confirm_cycles 退出
+            elif decay_why is not None:
+                exit_why = self.funding_exit_reason(pos)
+                if exit_why is not None:
+                    if pos.low_apr_streak >= self.exit_confirm_cycles:
+                        cand, cand_fallbacks = (
+                            exit_choice(pos, cands)
+                            if (self._daily_ok(store, now) and not risk_paused and not basis_warn)
+                            else (None, []))
+                        closing.add(pos.id)
+                        if cand is not None:
+                            used_coins.add(cand.coin.upper())
+                            pending_opens += 1
+                            actions.append(Action(
+                                "ROTATE", position_id=pos.id, coin=pos.coin, candidate=cand,
+                                fallback_candidates=cand_fallbacks,
+                                live_apr_pct=pos.last_apr_pct,
+                                gain_pct=round(self.gain_pct(pos, cand), 4),
+                                cost_pct=round(self.switch_cost_pct(pos, cand), 4),
+                                reason=(f"{exit_why}，连续 {pos.low_apr_streak} 轮 → 平掉换更优 "
+                                        f"{cand.coin} ({self.candidate_label(cand)})"),
+                            ))
+                        else:
+                            tail = ("基差风险告警期间不开新仓 → 平仓" if basis_warn
+                                    else ("风险暂停期间不开新仓 → 平仓" if risk_paused
+                                          else "无合格替代 → 平仓"))
+                            actions.append(Action(
+                                "CLOSE", position_id=pos.id, coin=pos.coin,
+                                live_apr_pct=pos.last_apr_pct,
+                                reason=f"{exit_why}，连续 {pos.low_apr_streak} 轮，{tail}",
+                            ))
+                    else:
+                        actions.append(Action(
+                            "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
+                            reason=(f"{exit_why}，待确认 {pos.low_apr_streak}/{self.exit_confirm_cycles}"),
+                        ))
+                    continue
+
+            cmp_prefix = f"{decay_ready_why}，已吃完一次资费；" if decay_ready_why else ""
 
             # 1b) 基差风险告警期：禁止轮换/新开仓，继续持有原仓等待恢复（正常 CLOSE 仍可走上面的失效/紧急通道）
             if basis_warn:
@@ -896,7 +1003,7 @@ class RotationPolicy:
             if held_s < self.min_hold_min * 60.0:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
-                    reason=f"最短持有期内（{held_s / 60.0:.1f}/{self.min_hold_min:g} 分钟）",
+                    reason=f"{cmp_prefix}最短持有期内（{held_s / 60.0:.1f}/{self.min_hold_min:g} 分钟）",
                 ))
                 continue
 
@@ -909,7 +1016,7 @@ class RotationPolicy:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     current_hourly_usd=round(cur_hourly, 6),
-                    reason=f"无更优候选，继续持有吃资费（当前约 ${cur_hourly:+.4f}/h）",
+                    reason=f"{cmp_prefix}无更优候选，继续持有吃资费（当前约 ${cur_hourly:+.4f}/h）",
                 ))
                 continue
             gain = self.gain_pct(pos, best)
@@ -934,7 +1041,7 @@ class RotationPolicy:
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     gain_pct=round(gain, 4), cost_pct=round(cost, 4),
                     **win_fields,
-                    reason=f"候选 {best.coin} 时薪更优，但单日开仓已达上限 {self.max_opens_per_day}",
+                    reason=f"{cmp_prefix}候选 {best.coin} 时薪更优，但单日开仓已达上限 {self.max_opens_per_day}",
                 ))
             elif risk_paused:
                 remain_min = max(0.0, paused_until - now) / 60.0
@@ -942,7 +1049,7 @@ class RotationPolicy:
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     gain_pct=round(gain, 4), cost_pct=round(cost, 4),
                     **win_fields,
-                    reason=(f"候选 {best.coin} 时薪更优，但风险暂停中（剩余 {remain_min:.1f} 分钟）"
+                    reason=(f"{cmp_prefix}候选 {best.coin} 时薪更优，但风险暂停中（剩余 {remain_min:.1f} 分钟）"
                             f"暂不轮换"),
                 ))
             elif self._meaningful_advantage(adv, min_adv):
@@ -967,14 +1074,14 @@ class RotationPolicy:
                     fallback_candidates=fallbacks,
                     live_apr_pct=pos.last_apr_pct, gain_pct=round(gain, 4), cost_pct=round(cost, 4),
                     **win_fields,
-                    reason=switch_txt,
+                    reason=f"{cmp_prefix}{switch_txt}",
                 ))
             elif math.isfinite(adv) and adv > 1e-9:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     gain_pct=round(gain, 4), cost_pct=round(cost, 4),
                     **win_fields,
-                    reason=(f"市场最优时薪 {best.coin} ${best_hourly:.4f}/h > 当前 "
+                    reason=(f"{cmp_prefix}市场最优时薪 {best.coin} ${best_hourly:.4f}/h > 当前 "
                             f"${cur_hourly:.4f}/h，但 {self.horizon_h:g}h 增量净收益 ${adv:+.2f} "
                             f"低于最小优势 ${min_adv:.2f}，继续持有吃资费"),
                 ))
@@ -983,7 +1090,7 @@ class RotationPolicy:
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                     gain_pct=round(gain, 4), cost_pct=round(cost, 4),
                     **win_fields,
-                    reason=(f"市场最优时薪 {best.coin} ${best_hourly:.4f}/h ≤ 当前 "
+                    reason=(f"{cmp_prefix}市场最优时薪 {best.coin} ${best_hourly:.4f}/h ≤ 当前 "
                             f"${cur_hourly:.4f}/h，不足以覆盖切换成本，继续持有吃资费"),
                 ))
 

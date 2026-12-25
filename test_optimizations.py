@@ -716,29 +716,29 @@ def scenario_ttf_guard(results: list[bool]) -> None:
         pos = store.positions[0] if store.positions else None
         expect(results, "TTF 集成前置：A 正常开仓", bool(out["reports"]) and pos is not None)
 
+        # 资费翻转为亏损(gap≤0)且多腿为收益腿（1h 周期、负费率收到资费）→ 策略 CLOSE；
+        # 但距多腿结算 160s ≤ TTF 保护窗口 200s，且下一笔净收入>0 → 普通离场延后
         src.opps = []
-        next_ts = BASE_T + 220.0
-        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0, 1.0, 8.0, next_ts),
-                                             ("bybit", -0.98, 1.0, 1.0, 8.0, next_ts)])]}
-        clock.advance(60.0)
-        out1 = eng.run_once()
-        pos = store.positions[0]
-        expect(results, "TTF 集成：低 APR 第 1 轮确认 HOLD，不提前平仓",
-               out1["actions"][0].type == "HOLD" and pos.low_apr_streak == 1
-               and len(store.positions) == 1 and pos.next_funding_long_ts == next_ts,
-               f"{out1['actions'][0].type} {out1['actions'][0].reason}")
-
-        clock.advance(60.0)  # now = BASE_T+120，距结算 100s，TTF 窗口 200s
+        pos.funding_interval_long_h = 1.0
+        pos.funding_interval_short_h = 1.0
+        next_long_ts = BASE_T + 220.0
+        next_short_ts = BASE_T + 8 * 3600.0
+        src.quotes = {"A": [make_quote("A", [
+            ("binance", -0.5, 1.0, 1.0, 1.0, next_long_ts),
+            ("bybit", -0.5, 1.0, 1.0, 1.0, next_short_ts),
+        ])]}
+        clock.advance(60.0)  # now = BASE_T+60，距多腿结算 160s，TTF 窗口 200s
         logs.clear()
         out2 = eng.run_once()
         act2 = out2["actions"][0]
         deferred_logs = [l for l in logs if "离场保护" in l]
-        expect(results, "TTF 集成：应 CLOSE 但落在收益腿保护窗口 → 普通离场延后、持仓保留、不发平仓单",
-               act2.type == "CLOSE" and out2["reports"] == []
+        expect(results, "TTF 集成：资费翻转为亏损应 CLOSE 但落在收益腿保护窗口 → 普通离场延后、持仓保留、不发平仓单",
+               act2.type == "CLOSE" and "资费翻转为亏损" in act2.reason
+               and out2["reports"] == []
                and len(store.positions) == 1 and len(store.trades) == 0
                and any("收益腿" in l and "多腿 binance" in l and "普通/轮换离场延后" in l
                        for l in deferred_logs),
-               f"{act2.type} deferred={deferred_logs[:1]}")
+               f"{act2.type} reason={act2.reason} deferred={deferred_logs[:1]}")
 
         alerts = FakeAlerts()
         eng.alerts = alerts
