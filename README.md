@@ -139,7 +139,7 @@ python -m signals.listener --mode funding --interval 60 --iterations 0
 
 ## 过滤链（`signals/listener.py`）
 
-1. 交易所白名单（默认 `binance,gate,bybit,bitget,okx`，`.env` 的 `TRADING_EXCHANGES` 可增删），剔除 `gates`（Gate 现货）等现货腿
+1. 交易所白名单（默认 `binance,bybit,okx`，`.env` 的 `TRADING_EXCHANGES` 可增删，Gate/Bitget 提现链路稳定后再加回），剔除 `gates`（Gate 现货）等现货腿
 2. 单腿 24h 成交额 ≥ `MIN_VOL_USD`
 3. 资费模式：8h 归一化费率差 ≥ `MIN_GAP_8H`，APR ≥ `MIN_APR`；价差模式：只要求价差 > 0，负资费不直接拒绝（两腿合计资费作为正/负项计入年化净收益，由策略与资费仓比较；仅 `PRICE_REQUIRE_POSITIVE_FUNDING=true` 时恢复旧的正资费硬门槛，且先于同币去重）
 4. 信号时效 ≤ `SIGNAL_MAX_AGE_S`
@@ -382,8 +382,16 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
    - 回程（四所→Binance，Polygon）：Bybit 4.95U（fee 0.07，到账 4.88U）提交→Binance `completeTime` 281.1s；OKX 4.94U（fee 0.0031，到账 4.9369U）276.0s。Gate 4.94U API 提现被拒 `ADDRESS_NOT_USED` 后改为人工提现 4.9586U（fee 0.05，到账 4.9086U，提现单 `w106660628`）；Bitget 5.12U API 提现被拒 `code=40022` 后改为人工提现 5.151634U（fee 0.07，到账 5.081634U）。最终四笔回程均已入账币安现货。
    - Gate API 提现失败原因：Gate 的 API 提现只允许「已使用过（used）」或「已验证（verified）」地址；新加地址在 48 小时免验证生效前，网页/App 可通过安全验证提现，但 API 无法完成交互验证 → 返回 `ADDRESS_NOT_USED`。我方请求参数本身正确（`currency=USDT, chain=MATIC, address=0x3b...`，错误信息已解析出 `USDT-MATIC-...`）。用户手动提现一次后该地址变为已使用，`GET /api/v4/wallet/saved_address` 现在显示 `verified=1`；后续 API 提现同一地址可用，或等 48h 免验证生效。
    - Bitget `40022` 原因：新添加地址有 48 小时冷静限制；待冷静期结束或人工提现后即可。
-   - 提现手续费（Polygon USDT，实测）：Binance 0.03、Bybit 0.07、Gate 0.05、Bitget 0.07、OKX 0.0031。跨所调拨/轮换成本估算应按源所实际提现手续费计入；当前 `FundingRouter` 用全局 `TRANSFER_FEE_USDT` 估算，实盘前应改为按源所费率并至少覆盖上述最大值。Bybit 提现记录的 `amount` 已是扣费后净额，解析时勿再重复减 `withdrawFee`。
+   - 提现手续费（Polygon USDT，实测）：Binance 0.03、Bybit 0.07、Gate 0.05、Bitget 0.07、OKX 0.0031。`FundingRouter` 与纸面提现已按源所读取 `TRANSFER_FEE_BY_EXCHANGE` / `TRANSFER_FEE_USDT_<EX>`（默认值即上表），未配置时回落到 `TRANSFER_FEE_USDT`。Bybit 提现记录的 `amount` 已是扣费后净额，解析时勿再重复减 `withdrawFee`。
    - 对冲/双向模式与规格注意：Binance 双向模式不能带 `reduceOnly`；Gate 用带符号 `size`+`reduce_only`；Bitget/OKX hedge/long_short 用 `posSide`；Bybit hedge 必须 `positionIdx=1/2` 且平仓带 `reduceOnly`（客户端已自适应）。下单前必须先 `instrument()` 加载合约乘数（Gate/OKX GALA 为 10 币/张，其余为 1 币/张，否则会下出 10 倍名义额）。
+
+### 第二轮三所小额提现实测（2026-12-25，Polygon USDT）
+- 当前启用 `TRADING_EXCHANGES=binance,bybit,okx`，`TRANSFER_NETWORK=POLYGON`，Gate/Bitget 待冷静期/白名单问题解决后再加回。
+- 从 Binance 现货（100.36119415 USDT）向 Bybit、OKX 各提交 50.03 USDT：Binance 记录 `amount=50`、`transactionFee=0.03`，实际扣款 50.03，目标所到账 50.0。Binance 剩余现货 0.30119415 USDT。
+- Bybit：提交→链上/入账约 143.3s；到账 50.0，`available_usd()` 改用 USDT 币种余额后为 50.008168（原 `totalAvailableBalance` 因 USDT/USD 折价仅显示 49.979）。
+- OKX：提交→链上/入账约 13.4s；到账 50.0（资金账户 50.02，含原 0.02），已手动划转 50.0 到交易账户（transfer id `3526084223`），交易可用 50.0005198569；稍后充值历史 `state` 变为 `2`，`credit_spot_deposit` 已匹配 `SUCCESS`（net 50.0）。
+- 资金分配提示：`CAPITAL_USD=100`、`LEVERAGE=5` 时每腿名义 250U、保证金 50U；100U 仅够两个交易所各 50U 保证金，第三所暂无本金。且 exact 50U 保证金未预留开仓 taker 手续费（约 0.125U/腿），实盘开仓前需把 `CAPITAL_USD` 调到约 99.4 或补充少量资金。
+- 代理出口 IP 目前在 `104.28.230.4`；备用可加白名单地址 `104.28.230.6`。
 
 ### 资费套利入场时点（混合结算周期放宽 + 4h/8h 最后 1 小时）
 - **混合周期提前入场**：A 腿 1h 周期、B 腿 4h/8h 周期时，不再强制两腿都等到最后 1 小时；只要
@@ -462,7 +470,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 
 ### 引擎相关配置（`.env`）
 ```
-TRADING_EXCHANGES=binance,gate,bybit,bitget,okx   # 白名单（支持 binance/bybit/gate/bitget/okx）
+TRADING_EXCHANGES=binance,bybit,okx   # 白名单（支持 binance/bybit/gate/bitget/okx；当前先启用三所）
 CAPITAL_USD=100            # 总本金（USDT），两边交易所均分
 LEVERAGE=5                 # 杠杆：每腿名义 = 本金/2 × 杠杆
 ORDER_SIZE_USD=0           # >0 时覆盖每腿名义仓位
@@ -583,7 +591,10 @@ TRANSFER_ENABLED=true
 # 2026-12 五所 Polygon(USDT) 实测：去程 15s～486s，回程约 4.6～4.7min；手续费见上文实测表
 TRANSFER_NETWORK=POLYGON
 TRANSFER_MIN_WITHDRAW_USDT=1
-TRANSFER_FEE_USDT=0.5            # 预估值；应按源所实际提现手续费配置（实测 0.0031～0.07）
+TRANSFER_FEE_USDT=0.07           # 兜底估算；单所优先读 TRANSFER_FEE_USDT_<EX>（实测 Binance 0.03 / Bybit 0.07 / OKX 0.0031）
+TRANSFER_FEE_USDT_BINANCE=0.03
+TRANSFER_FEE_USDT_BYBIT=0.07
+TRANSFER_FEE_USDT_OKX=0.0031
 # 直连提现充值地址（白名单）按目标交易所填：
 # TRANSFER_ADDRESS_BINANCE / _BYBIT / _GATE / _BITGET / _OKX；部分网络另填 TRANSFER_MEMO_*
 # 单向告警（全部留空=关闭）：

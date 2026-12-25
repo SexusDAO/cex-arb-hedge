@@ -175,7 +175,8 @@ def make_quote(coin: str, legs: list[tuple]) -> PairQuote:
 def build_engine(tmp: str, clock: Clock, *, hard_limit: float = 1.0,
                  price_history=None, price_conv_top_n=None, **policy_overrides):
     src = FakeSource(clock)
-    listener = SignalListener(sources=[src], min_apr=200, min_vol_usd=5e6, min_gap_8h=0.02,
+    listener = SignalListener(sources=[src], exchanges=["binance", "bybit", "gate"],
+                              min_apr=200, min_vol_usd=5e6, min_gap_8h=0.02,
                               max_age_s=180, fee_bps=settings.TAKER_FEE_BPS)
     clients = {ex: PaperClient(ex, latency_ms=1.0) for ex in ("binance", "bybit", "gate")}
     executor = AtomicHedgeExecutor(clients, hard_limit=hard_limit, logger=lambda *_: None)

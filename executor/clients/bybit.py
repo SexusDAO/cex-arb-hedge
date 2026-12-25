@@ -321,11 +321,18 @@ class BybitClient(TradingClient):
         if not rows:
             return 0.0
         row = rows[0]
-        if row.get("totalAvailableBalance") not in (None, ""):
-            return float(row.get("totalAvailableBalance") or 0)
+        # USDT 本位永续的保证金门槛按 USDT 计；totalAvailableBalance 会按 USDT/USD
+        # 指数折价（实测 50 USDT 显示 49.979），优先取 USDT 钱包余额避免 1 分钱误拒。
         for c in row.get("coin") or []:
             if str(c.get("coin", "")).upper() == "USDT":
-                return float(c.get("availableToWithdraw") or c.get("walletBalance") or 0)
+                raw = c.get("availableToWithdraw") or c.get("walletBalance")
+                if raw not in (None, ""):
+                    try:
+                        return max(0.0, float(raw) - float(c.get("locked") or 0))
+                    except (TypeError, ValueError):
+                        pass
+        if row.get("totalAvailableBalance") not in (None, ""):
+            return float(row.get("totalAvailableBalance") or 0)
         return 0.0
 
     def fee_bps(self, symbol: str) -> float | None:

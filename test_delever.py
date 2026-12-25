@@ -244,9 +244,9 @@ def scenario_trigger_transfer_restore(results: list[bool]) -> None:
                and task.get("source_exchange") == "bybit" and task.get("dest_exchange") == "binance"
                and task.get("delever_step") == 1 and task.get("withdraw_id")
                and abs(amt - tr.get("net_leg_pnl_short_usd", 0)) < 0.01
-               and abs(float(task.get("fee_est_usd") or 0) - settings.TRANSFER_FEE_USDT) < 1e-9
-               and abs(float(task.get("fee_usd") or 0) - settings.TRANSFER_FEE_USDT) < 1e-9
-               and abs(net - (amt - settings.TRANSFER_FEE_USDT)) < 1e-6
+               and abs(float(task.get("fee_est_usd") or 0) - settings.transfer_fee_for("bybit")) < 1e-9
+               and abs(float(task.get("fee_usd") or 0) - settings.transfer_fee_for("bybit")) < 1e-9
+               and abs(net - (amt - settings.transfer_fee_for("bybit"))) < 1e-6
                and task.get("deposited") is True
                and any("COMPLETED" in e for e in task.get("events", [])),
                f"state={task.get('state')} {task.get('source_exchange')}→{task.get('dest_exchange')} "
@@ -655,7 +655,7 @@ class PendingWithdrawClient(PaperClient):
         self.withdraw_calls += 1
         self.trace.append("withdraw")
         amount = float(amount)
-        fee = float(settings.TRANSFER_FEE_USDT)
+        fee = settings.transfer_fee_for(self.name)
         self.spot_balance -= amount
         pending = TransferResult(True, self.name, "withdraw", amount, fee_usd=fee,
                                  net_amount=amount - fee, transfer_id="wd-pending-1",
@@ -717,12 +717,13 @@ def scenario_funding_router(results: list[bool]) -> None:
                f"state={task['state']} withdraws={src.withdraw_calls} status={src.status_calls}")
 
     router.process_task(task, 1_800_000_003.0, persist=persist)
+    fee_b = settings.transfer_fee_for("bybit")
     expect(results, "提现确认成功 → 自动到账并把净额划入目标所期货，COMPLETED",
                task["state"] == TRANSFER_COMPLETED and task["deposited"] is True
-               and abs(task["fee_usd"] - 0.5) < 1e-9
-               and abs(task["net_amount"] - 9.5) < 1e-9
+               and abs(task["fee_usd"] - fee_b) < 1e-9
+               and abs(task["net_amount"] - (10.0 - fee_b)) < 1e-9
                and abs(task["completed_ts"] - 1_800_000_003.0) < 1e-6
-               and abs(dst.balance - 1009.5) < 1e-6 and abs(dst.spot_balance) < 1e-9
+               and abs(dst.balance - (1000.0 + 10.0 - fee_b)) < 1e-6 and abs(dst.spot_balance) < 1e-9
                and src.withdraw_calls == 1 and trace.count("withdraw") == 1,
                f"state={task['state']} dst={dst.balance:.2f}/{dst.spot_balance:.2f} withdraws={src.withdraw_calls}")
 
@@ -755,7 +756,8 @@ def scenario_funding_router(results: list[bool]) -> None:
                                dest_exchange="binance", amount_usd=10.0, now=100.0)
     t_zero = r3.create_task(position_id="p3", coin="A", source_exchange="bybit",
                             dest_exchange="binance", amount_usd=0.0, now=100.0)
-    with patched(TRANSFER_MIN_WITHDRAW_USDT=0.0, TRANSFER_FEE_USDT=0.5):
+    with patched(TRANSFER_MIN_WITHDRAW_USDT=0.0,
+                 TRANSFER_FEE_BY_EXCHANGE={**settings.TRANSFER_FEE_BY_EXCHANGE, "bybit": 0.5}):
         t_fee = r3.create_task(position_id="p3", coin="A", source_exchange="bybit",
                                dest_exchange="binance", amount_usd=0.4, now=100.0)
     expect(results, "未启用/金额为 0/不足手续费 → 均返回 SKIPPED 且不产生划转调用",

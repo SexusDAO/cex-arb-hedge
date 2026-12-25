@@ -54,7 +54,7 @@ class FundingRouter:
         src = str(source_exchange).lower()
         dst = str(dest_exchange).lower()
         amount = round(max(0.0, float(amount_usd)), 6)
-        fee_est = max(0.0, float(settings.TRANSFER_FEE_USDT))
+        fee_est = settings.transfer_fee_for(src)
         net_est = max(0.0, amount - fee_est) if amount > fee_est else 0.0
         network = settings.TRANSFER_NETWORK
         address = self.address_for(dst)

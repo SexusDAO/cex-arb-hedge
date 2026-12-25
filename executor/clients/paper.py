@@ -313,7 +313,7 @@ class PaperClient(TradingClient):
                 return self._transfer_fail("withdraw", amount, "PAPER_WITHDRAW_FAIL")
             if amount <= 0 or self.spot_balance + 1e-12 < amount:
                 return self._transfer_fail("withdraw", amount, "现货余额不足")
-            fee = max(0.0, float(settings.TRANSFER_FEE_USDT))
+            fee = settings.transfer_fee_for(self.name)
             if amount <= fee + 1e-12:
                 return self._transfer_fail("withdraw", amount, "提现额不足以覆盖手续费")
             self._withdraw_seq += 1

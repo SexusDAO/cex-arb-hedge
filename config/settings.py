@@ -65,7 +65,8 @@ ARTEMON_BASE = _s("ARTEMON_BASE", "https://artemontools.com")
 ARBITRON_BASE = _s("ARBITRON_BASE", "https://arbitron.io")
 
 # 只认这几家的永续腿（gates=Gate 现货，不在其中）
-TRADING_EXCHANGES = _list("TRADING_EXCHANGES", "binance,gate,bybit,bitget,okx")
+# 当前只启用 Binance/Bybit/OKX；Gate/Bitget 提现链路稳定后再通过环境变量加回
+TRADING_EXCHANGES = _list("TRADING_EXCHANGES", "binance,bybit,okx")
 
 MIN_APR = _f("MIN_APR", 200.0)                 # 年化净利差阈值 %
 MIN_VOL_USD = _f("MIN_VOL_USD", 5_000_000.0)   # 单腿 24h 成交额下限（美元）
@@ -226,9 +227,17 @@ DELEVER_RESTORE_MIN_USD = _f("DELEVER_RESTORE_MIN_USD", 1.0)
 DELEVER_RESTORE_BATCHES = _i("DELEVER_RESTORE_BATCHES", 1)   # 恢复加仓的分批数（默认 1 批 IOC 限价）
 # 直连白名单：盈利交易所期货→现货→提现到亏损交易所充值地址→现货→期货；实盘提现 API 待正式 Key 开通后接入
 TRANSFER_ENABLED = _b("TRANSFER_ENABLED", True)
-TRANSFER_NETWORK = _s("TRANSFER_NETWORK", "TRC20")           # 提现网络（需源所与目标所都支持）
+TRANSFER_NETWORK = _s("TRANSFER_NETWORK", "POLYGON")         # 提现网络（当前统一 Polygon USDT）
 TRANSFER_MIN_WITHDRAW_USDT = _f("TRANSFER_MIN_WITHDRAW_USDT", 1.0)
-TRANSFER_FEE_USDT = _f("TRANSFER_FEE_USDT", 0.5)             # 预估单次提现手续费
+TRANSFER_FEE_USDT = _f("TRANSFER_FEE_USDT", 0.07)            # 未单独配置源所费率时的兜底（覆盖当前三所最大值）
+# 各源所单次提现实测手续费（Polygon USDT）：可按所覆盖，未配置时回落到 TRANSFER_FEE_USDT
+TRANSFER_FEE_BY_EXCHANGE = {
+    "binance": _f("TRANSFER_FEE_USDT_BINANCE", 0.03),
+    "bybit": _f("TRANSFER_FEE_USDT_BYBIT", 0.07),
+    "gate": _f("TRANSFER_FEE_USDT_GATE", 0.05),
+    "bitget": _f("TRANSFER_FEE_USDT_BITGET", 0.07),
+    "okx": _f("TRANSFER_FEE_USDT_OKX", 0.0031),
+}
 TRANSFER_ADDRESSES = {
     ex: _s(f"TRANSFER_ADDRESS_{ex.upper()}", "")
     for ex in ("binance", "gate", "bybit", "bitget", "okx")
@@ -237,6 +246,14 @@ TRANSFER_MEMOS = {
     ex: _s(f"TRANSFER_MEMO_{ex.upper()}", "")
     for ex in ("binance", "gate", "bybit", "bitget", "okx")
 }
+
+
+def transfer_fee_for(exchange: str) -> float:
+    """返回指定源所单次提现手续费估算（USDT）；未知源所回落到全局兜底。"""
+    ex = str(exchange or "").strip().lower()
+    if ex and ex in TRANSFER_FEE_BY_EXCHANGE:
+        return max(0.0, float(TRANSFER_FEE_BY_EXCHANGE[ex]))
+    return max(0.0, float(TRANSFER_FEE_USDT))
 
 # ---------------- 独立审计账本（append-only JSONL + 校验和 + 定期备份；写失败不阻塞交易/紧急平仓） ----------------
 LEDGER_ENABLED = _b("LEDGER_ENABLED", True)
