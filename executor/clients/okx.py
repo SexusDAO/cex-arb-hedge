@@ -34,6 +34,7 @@ class OkxClient(TradingClient):
         "TRC20": "USDT-TRC20", "TRON": "USDT-TRC20", "TRX": "USDT-TRC20",
         "ERC20": "USDT-ERC20", "ETH": "USDT-ERC20", "ETHEREUM": "USDT-ERC20",
         "BEP20": "USDT-BEP20", "BSC": "USDT-BEP20", "BNB": "USDT-BEP20",
+        "POLYGON": "USDT-Polygon", "MATIC": "USDT-Polygon", "POL": "USDT-Polygon",
     }
     FUNDING_ACCOUNT = "6"
     TRADING_ACCOUNT = "18"
@@ -180,7 +181,8 @@ class OkxClient(TradingClient):
             body["posSide"] = pos_side
         if price:
             body["px"] = f"{price:.10f}".rstrip("0").rstrip(".")
-        if reduce_only:
+        if reduce_only and not pos_side:
+            # 双向持仓模式下 reduceOnly 不适用，平/减仓由反向 side + posSide 表达
             body["reduceOnly"] = True
         try:
             data = self._request("POST", "/api/v5/trade/order", body=body, signed=True,
@@ -530,7 +532,7 @@ class OkxClient(TradingClient):
             return TransferResult(False, self.name, "withdraw", amount,
                                   error=f"okx 提现手续费查询失败：{str(exc)[:180]}")
         row = next((r for r in rows if isinstance(r, dict)
-                    and str(r.get("chain") or "").upper() == chain), None)
+                    and str(r.get("chain") or "").strip().upper() == chain.strip().upper()), None)
         if row is None:
             return TransferResult(False, self.name, "withdraw", amount,
                                   error=f"okx 未找到 USDT 链 {chain} 的提现配置")

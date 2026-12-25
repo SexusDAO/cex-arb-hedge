@@ -36,6 +36,7 @@ class BitgetClient(TradingClient):
         "TRC20": "trc20", "TRON": "trc20", "TRX": "trc20",
         "ERC20": "erc20", "ETH": "erc20", "ETHEREUM": "erc20",
         "BEP20": "bep20", "BSC": "bep20", "BNB": "bep20",
+        "POLYGON": "polygon", "MATIC": "polygon", "POL": "polygon",
     }
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
@@ -62,6 +63,7 @@ class BitgetClient(TradingClient):
         self._mult: dict[str, float] = {}
         self._cid_oid: dict[str, str] = {}
         self._claimed_deposit_ids: set[str] = set()
+        self._hold_mode: str | None = None
 
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
@@ -148,6 +150,23 @@ class BitgetClient(TradingClient):
     def contract_mult(self, symbol: str) -> float:
         return self._mult.get(symbol, 1.0)
 
+    def _is_hedge_mode(self) -> bool:
+        if self._hold_mode is None:
+            try:
+                d = self._request("GET", "/api/v3/account/settings", signed=True) or {}
+                self._hold_mode = str(d.get("holdMode") or d.get("posMode") or "").lower()
+            except Exception:  # noqa: BLE001
+                self._hold_mode = ""
+        return self._hold_mode == "hedge_mode"
+
+    def _pos_side(self, side: str, reduce_only: bool) -> str | None:
+        if not self._is_hedge_mode():
+            return None
+        is_buy = side.upper() == BUY
+        if reduce_only:
+            return "long" if not is_buy else "short"
+        return "long" if is_buy else "short"
+
     def _submit(self, symbol: str, side: str, qty: float, price: float | None,
                 reduce_only: bool, client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
@@ -161,10 +180,14 @@ class BitgetClient(TradingClient):
             "orderType": "limit" if is_limit else "market",
             "clientOid": cid,
         }
+        pos_side = self._pos_side(side, reduce_only)
+        if pos_side:
+            body["posSide"] = pos_side
         if is_limit:
             body["price"] = f"{price:.10f}".rstrip("0").rstrip(".")
             body["timeInForce"] = "ioc"
-        if reduce_only:
+        if reduce_only and not pos_side:
+            # 双向持仓模式下平/减仓由 side + posSide 表达，无需 reduceOnly
             body["reduceOnly"] = "yes"
         try:
             placed = self._request("POST", "/api/v3/trade/place-order", body=body, signed=True,
@@ -331,11 +354,6 @@ class BitgetClient(TradingClient):
         return None
 
     def set_leverage(self, symbol: str, leverage: float) -> bool:
-        try:
-            # 引擎按单向净持仓管理，hedge_mode 下不带 posSide 会被拒，先切单向
-            self._request("POST", "/api/v3/account/set-hold-mode", body={"holdMode": "one_way_mode"}, signed=True)
-        except Exception:  # noqa: BLE001
-            pass  # 有持仓时可能不允许切换，忽略
         try:
             self._request("POST", "/api/v3/account/set-leverage",
                           body={"symbol": symbol, "leverage": f"{float(leverage):g}",

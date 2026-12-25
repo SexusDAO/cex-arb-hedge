@@ -29,6 +29,7 @@ class BybitClient(TradingClient):
         "TRC20": "TRX", "TRON": "TRX", "TRX": "TRX",
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
+        "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0,
@@ -48,6 +49,7 @@ class BybitClient(TradingClient):
         self._rules: dict[str, InstrumentRules] = {}
         self._mult: dict[str, float] = {}
         self._claimed_deposit_ids: set[str] = set()
+        self._hedge_mode = False
         self._offset = 0.0
         self._sync_time()
 
@@ -141,12 +143,36 @@ class BybitClient(TradingClient):
     def contract_mult(self, symbol: str) -> float:
         return self._mult.get(symbol, 1.0)
 
+    @staticmethod
+    def _position_idx_for(side: str, reduce_only: bool) -> int:
+        is_buy = side.upper() == "BUY"
+        if reduce_only:
+            return 1 if not is_buy else 2
+        return 1 if is_buy else 2
+
+    def _create_order(self, body: dict, side: str, reduce_only: bool) -> dict:
+        """下单；首次遇到“position idx not match position mode”时识别为对冲模式并带 positionIdx 重试。"""
+        if self._hedge_mode:
+            body = dict(body)
+            body["positionIdx"] = self._position_idx_for(side, reduce_only)
+        try:
+            return self._call("POST", "/v5/order/create", body, timeout=self.order_timeout)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc).lower()
+            if (not self._hedge_mode) and "position idx not match position mode" in msg:
+                self._hedge_mode = True
+                retry_body = dict(body)
+                retry_body["positionIdx"] = self._position_idx_for(side, reduce_only)
+                return self._call("POST", "/v5/order/create", retry_body,
+                                  timeout=self.order_timeout)
+            raise
+
     def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
                          client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
         cid = client_order_id or make_client_order_id(self.name)
         try:
-            res = self._call("POST", "/v5/order/create", {
+            res = self._create_order({
                 "category": "linear",
                 "symbol": symbol,
                 "side": side.upper(),
@@ -155,7 +181,7 @@ class BybitClient(TradingClient):
                 "timeInForce": "Ioc",
                 "reduceOnly": bool(reduce_only),
                 "orderLinkId": cid,
-            }, timeout=self.order_timeout)
+            }, side, reduce_only)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                                error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -208,7 +234,7 @@ class BybitClient(TradingClient):
         t0 = time.perf_counter()
         cid = client_order_id or make_client_order_id(self.name)
         try:
-            res = self._call("POST", "/v5/order/create", {
+            res = self._create_order({
                 "category": "linear",
                 "symbol": symbol,
                 "side": side.upper(),
@@ -218,7 +244,7 @@ class BybitClient(TradingClient):
                 "timeInForce": "Ioc",
                 "reduceOnly": bool(reduce_only),
                 "orderLinkId": cid,
-            }, timeout=self.order_timeout)
+            }, side, reduce_only)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                                error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,

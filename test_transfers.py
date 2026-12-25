@@ -284,7 +284,7 @@ def scenario_gate(results: list[bool]) -> None:
             return _FakeResp([
                 {"id": "old", "currency": "USDT", "amount": "9.5", "status": "DONE",
                  "timestamp": int(now - 7200), "txid": "oldtx"},
-                {"id": "match-1", "currency": "USDT", "amount": "9.5", "status": "DONE",
+                {"id": "match-1", "currency": "USDT", "amount": "9.5", "status": "DEP_CREDITED",
                  "timestamp": int(now - 5), "txid": "gatetx1"},
                 {"id": "pending-1", "currency": "USDT", "amount": "9.5", "status": "PEND",
                  "timestamp": int(now - 2), "txid": "p"},
@@ -324,7 +324,7 @@ def scenario_gate(results: list[bool]) -> None:
                (not sf.ok) and sf.final is True, f"{sf}")
         since = _now() - 60.0
         d1 = c.credit_spot_deposit(9.5, since_ts=since, gross_amount=10.0)
-        expect(results, "Gate 充值记录：仅匹配 DONE 且时间窗内金额相符记录",
+        expect(results, "Gate 充值记录：仅匹配 DONE/DEP_CREDITED 且时间窗内金额相符记录",
                d1.ok and abs(d1.net_amount - 9.5) < 1e-9 and d1.transfer_id == "gatetx1", f"{d1}")
         d2 = c.credit_spot_deposit(9.5, since_ts=since, gross_amount=10.0)
         expect(results, "Gate 充值记录去重：已认领记录不重复匹配",
@@ -532,6 +532,15 @@ def scenario_okx(results: list[bool]) -> None:
         d2 = c.credit_spot_deposit(9.0, since_ts=since, gross_amount=10.0)
         expect(results, "OKX 充值记录去重：已认领记录不重复匹配",
                (not d2.ok) and d2.final is False, f"{d2}")
+        c2 = OkxClient("k", "s", "p", base_url="https://okx.test")
+        c2.session = _FakeSession(lambda call: _FakeResp({"code": "0", "data": [
+            {"chain": "USDT-Polygon", "ccy": "USDT", "canWd": True, "fee": "0.0034",
+             "minFee": "0.0034"}]}) if call["method"] == "GET"
+            else _FakeResp({"code": "0", "data": [{"wdId": "wd-poly"}]}))
+        rp = c2.withdraw_usdt(5.0, "POLYGON", "0xabc")
+        bp = _body(c2.session.calls[-1])
+        expect(results, "OKX Polygon 提现：currencies 混合大小写链名可匹配、chain=USDT-Polygon、amt=4.9966",
+               rp.ok and bp.get("chain") == "USDT-Polygon" and bp.get("amt") == "4.9966", f"{rp} {bp}")
         n_before = len(c.session.calls)
         t3 = c.transfer_spot_to_futures(9.0)
         expect(results, "OKX 充值直达交易账户(18) → spot→futures no-op",
@@ -724,11 +733,27 @@ def scenario_router(results: list[bool]) -> None:
          settings.TRANSFER_MIN_WITHDRAW_USDT) = orig
 
 
+def scenario_polygon(results: list[bool]) -> None:
+    print("\n五所 Polygon（MATIC）网络名映射")
+    expected = {
+        BinanceClient: "MATIC",
+        BybitClient: "MATIC",
+        GateClient: "MATIC",
+        BitgetClient: "polygon",
+        OkxClient: "USDT-Polygon",
+    }
+    for cls, want in expected.items():
+        c = cls.__new__(cls)
+        got = {alias: c._chain(alias) for alias in ("POLYGON", "polygon", "MATIC", "matic", "POL")}
+        expect(results, f"{cls.name} Polygon/MATIC/POL → {want}",
+               all(v == want for v in got.values()), str(got))
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
     for fn in (scenario_binance, scenario_bybit, scenario_gate, scenario_bitget,
-               scenario_okx, scenario_router):
+               scenario_okx, scenario_polygon, scenario_router):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

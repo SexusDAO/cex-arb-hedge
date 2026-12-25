@@ -31,6 +31,7 @@ class BinanceClient(TradingClient):
         "TRC20": "TRX", "TRON": "TRX", "TRX": "TRX",
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
+        "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
@@ -56,6 +57,7 @@ class BinanceClient(TradingClient):
         self._rules_loaded = False
         self._offset = 0.0
         self._claimed_deposit_ids: set[str] = set()
+        self._dual_side: bool | None = None
         self._sync_time()
 
     # ---------------- 基础 ----------------
@@ -150,20 +152,42 @@ class BinanceClient(TradingClient):
             float(d.get("cumQuote") or 0) / filled if filled else 0.0
         )
 
+    def _is_dual_side(self) -> bool:
+        if self._dual_side is None:
+            try:
+                d = self._request("GET", "/fapi/v1/positionSide/dual", {}, signed=True)
+                self._dual_side = str((d or {}).get("dualSidePosition")).lower() == "true"
+            except Exception:  # noqa: BLE001
+                self._dual_side = False
+        return self._dual_side
+
+    def _position_side(self, side: str, reduce_only: bool) -> str | None:
+        if not self._is_dual_side():
+            return None
+        is_buy = side.upper() == BUY
+        return "LONG" if (is_buy != bool(reduce_only)) else "SHORT"
+
     def place_ioc_market(self, symbol: str, side: str, qty: float, reduce_only: bool = False,
                          client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
         cid = client_order_id or make_client_order_id(self.name)
+        pos_side = self._position_side(side, reduce_only)
+        params = {
+            "symbol": symbol,
+            "side": side.upper(),
+            "type": "MARKET",
+            "quantity": f"{qty:.8f}".rstrip("0").rstrip("."),
+            "newOrderRespType": "RESULT",
+            "newClientOrderId": cid,
+        }
+        if pos_side:
+            # 双向持仓模式下不能携带 reduceOnly，平仓由反向 side + positionSide 完成
+            params["positionSide"] = pos_side
+        else:
+            params["reduceOnly"] = "true" if reduce_only else "false"
         try:
-            data = self._request("POST", "/fapi/v1/order", {
-                "symbol": symbol,
-                "side": side.upper(),
-                "type": "MARKET",
-                "quantity": f"{qty:.8f}".rstrip("0").rstrip("."),
-                "newOrderRespType": "RESULT",
-                "reduceOnly": "true" if reduce_only else "false",
-                "newClientOrderId": cid,
-            }, signed=True, timeout=self.order_timeout)
+            data = self._request("POST", "/fapi/v1/order", params,
+                                 signed=True, timeout=self.order_timeout)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                                error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -188,18 +212,24 @@ class BinanceClient(TradingClient):
                         reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
         t0 = time.perf_counter()
         cid = client_order_id or make_client_order_id(self.name)
+        pos_side = self._position_side(side, reduce_only)
+        params = {
+            "symbol": symbol,
+            "side": side.upper(),
+            "type": "LIMIT",
+            "timeInForce": "IOC",
+            "quantity": f"{qty:.8f}".rstrip("0").rstrip("."),
+            "price": f"{price:.10f}".rstrip("0").rstrip("."),
+            "newOrderRespType": "RESULT",
+            "newClientOrderId": cid,
+        }
+        if pos_side:
+            params["positionSide"] = pos_side
+        else:
+            params["reduceOnly"] = "true" if reduce_only else "false"
         try:
-            data = self._request("POST", "/fapi/v1/order", {
-                "symbol": symbol,
-                "side": side.upper(),
-                "type": "LIMIT",
-                "timeInForce": "IOC",
-                "quantity": f"{qty:.8f}".rstrip("0").rstrip("."),
-                "price": f"{price:.10f}".rstrip("0").rstrip("."),
-                "newOrderRespType": "RESULT",
-                "reduceOnly": "true" if reduce_only else "false",
-                "newClientOrderId": cid,
-            }, signed=True, timeout=self.order_timeout)
+            data = self._request("POST", "/fapi/v1/order", params,
+                                 signed=True, timeout=self.order_timeout)
         except Exception as exc:  # noqa: BLE001
             return OrderResult(ok=False, exchange=self.name, symbol=symbol, side=side, qty=qty,
                                error=str(exc)[:180], latency_ms=(time.perf_counter() - t0) * 1000.0,

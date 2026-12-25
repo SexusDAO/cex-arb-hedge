@@ -1502,6 +1502,28 @@ def scenario_client_orders(results: list[bool]) -> None:
            and rnj.uncertain and rnj.client_order_id == "bin_nonjson",
            f"timeout={rt.uncertain} reject={rj.uncertain} nonjson={rnj.uncertain}")
 
+    # Binance 双向持仓模式：下单自动带 positionSide，平多仓 SELL+LONG+reduceOnly
+    hb = FakeBinance("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def hb_handler(method, path, params, signed, timeout):
+        if path == "/fapi/v1/positionSide/dual":
+            return {"dualSidePosition": True}
+        return {"orderId": 12, "symbol": params.get("symbol"), "executedQty": "2.5",
+                "avgPrice": "1.2", "status": "FILLED"}
+
+    hb.handler = hb_handler
+    ho = hb.place_ioc_limit("AUSDT", BUY, 2.5, 1.2, client_order_id="bin_hedge_open")
+    hq = [r for r in hb.reqs if r["path"] == "/fapi/v1/order"][-1]
+    hc = hb.place_ioc_market("AUSDT", SELL, 2.5, reduce_only=True, client_order_id="bin_hedge_close")
+    hqc = [r for r in hb.reqs if r["path"] == "/fapi/v1/order"][-1]
+    expect(results, "Binance 双向持仓模式：开多带 positionSide=LONG；平多 SELL+positionSide=LONG 且不带 reduceOnly",
+           ho.ok and hq["params"].get("positionSide") == "LONG"
+           and "reduceOnly" not in hq["params"]
+           and hc.ok and hqc["params"].get("side") == "SELL"
+           and hqc["params"].get("positionSide") == "LONG"
+           and "reduceOnly" not in hqc["params"],
+           f"open={hq['params']} close={hqc['params']}")
+
     # ---- Bybit ----
     by = FakeBybit("key", "secret", timeout=9.0, order_timeout=2.5)
 
@@ -1550,6 +1572,33 @@ def scenario_client_orders(results: list[bool]) -> None:
            and (not rj.uncertain) and rj.client_order_id == "by_reject",
            f"timeout={rt.uncertain} detail={rd.uncertain} reject={rj.uncertain}")
 
+    # Bybit 对冲模式：首次不带 positionIdx 被明确拒绝后识别并带 positionIdx 重试（仅限明确未下单）
+    byh = FakeBybit("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def byh_handler(method, path, params, timeout):
+        if path == "/v5/order/create":
+            if "positionIdx" not in params:
+                raise LiveClientUnavailable("bybit /v5/order/create retCode=10001 position idx not match position mode")
+            return {"orderId": "by-h-" + str(params.get("positionIdx"))}
+        if path == "/v5/order/realtime":
+            return {"list": [{"cumExecQty": "1", "avgPrice": "2.0", "orderStatus": "Filled"}]}
+        raise AssertionError(path)
+
+    byh.handler = byh_handler
+    byh.place_ioc_market("AUSDT", BUY, 1.0, client_order_id="by_h_open_long")
+    byh.place_ioc_market("AUSDT", SELL, 1.0, reduce_only=True, client_order_id="by_h_close_long")
+    byh.place_ioc_market("AUSDT", SELL, 1.0, client_order_id="by_h_open_short")
+    byh.place_ioc_market("AUSDT", BUY, 1.0, reduce_only=True, client_order_id="by_h_close_short")
+    byh_posts = [c["params"] for c in byh.calls if c["path"] == "/v5/order/create"]
+    expect(results, "Bybit 对冲模式：识别 position mode 错误后带 positionIdx 重试，开/平多=1、开/平空=2",
+           len(byh_posts) == 5
+           and "positionIdx" not in byh_posts[0]
+           and byh_posts[1].get("positionIdx") == 1 and byh_posts[2].get("positionIdx") == 1
+           and byh_posts[2].get("reduceOnly") is True
+           and byh_posts[3].get("positionIdx") == 2
+           and byh_posts[4].get("positionIdx") == 2 and byh_posts[4].get("reduceOnly") is True,
+           f"posts={byh_posts}")
+
     # ---- Gate ----
     gt = FakeGate("key", "secret", timeout=9.0, order_timeout=2.5)
     gt.handler = lambda method, path, query, body, signed, timeout: {
@@ -1582,6 +1631,8 @@ def scenario_client_orders(results: list[bool]) -> None:
     bg = FakeBitget("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
 
     def bg_handler(method, path, query, body, signed, timeout):
+        if path == "/api/v3/account/settings":
+            return {"holdMode": "one_way_mode"}
         if path == "/api/v3/trade/place-order":
             return {"orderId": "bg-ord-1"}
         if path == "/api/v3/trade/order-info":
@@ -1590,7 +1641,8 @@ def scenario_client_orders(results: list[bool]) -> None:
 
     bg.handler = bg_handler
     r = bg.place_ioc_limit("AUSDT", BUY, 4.0, 3.0, client_order_id="bg_limit")
-    post_call, detail_call = bg.reqs[0], bg.reqs[1]
+    post_call = [x for x in bg.reqs if x["path"] == "/api/v3/trade/place-order"][-1]
+    detail_call = [x for x in bg.reqs if x["path"] == "/api/v3/trade/order-info"][-1]
     expect(results, "Bitget 限价 IOC：clientOid + 下单短超时，回查用默认查询超时",
            r.ok and r.filled_qty == 4.0 and r.avg_price == 3.0 and r.order_id == "bg-ord-1"
            and r.client_order_id == "bg_limit" and not r.uncertain
@@ -1602,10 +1654,11 @@ def scenario_client_orders(results: list[bool]) -> None:
            f"ok={r.ok} cid={r.client_order_id} post_timeout={post_call['timeout']} "
            f"detail_timeout={detail_call['timeout']}")
     r_mkt = bg.place_ioc_market("AUSDT", SELL, 1.0, client_order_id="bg_mkt")
+    mkt_call = [x for x in bg.reqs if x["path"] == "/api/v3/trade/place-order"][-1]
     expect(results, "Bitget 市价单同样带 clientOid/下单短超时",
-           r_mkt.ok and bg.reqs[2]["body"].get("clientOid") == "bg_mkt"
-           and bg.reqs[2]["body"].get("orderType") == "market"
-           and bg.reqs[2]["timeout"] == 2.5, str(bg.reqs[2]["body"]))
+           r_mkt.ok and mkt_call["body"].get("clientOid") == "bg_mkt"
+           and mkt_call["body"].get("orderType") == "market"
+           and mkt_call["timeout"] == 2.5, str(mkt_call["body"]))
 
     bg.reqs.clear()
     bg.handler = lambda *a: (_ for _ in ()).throw(requests.exceptions.Timeout("bg timeout"))
@@ -1623,6 +1676,36 @@ def scenario_client_orders(results: list[bool]) -> None:
            and "订单已提交但回查失败" in rd.error
            and (not rj.uncertain) and rj.client_order_id == "bg_reject",
            f"timeout={rt.uncertain} detail={rd.uncertain} reject={rj.uncertain}")
+
+    # Bitget 双向(hedge)持仓：下单按开/平与方向带 posSide，不平仓时也正确
+    bgh = FakeBitget("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
+
+    def bgh_handler(method, path, query, body, signed, timeout):
+        if path == "/api/v3/account/settings":
+            return {"holdMode": "hedge_mode"}
+        if path == "/api/v3/trade/place-order":
+            return {"orderId": "bg-h-ord"}
+        if path == "/api/v3/trade/order-info":
+            return {"cumExecQty": "4", "avgPrice": "3.0", "orderStatus": "filled"}
+        raise AssertionError(path)
+
+    bgh.handler = bgh_handler
+    bgh.place_ioc_market("AUSDT", BUY, 4.0, client_order_id="bg_h_open_long")
+    bgh.place_ioc_market("AUSDT", SELL, 4.0, reduce_only=True, client_order_id="bg_h_close_long")
+    bgh.place_ioc_market("AUSDT", SELL, 4.0, client_order_id="bg_h_open_short")
+    bgh.place_ioc_market("AUSDT", BUY, 4.0, reduce_only=True, client_order_id="bg_h_close_short")
+    bgh_posts = [x["body"] for x in bgh.reqs if x["path"] == "/api/v3/trade/place-order"]
+    expect(results, "Bitget hedge_mode：开多/平多 long，开空/平空 short，且不带 reduceOnly",
+           len(bgh_posts) == 4
+           and bgh_posts[0].get("side") == "buy" and bgh_posts[0].get("posSide") == "long"
+           and "reduceOnly" not in bgh_posts[0]
+           and bgh_posts[1].get("side") == "sell" and bgh_posts[1].get("posSide") == "long"
+           and "reduceOnly" not in bgh_posts[1]
+           and bgh_posts[2].get("side") == "sell" and bgh_posts[2].get("posSide") == "short"
+           and "reduceOnly" not in bgh_posts[2]
+           and bgh_posts[3].get("side") == "buy" and bgh_posts[3].get("posSide") == "short"
+           and "reduceOnly" not in bgh_posts[3],
+           f"posts={bgh_posts}")
 
     # ---- OKX ----
     ox = _okx_client()
@@ -1665,6 +1748,31 @@ def scenario_client_orders(results: list[bool]) -> None:
            and (not rj.uncertain) and rj.client_order_id == "ok_reject"
            and "51008" in rj.error,
            f"timeout={rt.uncertain} detail={rd.uncertain} reject={rj.uncertain} err={rj.error}")
+
+    # OKX 双向持仓：开平多/空用 side+posSide，不携带 reduceOnly
+    oxh = FakeOkx("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
+    oxh._pos_mode = "long_short_mode"
+    oxh.handler = lambda method, path, query, body, signed, timeout: (
+        [{"ordId": "ok-h-ord", "sCode": "0", "sMsg": ""}] if path == "/api/v5/trade/order"
+        and method == "POST" else
+        [{"accFillSz": "6", "avgPx": "2.5", "state": "filled"}])
+    oxh.place_ioc_market("A-USDT-SWAP", BUY, 6.0, client_order_id="ok_h_open_long")
+    oxh.place_ioc_market("A-USDT-SWAP", SELL, 6.0, reduce_only=True, client_order_id="ok_h_close_long")
+    oxh.place_ioc_market("A-USDT-SWAP", SELL, 6.0, client_order_id="ok_h_open_short")
+    oxh.place_ioc_market("A-USDT-SWAP", BUY, 6.0, reduce_only=True, client_order_id="ok_h_close_short")
+    oxh_posts = [x["body"] for x in oxh.reqs if x["path"] == "/api/v5/trade/order"
+                 and x["method"] == "POST"]
+    expect(results, "OKX 双向持仓：开多/平多 posSide=long，开空/平空 posSide=short，且不带 reduceOnly",
+           len(oxh_posts) == 4
+           and oxh_posts[0].get("side") == "buy" and oxh_posts[0].get("posSide") == "long"
+           and "reduceOnly" not in oxh_posts[0]
+           and oxh_posts[1].get("side") == "sell" and oxh_posts[1].get("posSide") == "long"
+           and "reduceOnly" not in oxh_posts[1]
+           and oxh_posts[2].get("side") == "sell" and oxh_posts[2].get("posSide") == "short"
+           and "reduceOnly" not in oxh_posts[2]
+           and oxh_posts[3].get("side") == "buy" and oxh_posts[3].get("posSide") == "short"
+           and "reduceOnly" not in oxh_posts[3],
+           f"posts={oxh_posts}")
 
 
 def scenario_client_books_positions(results: list[bool]) -> None:
@@ -1737,6 +1845,20 @@ def scenario_client_books_positions(results: list[bool]) -> None:
     gt.handler = lambda *a: (_ for _ in ()).throw(RuntimeError("net down"))
     expect(results, "Gate 持仓/盘口接口异常：返回 None",
            gt.open_positions() is None and gt.order_book("A_USDT") is None)
+
+    gt2 = FakeGate("key", "secret", timeout=9.0, order_timeout=2.5)
+
+    def gt2_handler(method, path, query, body, signed, timeout):
+        if path.endswith("/accounts"):
+            return {"in_dual_mode": True, "position_mode": "dual"}
+        if "/dual_comp/positions/" in path:
+            return [{"contract": "A_USDT", "size": "5", "mode": "dual_long"},
+                    {"contract": "A_USDT", "size": "2", "mode": "dual_short"}]
+        raise AssertionError(path)
+
+    gt2.handler = gt2_handler
+    expect(results, "Gate 双向持仓：position_qty 走 dual_comp 并按 long/short 带符号汇总",
+           abs(gt2.position_qty("A_USDT") - 3.0) < 1e-9, str(gt2.position_qty("A_USDT")))
 
     bg = FakeBitget("key", "secret", "pass", timeout=9.0, order_timeout=2.5)
 

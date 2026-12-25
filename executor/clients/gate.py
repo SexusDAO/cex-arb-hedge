@@ -31,6 +31,7 @@ class GateClient(TradingClient):
         "TRC20": "TRX", "TRON": "TRX", "TRX": "TRX",
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
+        "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
@@ -52,6 +53,7 @@ class GateClient(TradingClient):
         self._fees: dict[str, float] = {}
         self._mult: dict[str, float] = {}
         self._claimed_deposit_ids: set[str] = set()
+        self._dual_mode: bool | None = None
 
     # ---------------- 基础 ----------------
     def _request(self, method: str, path: str, query: dict | None = None,
@@ -150,9 +152,40 @@ class GateClient(TradingClient):
                         reduce_only: bool = False, client_order_id: str = "") -> OrderResult:
         return self._submit(symbol, side, qty, price, reduce_only, client_order_id)
 
+    def _is_dual_mode(self) -> bool:
+        if self._dual_mode is None:
+            try:
+                d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/accounts", signed=True) or {}
+                self._dual_mode = bool(d.get("in_dual_mode")) or str(d.get("position_mode") or "").lower() == "dual"
+            except Exception:  # noqa: BLE001
+                self._dual_mode = False
+        return self._dual_mode
+
+    @staticmethod
+    def _signed_position(row: dict) -> float:
+        size = float(row.get("size") or 0)
+        if abs(size) <= 1e-12:
+            return 0.0
+        mode = str(row.get("mode") or "").lower()
+        if mode in ("dual_short", "short"):
+            return -abs(size)
+        if mode in ("dual_long", "long"):
+            return abs(size)
+        return size
+
     def position_qty(self, symbol: str) -> float:
-        d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/positions/{symbol}", signed=True)
-        return float(d.get("size") or 0)
+        path = (f"/api/v4/futures/{self.SETTLE}/dual_comp/positions/{symbol}"
+                if self._is_dual_mode()
+                else f"/api/v4/futures/{self.SETTLE}/positions/{symbol}")
+        try:
+            rows = self._request("GET", path, signed=True)
+        except Exception as exc:  # noqa: BLE001
+            if "POSITION_NOT_FOUND" in str(exc):
+                return 0.0
+            raise
+        if isinstance(rows, dict):
+            rows = [rows]
+        return sum(self._signed_position(r) for r in rows if isinstance(r, dict))
 
     @staticmethod
     def _gate_text(cid: str) -> str:
@@ -254,11 +287,23 @@ class GateClient(TradingClient):
 
     def position_risk(self, symbol: str) -> RiskInfo | None:
         try:
-            d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/positions/{symbol}", signed=True)
+            if self._is_dual_mode():
+                rows = self._request("GET", f"/api/v4/futures/{self.SETTLE}/dual_comp/positions/{symbol}",
+                                     signed=True) or []
+                if isinstance(rows, dict):
+                    rows = [rows]
+                rows = [r for r in rows if isinstance(r, dict) and abs(float(r.get("size") or 0)) > 1e-12]
+                if not rows:
+                    return None
+                qty = sum(self._signed_position(r) for r in rows)
+                d = rows[0]
+            else:
+                d = self._request("GET", f"/api/v4/futures/{self.SETTLE}/positions/{symbol}", signed=True)
+                qty = self._signed_position(d)
         except Exception:  # noqa: BLE001
             return None
         return RiskInfo(
-            exchange=self.name, symbol=symbol, position_qty=float(d.get("size") or 0),
+            exchange=self.name, symbol=symbol, position_qty=qty,
             leverage=float(d.get("leverage") or 0),
             liq_price=float(d.get("liq_price") or 0) or None,
             margin_usd=float(d.get("margin") or 0) or None,
@@ -346,7 +391,7 @@ class GateClient(TradingClient):
         out: dict[str, float] = {}
         for r in rows if isinstance(rows, list) else []:
             sym = str(r.get("contract") or "")
-            qty = float(r.get("size") or 0)
+            qty = self._signed_position(r)
             if sym and abs(qty) > 1e-12:
                 out[sym] = out.get(sym, 0.0) + qty
         return out
@@ -493,7 +538,7 @@ class GateClient(TradingClient):
         for r in rows:
             if not isinstance(r, dict):
                 continue
-            if str(r.get("status") or "").strip().upper() != "DONE":
+            if str(r.get("status") or "").strip().upper() not in ("DONE", "DEP_CREDITED"):
                 continue
             if str(r.get("currency") or "USDT").upper() != "USDT":
                 continue
