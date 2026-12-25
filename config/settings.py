@@ -246,9 +246,9 @@ TRANSFER_FEE_BY_EXCHANGE = {
     "okx": _f("TRANSFER_FEE_USDT_OKX", 0.0031),
 }
 # 备用网络单次提现实测手续费（按 (源所, 网络) 精确匹配；未配置时回落到该源所的主网络费率）
-# 仅列实测值：OKX USDT-Arbitrum One 0.0022；Binance ARBITRUM 0.2（Bybit 的 Arbitrum 链为 USDT0，不纳入映射）
+# 仅列实测值：OKX USDT-Arbitrum One 0.0023；Binance ARBITRUM 0.2（Bybit 的 Arbitrum 链为 USDT0，不纳入映射）
 TRANSFER_FEE_BY_EXCHANGE_NETWORK = {
-    ("okx", "ARBITRUM"): _f("TRANSFER_FEE_USDT_OKX_ARBITRUM", 0.0022),
+    ("okx", "ARBITRUM"): _f("TRANSFER_FEE_USDT_OKX_ARBITRUM", 0.0023),
     ("binance", "ARBITRUM"): _f("TRANSFER_FEE_USDT_BINANCE_ARBITRUM", 0.2),
 }
 TRANSFER_ADDRESSES = {
