@@ -140,6 +140,7 @@ class ScaledHedgeExecutor:
         batch_tol_bps: float | None = None,
         retries: int | None = None,
         pause_s: float | None = None,
+        no_fill_wait_s: float | None = None,
         unwind_deadline: float | None = None,
         hard_limit: float | None = None,
         leg_timeout: float | None = None,
@@ -151,6 +152,9 @@ class ScaledHedgeExecutor:
         self.batch_tol_bps = float(settings.ENTRY_BATCH_TOL_BPS if batch_tol_bps is None else batch_tol_bps)
         self.retries = max(0, int(settings.ENTRY_BATCH_RETRIES if retries is None else retries))
         self.pause_s = max(0.0, float(settings.ENTRY_BATCH_PAUSE_S if pause_s is None else pause_s))
+        self.no_fill_wait_s = max(0.0, float(
+            getattr(settings, "ENTRY_NOFILL_RETRY_WAIT_S", 2.0)
+            if no_fill_wait_s is None else no_fill_wait_s))
         self.unwind_deadline = settings.UNWIND_DEADLINE_S if unwind_deadline is None else unwind_deadline
         self.hard_limit = settings.UNWIND_HARD_LIMIT_S if hard_limit is None else hard_limit
         self.leg_timeout = settings.LEG_TIMEOUT_S if leg_timeout is None else leg_timeout
@@ -477,7 +481,11 @@ class ScaledHedgeExecutor:
                     batch.detail = (f"参考价差 {ref_spread:+.4f}% 已低于下限 {eff_floor:+.4f}%"
                                     f"（按累计开仓均价锚定），不追价（第 {attempt + 1} 次）")
                     if attempt < self.retries:
-                        time.sleep(self.pause_s)
+                        wait_s = self.no_fill_wait_s
+                        mark(f"  ↻ 批{idx + 1} 参考价差低于下限，不追价；等待 {wait_s:g}s 后"
+                             f"按最新盘口重估（准备第 {attempt + 2}/{self.retries + 1} 次）")
+                        if wait_s > 0:
+                            time.sleep(wait_s)
                         continue
                     break
 
@@ -627,14 +635,25 @@ class ScaledHedgeExecutor:
                     mark(f"⚠ 批{idx + 1} 单腿成交，已回撤干净，停止加仓")
                     break
                 else:
-                    # 两腿都没成交：重试
+                    # 两腿都没成交：IOC 未成交部分已被交易所自动撤销，无遗留挂单；
+                    # 等待一段时间后重新拉取最新盘口，并在同一价格下限内重算限价再挂
                     err_l = lr.error if lr else "无返回"
                     err_s = sr.error if sr else "无返回"
                     batch.state = B_NO_FILL
-                    batch.detail = f"两腿均未成交（多:{err_l}；空:{err_s}），第 {attempt + 1} 次"
                     if attempt < self.retries:
-                        time.sleep(self.pause_s)
+                        wait_s = self.no_fill_wait_s
+                        batch.detail = (
+                            f"两腿均未成交（多:{err_l}；空:{err_s}），第 {attempt + 1} 次；"
+                            f"IOC 未成交单已自动撤销，等待 {wait_s:g}s 后按最新盘口重挂"
+                            f"（准备第 {attempt + 2} 次）"
+                        )
+                        mark(f"  ↻ 批{idx + 1} 两腿均未成交（IOC 未成交单已自动撤销，无遗留挂单），"
+                             f"等待 {wait_s:g}s 后按最新盘口重新挂单（第 {attempt + 2}/{self.retries + 1} 次）")
+                        if wait_s > 0:
+                            time.sleep(wait_s)
                         continue
+                    batch.detail = (f"两腿均未成交（多:{err_l}；空:{err_s}），"
+                                    f"第 {attempt + 1} 次（IOC 未成交单已自动撤销）")
                     break
 
             # ---- 批次收尾 ----
@@ -697,6 +716,13 @@ class ScaledHedgeExecutor:
             report.detail = "单腿成交已回撤干净，未留下任何仓位"
         else:
             report.state = NO_FILL
-            report.detail = "所有批次均未成交，无仓位"
+            executed = [b for b in report.batches
+                        if b.long_result is not None or b.short_result is not None]
+            if executed:
+                first = executed[0]
+                report.detail = (f"所有批次均未成交，无仓位（第 {first.index} 批共尝试 "
+                                 f"{self.retries + 1} 次，IOC 未成交单均已自动撤销；后续批次未执行）")
+            else:
+                report.detail = "所有批次均未成交，无仓位"
         mark(f"结果 {report.state}：{report.detail}")
         return report

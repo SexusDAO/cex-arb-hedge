@@ -39,7 +39,7 @@ class AlertManager:
         dedup_s: float | None = None,
         sender: Sender | None = None,
         log_fn: Callable[[str], None] | None = None,
-        now_fn: Callable[[], float] = time.time,
+        now_fn: Callable[[], float] | None = None,
         queue_size: int = 200,
     ) -> None:
         webhook_url = settings.ALERT_WEBHOOK_URL if webhook_url is None else webhook_url
@@ -51,7 +51,7 @@ class AlertManager:
         self.dedup_s = max(0.0, float(settings.ALERT_DEDUP_S if dedup_s is None else dedup_s))
         self._sender = sender or _post_json
         self._log_fn = log_fn
-        self._now = now_fn
+        self._now = now_fn if now_fn is not None else (lambda: time.time())
         self._lock = threading.Lock()
         self._seen: dict[str, float] = {}
         self._queue: queue.Queue = queue.Queue(maxsize=max(1, int(queue_size)))

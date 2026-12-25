@@ -15,6 +15,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from unittest.mock import patch
 
 from config.console import ensure_utf8_stdout
 from executor.clients.base import BUY, OrderResult
@@ -82,6 +83,29 @@ class HalfClient(PaperClient):
             return res
 
 
+class RetryBookClient(BookClient):
+    """首单必不成交（IOC 自动撤销），随后把盘口切换到新价，模拟等待后按最新盘口重挂。"""
+
+    def __init__(self, name: str, bid: float, ask: float, next_bid: float, next_ask: float,
+                 price_tick: float = 0.0, **kw) -> None:
+        super().__init__(name, bid, ask, price_tick=price_tick, **kw)
+        self.fail_limit = True
+        self.next_bid, self.next_ask = float(next_bid), float(next_ask)
+        self.first_price: float | None = None
+        self._switched = False
+
+    def place_ioc_limit(self, symbol: str, side: str, qty: float, price: float,
+                        reduce_only: bool = False) -> OrderResult:
+        if not self._switched:
+            self.first_price = float(price)
+        r = super().place_ioc_limit(symbol, side, qty, price, reduce_only=reduce_only)
+        if not self._switched:
+            self._switched = True
+            self.fail_limit = False
+            self.set_book(self.next_bid, self.next_ask)
+        return r
+
+
 def expect(results: list[bool], title: str, cond: bool, detail: str = "") -> None:
     results.append(bool(cond))
     mark = "✓" if cond else "✗"
@@ -115,7 +139,7 @@ def _flat(clients: dict[str, PaperClient]) -> bool:
 
 def _mk_exec(clients: dict[str, PaperClient], **kw) -> ScaledHedgeExecutor:
     opts = dict(batches=5, slip_tol_pct=0.3, batch_tol_bps=10.0, retries=1, pause_s=0.0,
-                hard_limit=0.5, logger=lambda *_: None)
+                no_fill_wait_s=0.0, hard_limit=0.5, logger=lambda *_: None)
     opts.update(kw)
     return ScaledHedgeExecutor(clients, **opts)
 
@@ -345,6 +369,70 @@ def scenario_no_fill(results: list[bool]) -> None:
            f"calls={len(c_l.calls)}/{len(c_s.calls)} b0={rep.batches[0].detail}")
 
 
+# ====================================================================== 7b
+def scenario_retry_latest_book(results: list[bool]) -> None:
+    print("\n场景 7b：两腿未成交（IOC 自动撤销）→ 等待 → 按最新盘口重算限价重挂")
+    # 首次挂单必不成交；随后盘口上移，重试必须使用最新盘口价格而不是旧价
+    c_l = RetryBookClient("binance", 0.999, 1.000, 1.002, 1.003, price_tick=0.001)
+    c_s = RetryBookClient("bybit", 1.010, 1.011, 1.013, 1.014, price_tick=0.001)
+    logs: list[str] = []
+    ex = _mk_exec({"binance": c_l, "bybit": c_s}, retries=1, no_fill_wait_s=0.25,
+                  logger=lambda *a: logs.append(" ".join(str(x) for x in a)))
+    with patch("executor.scale_in.time.sleep") as fake_sleep:
+        rep = ex.execute("A", "binance", "bybit", 250.0,
+                         symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                         price_map={"binance": 0.9995, "bybit": 1.0105})
+    b1 = rep.batches[0]
+    expect(results, "首次未成交：两腿各发 1 次 IOC 限价单且无成交（IOC 自动撤销，无遗留挂单）",
+           c_l.first_price is not None and c_s.first_price is not None
+           and abs(c_l.first_price - 1.001) < 1e-9 and abs(c_s.first_price - 1.009) < 1e-9
+           and len(c_l.calls) == 6 and len(c_s.calls) == 6
+           and not c_l.calls[0].ok and not c_s.calls[0].ok
+           and c_l.calls[0].filled_qty == 0 and c_s.calls[0].filled_qty == 0
+           and c_l.calls[0].error == "PAPER_LIMIT_NO_FILL" and c_s.calls[0].error == "PAPER_LIMIT_NO_FILL",
+           f"first={c_l.first_price}/{c_s.first_price} calls={len(c_l.calls)}/{len(c_s.calls)}")
+    waits = [c[0][0] for c in fake_sleep.call_args_list if len(c[0]) and c[0][0] == 0.25]
+    expect(results, "未成交后先等待再重试（等待 0.25s 且日志明确 IOC 自动撤销/重挂）",
+           len(waits) == 1
+           and any("IOC 未成交单已自动撤销，无遗留挂单" in x and "按最新盘口重新挂单" in x for x in logs),
+           f"waits={waits} logs={logs[:4]}")
+    expect(results, "重试按等待后的最新盘口重算限价：批1 限价与成交价均使用新价格",
+           b1.state == B_FILLED and abs(b1.long_limit - 1.004) < 1e-9
+           and abs(b1.short_limit - 1.012) < 1e-9
+           and b1.long_result is not None and b1.short_result is not None
+           and b1.long_result.ok and b1.short_result.ok
+           and abs(b1.avg_price_long - 1.0027) < 1e-5
+           and abs(b1.avg_price_short - 1.0133) < 1e-5,
+           f"b1={b1.state} limits=({b1.long_limit},{b1.short_limit}) "
+           f"avg=({b1.avg_price_long},{b1.avg_price_short})")
+    expect(results, "重挂后全部成交 → HEDGED，两腿币本位对齐且价差仍 ≥ 下限",
+           rep.state == HEDGED and rep.ok and rep.filled_batches == 5
+           and abs(rep.filled_qty_base_long - rep.filled_qty_base_short) < 1e-9
+           and rep.avg_spread_pct is not None and rep.avg_spread_pct >= rep.floor_spread_pct - 1e-9,
+           f"state={rep.state} filled={rep.filled_batches} avg={rep.avg_spread_pct} floor={rep.floor_spread_pct}")
+
+    # 未成交后盘口价差跌破下限 → 不追价，不再发第二次单
+    a_l = RetryBookClient("binance", 0.999, 1.000, 1.000, 1.001, price_tick=0.001)
+    a_s = RetryBookClient("bybit", 1.010, 1.011, 1.002, 1.003, price_tick=0.001)
+    ex2 = _mk_exec({"binance": a_l, "bybit": a_s}, retries=1, no_fill_wait_s=0.25)
+    with patch("executor.scale_in.time.sleep") as fake_sleep2:
+        rep2 = ex2.execute("A", "binance", "bybit", 250.0,
+                           symbol_map={"binance": "AUSDT", "bybit": "AUSDT"},
+                           price_map={"binance": 0.9995, "bybit": 1.0105})
+    expect(results, "未成交后价差跌破下限：不追价、只发过首批 1 次单，最终 NO_FILL 且无仓位",
+           rep2.state == NO_FILL and rep2.filled_batches == 0
+           and _flat({"binance": a_l, "bybit": a_s})
+           and len(a_l.calls) == 1 and len(a_s.calls) == 1
+           and rep2.batches[0].state == B_NO_FILL
+           and "不追价" in rep2.batches[0].detail
+           and len([c for c in fake_sleep2.call_args_list if len(c[0]) and c[0][0] == 0.25]) == 1
+           and all(b.long_result is None for b in rep2.batches[1:])
+           and "IOC 未成交单均已自动撤销" in rep2.detail
+           and "后续批次未执行" in rep2.detail,
+           f"state={rep2.state} calls={len(a_l.calls)}/{len(a_s.calls)} waits={[c[0][0] for c in fake_sleep2.call_args_list if len(c[0]) and c[0][0] == 0.25]} "
+           f"b0={rep2.batches[0].detail} detail={rep2.detail}")
+
+
 # ====================================================================== 8
 def scenario_rejected(results: list[bool]) -> None:
     print("\n场景 8：参数/规格不合法被拒；低于最小名义额不发单")
@@ -389,7 +477,8 @@ def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
     for fn in (scenario_full_fill, scenario_multiplier, scenario_tighten, scenario_adverse_stop,
-               scenario_one_leg_rejected, scenario_mismatch, scenario_no_fill, scenario_rejected):
+               scenario_one_leg_rejected, scenario_mismatch, scenario_no_fill,
+               scenario_retry_latest_book, scenario_rejected):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

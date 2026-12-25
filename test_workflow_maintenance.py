@@ -467,6 +467,146 @@ def scenario_halted_loop_exits(results: list[bool]) -> None:
                f"exit={data['exit_reason']} pos={len(store.positions)}")
 
 
+# ====================================================================== I
+def scenario_flat_idle_scan_and_nofill_cooldown(results: list[bool]) -> None:
+    print("\n工作流 I：空仓常驻扫描（idle 心跳/持续轮次）+ 开仓 NO_FILL 不退出、冷却期不重复挂单")
+    from executor.scale_in import ScaledHedgeExecutor
+
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        hb, alerts = _attach(tmp, eng)
+        eng.scaled = ScaledHedgeExecutor(clients, batches=1, retries=0, pause_s=0.0,
+                                         no_fill_wait_s=0.0, logger=lambda *_: None)
+        for c in clients.values():
+            c.fail_limit = True
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        orig = eng.run_once
+        calls = {"n": 0}
+        idle_seen: list[dict] = []
+        orig_hb_write = eng._heartbeat_write
+
+        def hb_wrap(*, running: bool = True, mode: str = "cycle", exit_reason: str = "") -> None:
+            orig_hb_write(running=running, mode=mode, exit_reason=exit_reason)
+            if mode == "idle":
+                idle_seen.append(_read_json(hb))
+
+        eng._heartbeat_write = hb_wrap
+
+        class StopLoop(BaseException):
+            pass
+
+        def wrapped():
+            calls["n"] += 1
+            if calls["n"] >= 4:
+                raise StopLoop()
+            return orig()
+
+        eng.run_once = wrapped
+        raised_stop = False
+        with settings_override(MONITOR_INTERVAL_S=0.05, OPEN_FAIL_COOLDOWN_MIN=5.0):
+            try:
+                eng.run_forever(iterations=None, interval=0.15)
+            except StopLoop:
+                raised_stop = True
+        data = _read_json(hb)
+        failed = _event_types(tmp, "OPEN_FAILED")
+        expect(results, "空仓 + NO_FILL 后常驻循环继续跑多轮（不退出、不停机、无仓位）",
+               raised_stop and calls["n"] == 4 and data["cycle"] == 4
+               and not store.halted and len(store.positions) == 0
+               and is_flat(clients) and data["open_positions"] == 0
+               and sum(1 for l in logs if "===== 第 " in l) >= 4,
+               f"calls={calls['n']} cycle={data['cycle']} halted={store.halted} pos={len(store.positions)}")
+        expect(results, "空仓等待下一轮扫描期间持续写 idle 心跳（running=true，mode=idle，多轮均有）",
+               len(idle_seen) >= 2
+               and {h.get("cycle") for h in idle_seen} >= {1, 2}
+               and all(h.get("running") is True and h.get("mode") == "idle"
+                       and h.get("open_positions") == 0 and h.get("halted") is False
+                       for h in idle_seen),
+               str([(h.get("cycle"), h.get("mode"), h.get("running")) for h in idle_seen]))
+        expect(results, "NO_FILL 仅记录一次 OPEN_FAILED（含 IOC 自动撤销明细/5min 冷却/重试时间），冷却期内扫描不再重复挂单",
+               len(failed) == 1 and failed[0]["data"].get("state") == "NO_FILL"
+               and "IOC 未成交单均已自动撤销" in failed[0]["data"].get("detail", "")
+               and failed[0]["data"].get("cooldown_min") == 5.0
+               and abs(float(failed[0]["data"].get("retry_not_before_ts", 0)) - (BASE_T + 300.0)) < 1e-6
+               and total_calls(clients) == 2 and len(clients["binance"].calls) == 1
+               and len(clients["bybit"].calls) == 1
+               and any("空仓继续扫描其它机会，冷却到期后按最新盘口重新评估" in l for l in logs),
+               f"failed={[(f['data'].get('state'), f['data'].get('detail'), f['data'].get('cooldown_min'), f['data'].get('retry_not_before_ts')) for f in failed]} "
+               f"calls={total_calls(clients)}")
+        expect(results, "收到停止信号后心跳落盘 running=false/exit_reason=finished，未误报停机",
+               data["running"] is False and data["exit_reason"] == "finished"
+               and data["halted"] is False and data["consecutive_errors"] == 0,
+               f"exit={data['exit_reason']} halted={data['halted']} err={data['consecutive_errors']}")
+
+    # 冷却期内继续寻找其它币种机会；冷却到期后原币种按最新盘口重新参与开仓
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        hb, alerts = _attach(tmp, eng)
+        eng.scaled = ScaledHedgeExecutor(clients, batches=1, retries=0, pause_s=0.0,
+                                         no_fill_wait_s=0.0, logger=lambda *_: None)
+        for c in clients.values():
+            c.fail_limit = True
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        with settings_override(OPEN_FAIL_COOLDOWN_MIN=5.0):
+            eng.run_once()
+            cd_until = store.cooldowns.get("A")
+            c0 = total_calls(clients)
+            clock.advance(200.0)   # 仍在 A 的 5 分钟冷却内
+            for c in clients.values():
+                c.fail_limit = False
+            src.opps = [
+                make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1),
+                make_opp("B", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1),
+            ]
+            src.quotes["B"] = [make_quote("B", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]
+            eng.run_once()
+            expect(results, "A 冷却期内仍扫描其它机会：B 正常建仓，A 不重复挂单",
+                   cd_until is not None and abs(cd_until - (BASE_T + 300.0)) < 1e-6
+                   and len(store.positions) == 1 and store.positions[0].coin == "B"
+                   and store.in_cooldown("A", clock.now())
+                   and len(_event_types(tmp, "OPEN_FAILED")) == 1,
+                   f"cooldown_until={cd_until} pos={[p.coin for p in store.positions]} "
+                   f"calls={c0}->{total_calls(clients)}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        hb, alerts = _attach(tmp, eng)
+        eng.scaled = ScaledHedgeExecutor(clients, batches=1, retries=0, pause_s=0.0,
+                                         no_fill_wait_s=0.0, logger=lambda *_: None)
+        for c in clients.values():
+            c.fail_limit = True
+        src.opps = [make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)]
+        src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])]}
+        with settings_override(OPEN_FAIL_COOLDOWN_MIN=5.0):
+            eng.run_once()
+            expect(results, "首次开仓失败：A 进入 5 分钟冷却，无仓位",
+                   store.in_cooldown("A", clock.now()) and len(store.positions) == 0
+                   and abs(float(store.cooldowns.get("A", 0.0)) - (BASE_T + 300.0)) < 1e-6,
+                   f"cooldown={store.cooldowns.get('A')} pos={len(store.positions)}")
+            clock.advance(299.0)
+            c_before = total_calls(clients)
+            eng.run_once()
+            expect(results, "冷却未到期（+299s）：A 仍被过滤，不重新挂单",
+                   len(store.positions) == 0 and total_calls(clients) == c_before
+                   and len(_event_types(tmp, "OPEN_FAILED")) == 1,
+                   f"pos={len(store.positions)} calls={c_before}->{total_calls(clients)}")
+            clock.advance(2.0)  # +301s，冷却到期
+            for c in clients.values():
+                c.fail_limit = False
+            eng.run_once()
+            expect(results, "冷却到期（+301s）：按最新盘口重新评估并成功开仓 A",
+                   len(store.positions) == 1 and store.positions[0].coin == "A"
+                   and not store.in_cooldown("A", clock.now())
+                   and not is_flat(clients)
+                   and len(_event_types(tmp, "OPEN_FAILED")) == 1,
+                   f"pos={[p.coin for p in store.positions]} cooldown={store.in_cooldown('A', clock.now())}")
+
+
 # ====================================================================== H
 def scenario_parse_args(results: list[bool]) -> None:
     print("\n工作流 H：命令行参数解析（--maintain-only / --exit-after-iterations）")
@@ -485,7 +625,8 @@ def main() -> int:
     for fn in (scenario_run_once_error_isolation, scenario_guard_error_isolation,
                scenario_auto_maintain_then_flat, scenario_exit_after_iterations,
                scenario_maintain_only, scenario_stale_startup_warning_and_status,
-               scenario_halted_loop_exits, scenario_parse_args):
+               scenario_halted_loop_exits, scenario_flat_idle_scan_and_nofill_cooldown,
+               scenario_parse_args):
         fn(results)
     print(f"\n{'=' * 88}\n工作流维护自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

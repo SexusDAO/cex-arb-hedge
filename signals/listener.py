@@ -106,7 +106,7 @@ class PollResult:
     dropped: Counter = field(default_factory=Counter)
     errors: list[str] = field(default_factory=list)
     elapsed_ms: float = 0.0
-    ts: float = field(default_factory=time.time)
+    ts: float = field(default_factory=lambda: time.time())
     source_meta: dict = field(default_factory=dict)
 
     @property

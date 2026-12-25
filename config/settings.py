@@ -47,6 +47,15 @@ HTTP_TIMEOUT = _f("HTTP_TIMEOUT", 20.0)
 ORDER_TIMEOUT_S = _f("ORDER_TIMEOUT_S", 5.0)
 QUERY_TIMEOUT_S = _f("QUERY_TIMEOUT_S", 10.0)
 
+# ---------------- 时钟校准（进程内，不修改系统时钟） ----------------
+CLOCK_SYNC_ENABLED = _b("CLOCK_SYNC_ENABLED", True)
+CLOCK_SYNC_TIMEOUT_S = _f("CLOCK_SYNC_TIMEOUT_S", 4.0)     # 单个交易所时间接口超时（秒）
+CLOCK_SYNC_MIN_SOURCES = _i("CLOCK_SYNC_MIN_SOURCES", 2)   # 至少几个时间源一致才应用偏移（fail-closed）
+CLOCK_SYNC_MAX_SKEW_S = _f("CLOCK_SYNC_MAX_SKEW_S", 2.0)   # 多源偏移最大允许分歧（秒）
+CLOCK_SYNC_MAX_OFFSET_S = _f("CLOCK_SYNC_MAX_OFFSET_S", 604800.0)  # 偏移合理上限（秒），防解析异常
+CLOCK_SYNC_RESYNC_INTERVAL_S = _f("CLOCK_SYNC_RESYNC_INTERVAL_S", 3600.0)  # 常驻运行重同步间隔（秒）
+CLOCK_SYNC_DIRECT_FALLBACK = _b("CLOCK_SYNC_DIRECT_FALLBACK", True)  # 代理失败后允许直连公开时间接口
+
 # ---------------- 信号源 ----------------
 ARTEMON_BASE = _s("ARTEMON_BASE", "https://artemontools.com")
 ARBITRON_BASE = _s("ARBITRON_BASE", "https://arbitron.io")
@@ -80,7 +89,8 @@ ENTRY_BATCHES = _i("ENTRY_BATCHES", 5)
 ENTRY_SLIP_TOL_PCT = _f("ENTRY_SLIP_TOL_PCT", 0.3)   # 合并均价价差最多比初始参考差多少（%）
 ENTRY_BATCH_TOL_BPS = _f("ENTRY_BATCH_TOL_BPS", 10.0)  # 单批单腿限价最多让多少（bps）
 ENTRY_BATCH_RETRIES = _i("ENTRY_BATCH_RETRIES", 2)   # 单批挂不进时的重试次数
-ENTRY_BATCH_PAUSE_S = _f("ENTRY_BATCH_PAUSE_S", 0.2) # 批次/重试间隔（秒）
+ENTRY_BATCH_PAUSE_S = _f("ENTRY_BATCH_PAUSE_S", 0.2) # 已成交批次之间的间隔（秒）
+ENTRY_NOFILL_RETRY_WAIT_S = _f("ENTRY_NOFILL_RETRY_WAIT_S", 2.0)  # 两腿均未成交(IOC 已自动撤销)后等待多久按最新盘口重挂（秒）
 LEG_TIMEOUT_S = _f("LEG_TIMEOUT_S", 5.0)
 UNWIND_DEADLINE_S = _f("UNWIND_DEADLINE_S", 1.0)     # 单腿保护网目标时限
 UNWIND_HARD_LIMIT_S = _f("UNWIND_HARD_LIMIT_S", 3.0)  # 兜底上限，超时告警

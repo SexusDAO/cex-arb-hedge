@@ -74,7 +74,7 @@ class AuditLedger:
         enabled: bool | None = None,
         backup_interval_s: float | None = None,
         backup_keep: int | None = None,
-        clock=time.time,
+        clock=None,
     ) -> None:
         self.base_dir = Path(base_dir) if base_dir is not None else settings.DATA_DIR
         self.enabled = bool(getattr(settings, "LEDGER_ENABLED", True) if enabled is None else enabled)
@@ -83,7 +83,7 @@ class AuditLedger:
             if backup_interval_s is None else backup_interval_s)
         self.backup_keep = max(1, int(getattr(settings, "LEDGER_BACKUP_KEEP", 24)
                                       if backup_keep is None else backup_keep))
-        self._clock = clock
+        self._clock = clock if clock is not None else (lambda: time.time())
         self.trade_path = self.base_dir / LEDGER_FILE
         self.event_path = self.base_dir / EVENTS_FILE
         self.backup_dir = self.base_dir / "ledger_backups"

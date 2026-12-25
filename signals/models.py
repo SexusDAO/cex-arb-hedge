@@ -56,7 +56,7 @@ class Opportunity:
     realized_30d_pct: float | None = None      # 30 天实际结算资费累计（%）
     payback_h: float | None = None             # 雷达估算入场回本时间（小时）
     transfer: str = "unknown"                  # ok / unknown / locked
-    ts: float = field(default_factory=time.time)
+    ts: float = field(default_factory=lambda: time.time())
     note: str = ""
     raw: dict = field(default_factory=dict)
     # 价差收敛历史估计（引擎按当期接口价差降序校验前 PRICE_CONV_TOP_N 个候选；其余保持未校验）

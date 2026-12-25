@@ -29,6 +29,7 @@ from typing import Any
 from config import settings
 from config.console import ensure_utf8_stdout
 from core import basis as B
+from core import clock_sync
 from core import runtime_state as rs
 from core.alerts import AlertManager
 from core.basis_history import (BasisHistoryProvider, BasisHistoryService, BasisHistoryStore,
@@ -112,7 +113,7 @@ class ArbEngine:
         policy: RotationPolicy | None = None,
         *,
         source=None,
-        now_fn=time.time,
+        now_fn=None,
         log_fn=print,
         log_file: str | Path | None = None,
         pages: int | None = None,
@@ -138,7 +139,8 @@ class ArbEngine:
         self.price_conv_top_n = max(
             1, int(settings.PRICE_CONV_TOP_N if price_conv_top_n is None else price_conv_top_n))
         self.source = source if source is not None else (listener.sources[0] if listener.sources else None)
-        self._now = now_fn
+        # 运行时再取 time.time，确保进程内时钟校准（core.clock_sync）即使晚于 import 生效
+        self._now = now_fn if now_fn is not None else (lambda: time.time())
         self._print = log_fn
         self.log_file = Path(log_file) if log_file else None
         self.pages = settings.PAGES if pages is None else int(pages)
@@ -181,7 +183,7 @@ class ArbEngine:
 
     # ------------------------------------------------------------------ 日志
     def _log(self, msg: str = "") -> None:
-        line = f"[{datetime.now():%H:%M:%S}] {msg}" if msg else ""
+        line = f"[{clock_sync.local_now():%H:%M:%S}] {msg}" if msg else ""
         try:
             self._print(line)
         except Exception:  # noqa: BLE001
@@ -3042,10 +3044,16 @@ class ArbEngine:
             return report
 
         self.store.set_cooldown(cand.coin, settings.OPEN_FAIL_COOLDOWN_MIN, now)
-        self._log(f"  ✗ 未建仓（{report.state}），{cand.coin} 冷却 {settings.OPEN_FAIL_COOLDOWN_MIN:g} 分钟")
+        retry_not_before = now + float(settings.OPEN_FAIL_COOLDOWN_MIN) * 60.0
+        self._log(
+            f"  ✗ 未建仓（{report.state}），{cand.coin} 冷却 {settings.OPEN_FAIL_COOLDOWN_MIN:g} 分钟；"
+            f"空仓继续扫描其它机会，冷却到期后按最新盘口重新评估"
+        )
         self._audit_event("OPEN_FAILED", {
             "coin": cand.coin, "mode": mode, "state": report.state, "detail": report.detail,
             "notional_usd": notional, "candidate": self._audit_opp(cand),
+            "cooldown_min": float(settings.OPEN_FAIL_COOLDOWN_MIN),
+            "retry_not_before_ts": retry_not_before,
         })
         return report
 
@@ -4427,6 +4435,10 @@ class ArbEngine:
             while iterations is None or n < iterations or maintain_only:
                 now_m = time.monotonic()
                 if n == 0 or now_m >= next_cycle:
+                    try:
+                        clock_sync.maybe_resync(log_fn=self._log)
+                    except Exception as exc:  # noqa: BLE001
+                        self._log(f"  ! 时钟重同步异常（已忽略，沿用当前进程时钟）：{type(exc).__name__}: {exc}")
                     if maintain_only and not self.store.positions:
                         self._log("维护模式：持仓已清零，退出")
                         exit_reason = "maintain_flat"
@@ -4589,6 +4601,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(ver, ensure_ascii=False, indent=2, default=str))
         return 0 if ver.get("ok") else 2
 
+    # 实时/模拟盘启动前做进程内交易所时钟校准（不修改系统时钟、不放宽质量门槛）；
+    # 纸面 DRY_RUN 不发送签名请求，保持离线/可复现，不做外部时间同步。
+    if not settings.DRY_RUN:
+        clock_sync.bootstrap_from_settings(settings, log_fn=print)
+
     if args.reset_state and state_path.exists():
         state_path.unlink()
 
@@ -4620,7 +4637,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"基差模型初始化失败（已禁用，不影响交易）：{exc}")
         basis_service = BasisHistoryService(enabled=False, backfill_enabled=False)
-    log_file = None if args.no_log_file else settings.LOG_DIR / f"engine_{datetime.now():%Y%m%d}.log"
+    log_file = None if args.no_log_file else settings.LOG_DIR / f"engine_{clock_sync.local_now():%Y%m%d}.log"
     engine = ArbEngine(listener, executor, clients, store, policy,
                        log_fn=print, log_file=log_file, pages=args.pages,
                        price_history=price_history, ledger=ledger,
@@ -4679,7 +4696,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         mode = "纸面 DRY_RUN（不碰真钱）"
     print("=" * 100)
-    print(f"CEX 跨所资费套利引擎  {datetime.now():%Y-%m-%d %H:%M:%S}  |  {mode}")
+    print(f"CEX 跨所资费套利引擎  {clock_sync.local_now():%Y-%m-%d %H:%M:%S}  |  {mode}")
     print(f"客户端：{describe(clients)} | 交易所：{','.join(settings.TRADING_EXCHANGES)}")
     entry_extras: list[str] = []
     if listener.min_realized_7d_apr_pct > 0:

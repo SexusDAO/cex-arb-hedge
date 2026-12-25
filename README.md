@@ -42,6 +42,8 @@ core/alerts.py              单向 Webhook 告警（通用/Telegram/Discord/企�
 core/data_quality.py        开仓前数据质量独立硬门槛（无综合评分；任一关键项失败即拒开）
 core/cashflow.py            资金费逐笔现金流模拟 6/12/24h + 已观测结算对账（只展示/审计，不改决策）
 core/ledger.py              独立 append-only 审计账本（trade_ledger.jsonl + trade_events.jsonl，哈希链/备份/失败不阻塞）
+core/clock_sync.py          进程内交易所时钟校准（多源中位数、离群剔除、fail-safe；只 patch time.time，不改系统时钟）
+run_sandbox.py              模拟盘常驻启动器（强制 SANDBOX=true/DRY_RUN=false，默认 state_sandbox.json + 常驻）
 engine.py                   24 小时引擎：信号 → 盯市 → 决策 → 执行 → 落盘（默认 DRY_RUN）
 executor/clients/base.py    TradingClient 抽象（幂等单号/结果不明判定/下单与查询超时/持仓/盘口/划转）、InstrumentRules、OrderResult
 executor/clients/paper.py   纸面客户端（延迟/滑点/拒单/限价 IOC/余额/杠杆/盘口，可精确制造单腿失败；含划转模拟）
@@ -56,7 +58,7 @@ executor/scale_in.py        分批建仓执行器：拆 N 批两腿 IOC 限价�
 research/backtest.py        独立离线回测与收益归因（四策略对比；不接入实盘引擎，仅标准库）
 test_signal_fetch.py        信号抓取验证
 test_atomic_hedge.py        执行器五场景自检（含合约乘数 1000 倍，全纸面）
-test_scale_in.py            分批建仓八场景自检（全成/乘数/收紧/破下限停手/单腿回撤/不齐削减/无成交/拒单）
+test_scale_in.py            分批建仓九场景自检（全成/乘数/收紧/破下限停手/单腿回撤/不齐削减/无成交/等待后按最新盘口重挂/拒单）
 test_engine.py              引擎+轮换九场景自检（含开仓前检查与实时费率档，合成源+假时钟，全纸面）
 test_delever.py             强平预防自检（分级减仓/直连划转/防重复提现/恢复门控/失败与状态不明）
 test_maintenance.py         维护自检（结算窗口、启动对账、收益腿 TTF、持仓巡检等）
@@ -69,7 +71,9 @@ research/basis_quality.py   独立基差预测质量评估（point-in-time 滚�
 research/bench_basis_selection.py 候选筛选优化前后覆盖率/请求量/耗时基准
 research/build_multi_real_dataset.py 真实公开行情多币种回测快照构建
 test_funding_rules.py       资费翻转/衰减规则自检（翻转当轮平仓或轮换、衰减先吃完一次资费再比较、旧开关回退、价差仓不变）
-test_workflow_maintenance.py 工作流维护自检（异常隔离/心跳/有限轮次自动维护/退出告警/--maintain-only/启动 stale 检查）
+test_workflow_maintenance.py 工作流维护自检（异常隔离/心跳/有限轮次自动维护/退出告警/--maintain-only/启动 stale 检查/空仓常驻扫描与 NO_FILL 冷却重试）
+test_clock_sync.py          进程内时钟校准自检（五所解析/多源共识/离群与 fail-safe/代理回退/重同步/OKX 与账本时钟）
+test_run_sandbox.py         模拟盘启动器自检（子进程验证 SANDBOX/DRY_RUN 强制覆盖与默认常驻参数）
 testnet_probe.py            模拟盘联调探针（只打各所 testnet/demo：只读检查 + 可选最小下单往返）
 ```
 
@@ -96,7 +100,9 @@ python test_basis_model.py      # 基差收益模型 12 场景（全离线）
 python test_basis_decision.py   # 基差预测收益接入决策 13 场景（全离线）
 python test_next_round_optimizations.py  # 下一轮优化 7 场景（全离线）
 python test_funding_rules.py    # 资费翻转/衰减退出规则（全离线）
-python test_workflow_maintenance.py  # 巡检维护/心跳/异常隔离/有限轮次自动维护（全离线）
+python test_workflow_maintenance.py  # 巡检维护/心跳/异常隔离/有限轮次自动维护/空仓常驻扫描与冷却重试（全离线）
+python test_clock_sync.py       # 进程内时钟校准（全离线 fake transport）
+python test_run_sandbox.py      # 模拟盘启动器参数/环境强制（不联网）
 
 # 2.5) 模拟盘联调（先在 .env 填 *_SANDBOX_API_* 模拟盘密钥；只打模拟盘，不碰实盘）
 python testnet_probe.py                 # 只读：连通 / 合约规格 / 盘口 / 余额 / 费率档 / 设杠杆
@@ -195,8 +201,12 @@ reduce-only 卖多腿 / 买空腿，任一条腿未清零在 `UNWIND_HARD_LIMIT_
 - **状态**：全成或部分成 → `HEDGED`（按实际成交记录 `filled_batches`、均价、合并价差）；
   全部没成交 → `NO_FILL`；回撤失败仍有净敞口 → `NAKED`（引擎停机）；下单结果不明 → `UNCERTAIN`
   （`protected=True`，禁止自动重试/回撤，引擎停机）
-- 单批失败重试 `ENTRY_BATCH_RETRIES` 次（间隔 `ENTRY_BATCH_PAUSE_S`），仍不成交/参考价差破下限就停手，
-  已成交部分保留为对冲仓位（`HEDGED` 部分成交）；`UNCERTAIN` 不进入重试
+- 单批失败重试 `ENTRY_BATCH_RETRIES` 次：两腿均未成交时 IOC 未成交部分已由交易所自动撤销（无遗留挂单），
+  等待 `ENTRY_NOFILL_RETRY_WAIT_S`（默认 2s）后**重新拉取最新盘口**、重算参考价差与限价再挂；
+  每次重挂仍受 `floor`/`ENTRY_SLIP_TOL_PCT`/`ENTRY_BATCH_TOL_BPS` 约束，不追价，最多 `ENTRY_BATCH_RETRIES+1` 次；
+  仍不成交或参考价差破下限就停手并记录 `NO_FILL`（首批失败则后续批次不执行，避免无效重复下单），
+  已成交部分保留为对冲仓位（`HEDGED` 部分成交）；`UNCERTAIN` 不进入重试；
+  引擎对 `NO_FILL` 设置 `OPEN_FAIL_COOLDOWN_MIN`（默认 5min）同币冷却并继续常驻扫描，冷却到期后在最新盘口上重新评估
 
 ## 下单幂等、超时与结果不明（五所客户端）
 
@@ -397,7 +407,8 @@ ENTRY_BATCHES=5            # 分几批建仓
 ENTRY_SLIP_TOL_PCT=0.3     # 合并均价价差最多比初始参考差多少（%）
 ENTRY_BATCH_TOL_BPS=10     # 单批单腿限价最多让多少（bps）
 ENTRY_BATCH_RETRIES=2      # 单批挂不进重试次数
-ENTRY_BATCH_PAUSE_S=0.2    # 批次/重试间隔（秒）
+ENTRY_BATCH_PAUSE_S=0.2    # 已成交批次之间的间隔（秒）
+ENTRY_NOFILL_RETRY_WAIT_S=2.0  # 两腿均未成交后等待多久按最新盘口重挂（秒；IOC 未成交单已自动撤销）
 PAGES=1                    # 每轮信号拉取页数
 MAX_POSITIONS=1            # 同时持有仓位上限
 EXIT_MIN_APR=60            # 实时 APR 低于此值算优势消失
@@ -577,6 +588,16 @@ TRANSFER_FEE_USDT=0.5
 
 五家客户端都支持模拟盘：`SANDBOX=true` 时引擎实时客户端改连各所模拟盘；
 `testnet_probe.py` 则强制走模拟盘（用 `*_SANDBOX_API_*` 密钥，与实盘密钥完全分开、不互相回退）。
+
+**模拟盘常驻启动（推荐）**：`python run_sandbox.py` 强制 `SANDBOX=true` / `DRY_RUN=false`，
+默认状态文件 `data/state_sandbox.json`、`--iterations 0` 常驻；空仓也每 `POLL_INTERVAL` 秒扫描一次市场，
+开仓失败（如 `NO_FILL`）只冷却该币并继续扫描，不会因为一次未成交就退出。
+
+**进程内时钟校准（`core/clock_sync.py`）**：本机时钟与交易所偏差较大（如快 20 秒）时，
+实时/模拟盘启动会并发查询 Binance/Bybit/OKX/Bitget/Gate 公开时间接口，以多源中位数共识计算偏移，
+只对当前进程的 `time.time()` 加偏移（并据此生成 OKX 等签名时间），**不修改操作系统时钟、
+不放宽 `MAX_BOOK_AGE_MS`/`MAX_CROSS_EXCHANGE_SKEW_MS`**。可用源不足或源间分歧过大时 fail-safe 保留当前时钟；
+常驻运行按 `CLOCK_SYNC_RESYNC_INTERVAL_S` 周期重同步。只读诊断：`python -m core.clock_sync`。
 
 **沙盒混合行情（默认开启，`SANDBOX_MAINNET_MARKET_DATA=true`）**：`SANDBOX=true` 时，下单/账户/持仓/划转
 仍走各所模拟盘（`SANDBOX_*` 密钥 + 模拟盘地址/请求头），但公开行情 `best_bid_ask` / `order_book` 的只读调用

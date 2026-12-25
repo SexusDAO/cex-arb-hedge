@@ -54,7 +54,9 @@ class OkxClient(TradingClient):
     # ---------------- 基础 ----------------
     @staticmethod
     def _timestamp() -> str:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        # 使用 time.time() 派生，确保进程内交易所时钟校准对 OKX 签名同样生效
+        return datetime.fromtimestamp(time.time(), timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
     def _request(self, method: str, path: str, query: dict | None = None,
                  body: dict | None = None, signed: bool = False,
