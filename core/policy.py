@@ -198,6 +198,9 @@ def scheduled_funding_income_usd(
     short_interval_h: float = 8.0,
     horizon_h: float = 24.0,
     now: float = 0.0,
+    long_spike: bool = False,
+    short_spike: bool = False,
+    spike_carry_factor: float = 0.0,
 ) -> float | None:
     """按两腿真实结算时间表统计未来 horizon_h 内的资费现金流（USD，正=收钱）。
 
@@ -205,15 +208,18 @@ def scheduled_funding_income_usd(
     (now, now+horizon_h]：最后 1 小时入场时，先吃最近的完整结算，再按后续结算点累计，
     因此能正确体现 4h/8h 最后窗口入场的现金流时点。任一腿缺少 next_ts 时返回 None，
     由调用方退化旧口径。
+    long_spike/short_spike：该腿被资金费尖峰检测标为 watch/spike 时，其正向资费收入
+    只计最近一次结算，后续结算按 spike_carry_factor 折算（默认 0=不外推瞬时尖峰）；
+    负向成本不折算，保持全额。
     """
     if float(long_next_ts or 0.0) <= 0 or float(short_next_ts or 0.0) <= 0:
         return None
     h_s = max(float(horizon_h or 0.0), 0.0) * 3600.0
     end = float(now) + h_s + 1e-6
     total = 0.0
-    for sign, rate_8h, next_ts, iv_h in (
-        (-1.0, long_rate_8h_pct, long_next_ts, long_interval_h),
-        (1.0, short_rate_8h_pct, short_next_ts, short_interval_h),
+    for sign, rate_8h, next_ts, iv_h, spiked in (
+        (-1.0, long_rate_8h_pct, long_next_ts, long_interval_h, bool(long_spike)),
+        (1.0, short_rate_8h_pct, short_next_ts, short_interval_h, bool(short_spike)),
     ):
         iv = float(iv_h or 8.0)
         up = _upcoming_funding_ts(next_ts, iv, float(now))
@@ -222,8 +228,10 @@ def scheduled_funding_income_usd(
         if up > end:
             continue
         iv_s = iv * 3600.0
-        count = 1 + int(math.floor((end - up + 1e-6) / iv_s))
+        count = float(1 + int(math.floor((end - up + 1e-6) / iv_s)))
         rate_pct = float(rate_8h) * iv / 8.0
+        if spiked and count > 1 and sign * rate_pct > 0:
+            count = 1.0 + max(0.0, min(1.0, float(spike_carry_factor))) * (count - 1.0)
         total += sign * rate_pct / 100.0 * float(notional_usd) * count
     return total
 
@@ -404,6 +412,7 @@ class RotationPolicy:
         price_conv_min_cover_ratio: float | None = None,
         price_conv_min_net_pct: float | None = None,
         price_conv_spike_carry_factor: float | None = None,
+        rotate_spike_carry_factor: float | None = None,
     ) -> None:
         self.exit_min_apr = settings.EXIT_MIN_APR if exit_min_apr is None else float(exit_min_apr)
         self.exit_confirm_cycles = (settings.EXIT_CONFIRM_CYCLES if exit_confirm_cycles is None
@@ -503,6 +512,10 @@ class RotationPolicy:
             settings.PRICE_CONV_SPIKE_CARRY_FACTOR if price_conv_spike_carry_factor is None
             else float(price_conv_spike_carry_factor))
         self.price_conv_spike_carry_factor = max(0.0, min(1.0, self.price_conv_spike_carry_factor))
+        self.rotate_spike_carry_factor = (
+            settings.ROTATE_SPIKE_CARRY_FACTOR if rotate_spike_carry_factor is None
+            else float(rotate_spike_carry_factor))
+        self.rotate_spike_carry_factor = max(0.0, min(1.0, self.rotate_spike_carry_factor))
         # 动态每腿名义仓位提示：引擎每轮按中心所现货池/实际计划更新；None=回退 settings 默认
         self.live_notional_usd: float | None = None
 
@@ -1062,19 +1075,7 @@ class RotationPolicy:
             val = net_pct / 100.0 * notional - old_exit
             return val if math.isfinite(val) else float("-inf")
         # 资费候选统一按两腿真实结算时间表统计共同窗口内资费现金流，缺失 next_ts 时退化线性。
-        scheduled = None
-        if now is not None and notional > 0:
-            scheduled = scheduled_funding_income_usd(
-                long_rate_8h_pct=cand.long.rate_8h_pct,
-                short_rate_8h_pct=cand.short.rate_8h_pct,
-                notional_usd=notional,
-                long_next_ts=float(cand.long.next_funding_ts or 0.0),
-                short_next_ts=float(cand.short.next_funding_ts or 0.0),
-                long_interval_h=float(cand.long.funding_interval_h or 8.0),
-                short_interval_h=float(cand.short.funding_interval_h or 8.0),
-                horizon_h=h,
-                now=float(now),
-            )
+        scheduled = self.candidate_funding_window_usd(cand, notional, h, now)
         if scheduled is not None:
             val = (scheduled
                    + basis_pct / 100.0 * notional
@@ -1140,6 +1141,44 @@ class RotationPolicy:
                 if isinstance(v, dict) and str(v.get("level") or "") in ("watch", "spike"):
                     return True
         return False
+
+    def _spike_leg_flags(self, opp: Opportunity) -> tuple[bool, bool]:
+        """(多腿, 空腿) 是否被资金费尖峰检测标为 watch/spike；仅有整体等级时两腿同判。"""
+        flagged = str(getattr(opp, "funding_spike_level", "") or "") in ("watch", "spike")
+        legs = getattr(opp, "funding_spike_legs", None)
+        if not isinstance(legs, dict) or not legs:
+            return flagged, flagged
+        res = []
+        for side in ("long", "short"):
+            v = legs.get(side)
+            if isinstance(v, dict) and str(v.get("level") or ""):
+                res.append(str(v.get("level")) in ("watch", "spike"))
+            else:
+                res.append(flagged)
+        return res[0], res[1]
+
+    def candidate_funding_window_usd(self, cand: Opportunity, notional_usd: float,
+                                     horizon_h: float | None = None,
+                                     now: float | None = None) -> float | None:
+        """候选资费仓未来窗口资费现金流 USD（真实结算表）；尖峰腿正向收入仅计最近一次结算。"""
+        h = self.horizon_h if horizon_h is None else float(horizon_h)
+        if now is None or float(notional_usd or 0.0) <= 0:
+            return None
+        long_spike, short_spike = self._spike_leg_flags(cand)
+        return scheduled_funding_income_usd(
+            long_rate_8h_pct=cand.long.rate_8h_pct,
+            short_rate_8h_pct=cand.short.rate_8h_pct,
+            notional_usd=notional_usd,
+            long_next_ts=float(cand.long.next_funding_ts or 0.0),
+            short_next_ts=float(cand.short.next_funding_ts or 0.0),
+            long_interval_h=float(cand.long.funding_interval_h or 8.0),
+            short_interval_h=float(cand.short.funding_interval_h or 8.0),
+            horizon_h=h,
+            now=float(now),
+            long_spike=long_spike,
+            short_spike=short_spike,
+            spike_carry_factor=self.rotate_spike_carry_factor,
+        )
 
     def price_conv_net_pct(self, opp: Opportunity) -> float:
         """收敛价差的净收益（%）：价差×折算 + 两腿资费(正加负减) − 完整往返成本。"""
@@ -1236,10 +1275,20 @@ class RotationPolicy:
         hours = max(self.horizon_h, 1e-9)
         return self.expected_net_usd(opp, notional_usd) / hours
 
-    def gain_pct(self, pos: Position, cand: Opportunity) -> float:
-        """换到 cand 相比继续持有 pos 多赚的收益（%）；资费→资费保持按 horizon 费率差口径。"""
+    def gain_pct(self, pos: Position, cand: Opportunity, now: float | None = None) -> float:
+        """换到 cand 相比继续持有 pos 多赚的收益（%）；资费→资费保持按 horizon 费率差口径。
+
+        尖峰/watch 候选的费率差不能线性外推整个 horizon（瞬时尖峰会被放大 horizon 倍），
+        改按同口径窗口资费现金流差占名义仓位的百分比计算。
+        """
         pos_mode = getattr(pos, "mode", "funding") or "funding"
         if cand.mode == "funding" and pos_mode != "price":
+            notional = float(pos.notional_usd or 0.0)
+            if (self._carry_spike_flagged(cand) and now is not None and notional > 0):
+                sw_f = self.candidate_funding_window_usd(cand, notional, self.horizon_h, now)
+                if sw_f is not None:
+                    hold_f = self.position_funding_window_usd(pos, self.horizon_h, now=now)
+                    return (sw_f - hold_f) / notional * 100.0
             return horizon_yield_pct(cand.gap_8h_pct - pos.last_gap_8h_pct, self.horizon_h)
         return self.expected_net_pct(cand)
 
@@ -1755,7 +1804,7 @@ class RotationPolicy:
                     reason=f"{cmp_prefix}无更优候选，继续持有吃资费（当前约 ${cur_hourly:+.4f}/h）",
                 ))
                 continue
-            gain = self.gain_pct(pos, best)
+            gain = self.gain_pct(pos, best, now=now)
             cost = self.switch_cost_pct(pos, best)
             best_hourly = self.expected_hourly_net_usd(best, pos.notional_usd, now=now)
             switch_usd = self.switch_window_usd(pos, best, now=now)
@@ -1820,7 +1869,8 @@ class RotationPolicy:
                               if best.mode == "price" and self.price_convergence_enabled
                               else (f"{best_desc} > 当前 ${cur_hourly:.4f}/h（{self.horizon_h:g}h 多赚 "
                                     f"{gain:.3f}% > 切换成本 {cost:.3f}%；共同窗口增量 "
-                                    f"${adv:+.2f} ≥ 最小优势 ${min_adv:.2f}）"))
+                                    f"${adv:+.2f} ≥ 最小优势 ${min_adv:.2f}"
+                                    f"{'；尖峰腿未来结算不复用当前费率' if self._carry_spike_flagged(best) else ''}）"))
                 actions.append(Action(
                     "ROTATE", position_id=pos.id, coin=pos.coin, candidate=best,
                     fallback_candidates=fallbacks,

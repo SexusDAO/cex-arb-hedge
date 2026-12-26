@@ -150,6 +150,8 @@ PRICE_CONV_SANITY_RATIO = _f("PRICE_CONV_SANITY_RATIO", 0.5)       # 或按信�
 PRICE_CONV_MIN_COVER_RATIO = _f("PRICE_CONV_MIN_COVER_RATIO", 1.2)  # 折后价差收益至少覆盖往返成本的倍数（安全垫）
 PRICE_CONV_MIN_NET_PCT = _f("PRICE_CONV_MIN_NET_PCT", 0.2)          # 价差收敛净期望下限（%，覆盖成本后的最小净收益）
 PRICE_CONV_SPIKE_CARRY_FACTOR = _f("PRICE_CONV_SPIKE_CARRY_FACTOR", 0.0)  # 资金费尖峰/watch 腿正 carry 折算系数（0=不计不稳定 carry，负 carry 成本不变）
+# 轮换共同窗口估值：资费候选尖峰/watch 腿正向收入仅计最近一次结算，后续结算按此系数折算（0=不外推瞬时尖峰；负成本不折算）
+ROTATE_SPIKE_CARRY_FACTOR = _f("ROTATE_SPIKE_CARRY_FACTOR", 0.0)
 
 # ---------------- 引擎 / 轮换 ----------------
 PAGES = _i("PAGES", 1)                              # 每轮信号拉取页数（50 条/页）

@@ -11,7 +11,7 @@ from pathlib import Path
 from config import settings
 from config.console import ensure_utf8_stdout
 from core.policy import (RotationPolicy, funding_both_legs_settled, funding_carry_gone,
-                         funding_decay_only, funding_flip_loss)
+                         funding_decay_only, funding_flip_loss, scheduled_funding_income_usd)
 from core.state import Position, StateStore
 from test_engine import (BASE_T, Clock, build_engine, expect, is_flat, make_opp, make_quote,
                          settings_override)
@@ -542,6 +542,89 @@ def scenario_basis_take_profit_bypasses_guard(results: list[bool]) -> None:
                f"logs={[l for l in logs if '离场保护' in l or '基差超额止盈' in l][:3]}")
 
 
+def scenario_spike_rotation_conservative(results: list[bool]) -> None:
+    print("\n资费规则 H：尖峰/watch 腿候选的轮换窗口不做 horizon 倍外推（复现 00:03:11 ID 尖峰）")
+    now = BASE_T + 3600.0
+    n = 250.0
+
+    def _id_cand(spiked: bool):
+        o = make_opp("ID", "bybit", -13.46, "binance", -2.313, price=1.0, price_gap=-0.1,
+                     long_interval_h=1.0, short_interval_h=4.0,
+                     long_next_ts=now + 47 * 60.0, short_next_ts=now + 3.9 * 3600.0)
+        if spiked:
+            o.funding_spike_level = "spike"
+            o.funding_spike_legs = {"long": {"level": "spike"}, "short": {"level": "normal"}}
+        return o
+
+    # 1) 尖峰多腿（1h 周期，正收入）只计最近一次结算；空腿负向成本不折算
+    sched_spike = scheduled_funding_income_usd(
+        long_rate_8h_pct=-13.46, short_rate_8h_pct=-2.313, notional_usd=n,
+        long_next_ts=now + 47 * 60.0, short_next_ts=now + 3.9 * 3600.0,
+        long_interval_h=1.0, short_interval_h=4.0, horizon_h=24.0, now=now,
+        long_spike=True, short_spike=False, spike_carry_factor=0.0)
+    expect_income = 0.1346 / 8.0 * n * 1.0 - 0.02313 * 4.0 / 8.0 * n * 6.0
+    expect(results, "尖峰多腿正收入仅计 1 次（+$4.21），空腿负费成本 6 次全额（−$17.35）",
+           abs(sched_spike - expect_income) < 1e-9,
+           f"sched_spike={sched_spike} expect={expect_income}")
+    # 2) 尖峰腿为负向成本时不折算（多腿 +13.46% → 多头付出 24 次全额）
+    sched_cost = scheduled_funding_income_usd(
+        long_rate_8h_pct=13.46, short_rate_8h_pct=0.0, notional_usd=n,
+        long_next_ts=now + 1800.0, short_next_ts=now + 1800.0,
+        long_interval_h=1.0, short_interval_h=8.0, horizon_h=24.0, now=now,
+        long_spike=True, short_spike=False, spike_carry_factor=0.0)
+    expect(results, "尖峰腿为负向成本时保持全额不折算（−$100.95）",
+           abs(sched_cost - (-0.1346 / 8.0 * n * 24.0)) < 1e-9, f"sched_cost={sched_cost}")
+    # 3) 折算系数 1.0 时退回不折算；不带尖峰标记行为不变（仍计 24 次）
+    sched_full = scheduled_funding_income_usd(
+        long_rate_8h_pct=-13.46, short_rate_8h_pct=-2.313, notional_usd=n,
+        long_next_ts=now + 47 * 60.0, short_next_ts=now + 3.9 * 3600.0,
+        long_interval_h=1.0, short_interval_h=4.0, horizon_h=24.0, now=now,
+        long_spike=True, short_spike=False, spike_carry_factor=1.0)
+    sched_plain = scheduled_funding_income_usd(
+        long_rate_8h_pct=-13.46, short_rate_8h_pct=-2.313, notional_usd=n,
+        long_next_ts=now + 47 * 60.0, short_next_ts=now + 3.9 * 3600.0,
+        long_interval_h=1.0, short_interval_h=4.0, horizon_h=24.0, now=now)
+    expect_exact = (0.1346 / 8.0 * n * 24.0 - 0.02313 * 4.0 / 8.0 * n * 6.0)
+    expect(results, "spike_carry_factor=1.0 与不带尖峰标记同值（不折算，线性外推不受影响）",
+           abs(sched_full - sched_plain) < 1e-9 and abs(sched_plain - expect_exact) < 1e-9,
+           f"sched_full={sched_full} sched_plain={sched_plain}")
+
+    # 4) 策略层：同一候选带尖峰标记 → gain/adv 不再放大为 31.76%/+$60+，判定 HOLD；不带标记旧行为 ROTATE
+    pol = _policy()
+    pos = _pos(last_gap_8h_pct=0.5614, last_apr_pct=615.0,
+               last_long_rate_8h_pct=-0.7719, last_short_rate_8h_pct=-0.2105)
+    spiked = _id_cand(True)
+    plain = _id_cand(False)
+    st = StateStore(Path(tempfile.gettempdir()) / "unused_funding_rules_state.json")
+    st.positions = []
+    act_plain = pol.decide([pos], [plain], st, now)[0]
+    act_spike = pol.decide([pos], [spiked], st, now)[0]
+    hold_f = pol.position_funding_window_usd(pos, 24.0, now=now)
+    exp_gain_spike = (sched_spike - hold_f) / n * 100.0
+    gain_spike = pol.gain_pct(pos, spiked, now=now)
+    gain_plain = pol.gain_pct(pos, plain, now=now)
+    expect(results, "对照组：无尖峰标记 ID 型 11.15%/8h 费率差 → 24h 多赚 31.76% → ROTATE",
+           abs(gain_plain - 31.757) < 0.01 and act_plain.type == "ROTATE"
+           and act_plain.candidate is not None and act_plain.candidate.coin == "ID",
+           f"gain_plain={gain_plain:.3f} act={act_plain.type} adv={act_plain.advantage_usd}")
+    expect(results, "尖峰标记 ID：gain 改按窗口现金流差（%.3f%%），switch 窗口增量转负 → HOLD 不轮换" % exp_gain_spike,
+           abs(gain_spike - exp_gain_spike) < 1e-9 and gain_spike < 0
+           and act_spike.type == "HOLD" and act_spike.candidate is None
+           and act_spike.advantage_usd is not None and act_spike.advantage_usd < 0
+           and act_spike.switch_window_usd is not None and act_spike.switch_window_usd < 0,
+           f"gain_spike={gain_spike:.3f} act={act_spike.type} adv={act_spike.advantage_usd} "
+           f"sw={act_spike.switch_window_usd} reason={act_spike.reason}")
+    # 5) 开关 ROTATE_SPIKE_CARRY_FACTOR=1.0 → 不折算，恢复与无标记一致
+    pol_full = RotationPolicy(fee_bps=settings.TAKER_FEE_BPS, slippage_bps=2.0, horizon_h=24.0,
+                              cost_mult=1.5, exit_min_apr=0.0, exit_confirm_cycles=1,
+                              min_hold_min=0.0, max_positions=1, max_opens_per_day=12,
+                              rotate_spike_carry_factor=1.0)
+    sw_full = pol_full.switch_window_usd(pos, spiked, now=now)
+    sw_plain = pol.switch_window_usd(pos, plain, now=now)
+    expect(results, "开关 rotate_spike_carry_factor=1.0：尖峰候选窗口估值恢复与无标记一致",
+           abs(sw_full - sw_plain) < 1e-9, f"sw_full={sw_full} sw_plain={sw_plain}")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -551,7 +634,8 @@ def main() -> int:
                scenario_legacy_decay_fallback, scenario_price_position_unchanged,
                scenario_state_compat, scenario_flip_ignores_post_settle_guard,
                scenario_flip_rotate_unexecutable_closes_old,
-               scenario_basis_take_profit_bypasses_guard):
+               scenario_basis_take_profit_bypasses_guard,
+               scenario_spike_rotation_conservative):
         fn(results)
     print(f"\n{'=' * 88}\n资费规则自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1
