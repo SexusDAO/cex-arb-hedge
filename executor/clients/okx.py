@@ -37,6 +37,7 @@ class OkxClient(TradingClient):
         "BEP20": "USDT-BEP20", "BSC": "USDT-BEP20", "BNB": "USDT-BEP20",
         "POLYGON": "USDT-Polygon", "MATIC": "USDT-Polygon", "POL": "USDT-Polygon",
         "OPTIMISM": "USDT-Optimism", "OP": "USDT-Optimism",
+        "SOL": "USDT-Solana", "SOLANA": "USDT-Solana",
     }
     FUNDING_ACCOUNT = "6"
     TRADING_ACCOUNT = "18"
@@ -531,6 +532,25 @@ class OkxClient(TradingClient):
             return None
         return not (can_wd is False or str(can_wd).strip().lower() == "false")
 
+    def deposit_network_available(self, network: str) -> bool | None:
+        """OKX USDT 链级充值开关（/asset/currencies 的 canDep）；无该链返回 False，查询失败返回 None。"""
+        chain = self._chain(network)
+        if not chain:
+            return False
+        try:
+            rows = self._request("GET", "/api/v5/asset/currencies",
+                                 query={"ccy": "USDT"}, signed=True) or []
+        except Exception:  # noqa: BLE001
+            return None
+        row = next((r for r in rows if isinstance(r, dict)
+                    and str(r.get("chain") or "").strip().upper() == chain.strip().upper()), None)
+        if row is None:
+            return False
+        can_dep = row.get("canDep")
+        if can_dep is None:
+            return None
+        return not (can_dep is False or str(can_dep).strip().lower() == "false")
+
     def _transfer_asset(self, amount: float, from_acct: str, to_acct: str,
                         action: str) -> TransferResult:
         amount = float(amount)
@@ -678,7 +698,7 @@ class OkxClient(TradingClient):
                                   error=f"okx 充值记录查询失败：{str(exc)[:180]}",
                                   status=TRANSFER_PENDING)
         rows = rows if isinstance(rows, list) else []
-        candidates: list[tuple[float, dict]] = []
+        candidates: list[tuple[float, dict, float]] = []
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -695,12 +715,12 @@ class OkxClient(TradingClient):
             credited = float(r.get("amt") or 0.0)
             if not deposit_amount_matches(credited, amount, gross_amount):
                 continue
-            candidates.append((ts, r))
+            candidates.append((ts, r, credited))
         if not candidates:
             return TransferResult(False, self.name, "deposit_credit", amount,
                                   error="okx 尚未查询到匹配的 USDT 充值到账记录",
                                   status=TRANSFER_PENDING)
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: (abs(x[2] - amount), x[0]))
         row = candidates[0][1]
         rid = str(row.get("depId") or row.get("txId") or "")
         if rid:

@@ -38,6 +38,7 @@ class BitgetClient(TradingClient):
         "BEP20": "bep20", "BSC": "bep20", "BNB": "bep20",
         "POLYGON": "polygon", "MATIC": "polygon", "POL": "polygon",
         "OPTIMISM": "optimism", "OP": "optimism",
+        "SOL": "sol", "SOLANA": "sol",
     }
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",
@@ -667,7 +668,7 @@ class BitgetClient(TradingClient):
                                   error=f"bitget 充值记录查询失败：{str(exc)[:180]}",
                                   status=TRANSFER_PENDING)
         rows = data if isinstance(data, list) else []
-        candidates: list[tuple[float, dict]] = []
+        candidates: list[tuple[float, dict, float]] = []
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -684,12 +685,12 @@ class BitgetClient(TradingClient):
             credited = float(r.get("size") or 0.0)
             if not deposit_amount_matches(credited, amount, gross_amount):
                 continue
-            candidates.append((ts, r))
+            candidates.append((ts, r, credited))
         if not candidates:
             return TransferResult(False, self.name, "deposit_credit", amount,
                                   error="bitget 尚未查询到匹配的 USDT 充值到账记录",
                                   status=TRANSFER_PENDING)
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: (abs(x[2] - amount), x[0]))
         row = candidates[0][1]
         rid = str(row.get("recordId") or row.get("orderId") or "")
         if rid:

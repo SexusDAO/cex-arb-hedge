@@ -4839,6 +4839,12 @@ class ArbEngine:
     def _rebalance_active_tasks(self) -> list[dict]:
         return [t for t in self._rebalance_tasks() if t.get("state") in TRANSFER_ACTIVE_STATES]
 
+    @staticmethod
+    def _is_transient_rebalance_error(err: str) -> bool:
+        txt = str(err or "").lower()
+        return ("rw00441" in txt or "still being confirmed on the blockchain" in txt
+                or "链上确认" in str(err or ""))
+
     def _rebalance_recent_block(self, target: str, now: float) -> str:
         """返回当前不可自动补足的原因（空串=可发起）。"""
         tasks = self._rebalance_tasks()
@@ -4850,12 +4856,22 @@ class ArbEngine:
                 return (f"历史补足任务 {t.get('id')} 结果不明/提现提交后失败，"
                         f"禁止自动重试，需人工核对提现记录")
         cut = now - max(0.0, float(settings.REBALANCE_FAIL_COOLDOWN_S))
+        cut_transient = now - max(0.0, float(settings.REBALANCE_TRANSIENT_COOLDOWN_S))
         for t in reversed(tasks):
             if str(t.get("dest_exchange") or "").lower() != target:
                 continue
-            if (t.get("state") in (TRANSFER_FAILED, TRANSFER_SKIPPED)
-                    and float(t.get("updated_ts") or 0.0) >= cut):
-                return (f"{target} 上次补足 {t.get('state')}（{str(t.get('last_error') or '')[:80]}），"
+            if t.get("state") not in (TRANSFER_FAILED, TRANSFER_SKIPPED):
+                continue
+            upd = float(t.get("updated_ts") or 0.0)
+            err = str(t.get("last_error") or "")
+            if self._is_transient_rebalance_error(err):
+                # 链上确认中(RW00441)等瞬时错误：短冷却后自动重试，不占用 30 分钟失败冷却
+                if upd >= cut_transient:
+                    return (f"{target} 上次补足 {t.get('state')}（{err[:80]}），"
+                            f"{float(settings.REBALANCE_TRANSIENT_COOLDOWN_S):g} 秒冷却中")
+                continue
+            if upd >= cut:
+                return (f"{target} 上次补足 {t.get('state')}（{err[:80]}），"
                         f"{float(settings.REBALANCE_FAIL_COOLDOWN_S) / 60.0:g} 分钟冷却中")
         day = time.strftime("%Y-%m-%d", time.localtime(now))
         cnt = sum(1 for t in tasks
@@ -5030,7 +5046,8 @@ class ArbEngine:
             client = self.clients.get(src)
             if client is None:
                 return None
-            network, _blocked = self.funding._pick_network(client)
+            network, _blocked = self.funding._pick_network(
+                client, dest_client=self.clients.get(hub), source_exchange=src)
             if not network:
                 return None
             return network, float(settings.transfer_fee_for(src, network))
@@ -5344,8 +5361,9 @@ class ArbEngine:
             if a + 1e-9 < min_wd:
                 continue
             client = self.clients.get(ex)
-            network, _blocked = (self.funding._pick_network(client) if client is not None
-                                 else ("", []))
+            network, _blocked = (self.funding._pick_network(
+                client, dest_client=self.clients.get(hub), source_exchange=ex) if client is not None
+                else ("", []))
             fee = float(settings.transfer_fee_for(ex, network)) if network else 0.0
             gross = self._floor2(a)
             if not network or gross + 1e-9 < min_wd or gross <= fee + 1e-9:
@@ -6957,8 +6975,6 @@ class ArbEngine:
         if qq is None:
             return ""
         min_wd = float(settings.TRANSFER_MIN_WITHDRAW_USDT)
-        nets = settings.transfer_networks()
-        primary = nets[0] if nets else ""
         task_ids: list[str] = []
         skipped: list[str] = []
         active_src = {str(t.get("source_exchange") or "").lower() for t in self.store.transfers
@@ -6975,7 +6991,11 @@ class ArbEngine:
             except Exception as exc:  # noqa: BLE001
                 skipped.append(f"{ex} 余额查询失败（{type(exc).__name__}）")
                 continue
-            fee_est = float(settings.transfer_fee_for(ex, primary or None))
+            nets = settings.transfer_networks(ex)
+            primary = nets[0] if nets else ""
+            network, _blocked = self.funding._pick_network(
+                client, dest_client=self.clients.get("binance"), source_exchange=ex)
+            fee_est = float(settings.transfer_fee_for(ex, network or primary or None))
             if avail < min_wd or avail <= fee_est + 1e-9:
                 skipped.append(f"{ex} 可用 ${avail:.2f} 不足（最低提现 ${min_wd:g}，手续费≈${fee_est:.2f}）")
                 continue
@@ -6993,7 +7013,7 @@ class ArbEngine:
                 pass
         lines: list[str] = []
         if task_ids:
-            lines.append(f"💸 资金归拢已发起（{reason}）：目标币安（{' → '.join(nets)}，主网络暂停自动回退）")
+            lines.append(f"💸 资金归拢已发起（{reason}）：目标币安（默认 {settings.transfer_networks()[0]}，主网络暂停按源所自动回退）")
             for t in self.store.transfers:
                 if t.get("id") in task_ids:
                     lines.append(f"  {t.get('source_exchange')}→binance ${float(t.get('amount_usd') or 0.0):.2f}"

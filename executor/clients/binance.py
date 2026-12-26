@@ -34,6 +34,7 @@ class BinanceClient(TradingClient):
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
         "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
         "OPTIMISM": "OPTIMISM", "OP": "OPTIMISM",
+        "SOL": "SOL", "SOLANA": "SOL",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
@@ -505,6 +506,30 @@ class BinanceClient(TradingClient):
             return None
         return bool(en) if isinstance(en, bool) else str(en).strip().lower() in ("true", "1")
 
+    def deposit_network_available(self, network: str) -> bool | None:
+        """Binance USDT 链级充值开关（/capital/config/getall 的 networkList.depositEnable）。"""
+        raw = str(network or "").strip().upper()
+        if raw not in self.NETWORK_CHAINS:
+            return False
+        chain = self._chain(network)
+        try:
+            rows = self._request("GET", "/sapi/v1/capital/config/getall", {}, True,
+                                 host=self.sapi_base) or []
+        except Exception:  # noqa: BLE001
+            return None
+        coin = next((r for r in rows if isinstance(r, dict)
+                     and str(r.get("coin") or "").strip().upper() == "USDT"), None)
+        if coin is None:
+            return False
+        row = next((r for r in (coin.get("networkList") or []) if isinstance(r, dict)
+                    and str(r.get("network") or "").strip().upper() == chain.upper()), None)
+        if row is None:
+            return False
+        en = row.get("depositEnable")
+        if en is None:
+            return None
+        return bool(en) if isinstance(en, bool) else str(en).strip().lower() in ("true", "1")
+
     def _futures_transfer(self, amount: float, move_type: int, action: str) -> TransferResult:
         amount = float(amount)
         try:
@@ -613,7 +638,7 @@ class BinanceClient(TradingClient):
                                   status=TRANSFER_PENDING)
         rows = rows if isinstance(rows, list) else []
         start_s = max(0.0, since - DEPOSIT_MATCH_LOOKBACK_S)
-        candidates: list[tuple[float, dict]] = []
+        candidates: list[tuple[float, dict, float]] = []
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -633,12 +658,12 @@ class BinanceClient(TradingClient):
             credited = float(r.get("amount") or 0.0)
             if not deposit_amount_matches(credited, amount, gross_amount):
                 continue
-            candidates.append((ts, r))
+            candidates.append((ts, r, credited))
         if not candidates:
             return TransferResult(False, self.name, "deposit_credit", amount,
                                   error="binance 尚未查询到匹配的 USDT 充值到账记录",
                                   status=TRANSFER_PENDING)
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: (abs(x[2] - amount), x[0]))
         row = candidates[0][1]
         rid = str(row.get("id") or row.get("txId") or "")
         if rid:

@@ -53,15 +53,32 @@ class FundingRouter:
             return None
         return res if isinstance(res, bool) else None
 
-    def _pick_network(self, client, excluded: list[str] | None = None) -> tuple[str, list[str]]:
-        """按候选顺序选第一个未被交易所暂停提现的网络；返回 (network, 被跳过网络列表)。
+    @staticmethod
+    def _deposit_available(client, network: str) -> bool | None:
+        """目标所链级充值支持：True/False；未实现或查询异常返回 None（不阻断）。"""
+        fn = getattr(client, "deposit_network_available", None)
+        if not callable(fn):
+            return None
+        try:
+            res = fn(network)
+        except Exception:  # noqa: BLE001
+            return None
+        return res if isinstance(res, bool) else None
+
+    def _pick_network(self, client, excluded: list[str] | None = None, *,
+                      dest_client=None, source_exchange: str | None = None) -> tuple[str, list[str]]:
+        """按源所候选顺序选第一个源所可提且目标所可充的网络；返回 (network, 被跳过网络列表)。
         全部候选均不可用时 network 为空字符串。"""
         skip = {str(x or "").strip().upper() for x in (excluded or [])}
         blocked: list[str] = []
-        for cand in settings.transfer_networks():
+        ex = source_exchange or str(getattr(client, "name", "") or "")
+        for cand in settings.transfer_networks(ex):
             if cand in skip:
                 continue
             if self._network_available(client, cand) is False:
+                blocked.append(cand)
+                continue
+            if dest_client is not None and self._deposit_available(dest_client, cand) is False:
                 blocked.append(cand)
                 continue
             return cand, blocked
@@ -83,9 +100,11 @@ class FundingRouter:
         dst = str(dest_exchange).lower()
         amount = round(max(0.0, float(amount_usd)), 6)
         src_client = self.clients.get(src)
+        dst_peer = self.clients.get(dst)
         network, blocked_networks = ("", [])
         if src_client is not None:
-            network, blocked_networks = self._pick_network(src_client)
+            network, blocked_networks = self._pick_network(
+                src_client, dest_client=dst_peer, source_exchange=src)
         fee_est = settings.transfer_fee_for(src, network or None)
         net_est = max(0.0, amount - fee_est) if amount > fee_est else 0.0
         address = self.address_for(dst)
@@ -151,11 +170,11 @@ class FundingRouter:
         if (getattr(src_client, "live", False) or getattr(dst_client, "live", False)) and not address:
             return fail(f"缺少目标交易所 {dst} 的充值地址 TRANSFER_ADDRESS_{dst.upper()}")
         if not network:
-            blocked_txt = "/".join(blocked_networks) or "/".join(settings.transfer_networks())
-            return skip(f"提现网络暂不可用（被交易所暂停）：{blocked_txt}，保留减仓状态")
+            blocked_txt = "/".join(blocked_networks) or "/".join(settings.transfer_networks(src))
+            return skip(f"提现网络暂不可用（源所暂停或目标所不支持）：{blocked_txt}，保留减仓状态")
         if amount <= fee_est + 1e-9:
             return skip(f"盈利 ${amount:.2f} 不足以支付提现手续费 ${fee_est:.2f}，保留减仓状态")
-        primary = settings.transfer_networks()[0]
+        primary = settings.transfer_networks(src)[0]
         if network != primary:
             task["events"].append(
                 f"{now:.0f} CREATED: {src}→{dst} ${amount:.2f} via {network}（{primary} 暂停提现，自动回退）"
@@ -275,13 +294,14 @@ class FundingRouter:
                 if self._network_available(src, cur_net) is False:
                     if cur_net and cur_net not in tried:
                         tried.append(cur_net)
-                    nxt, blocked = self._pick_network(src, tried)
+                    nxt, blocked = self._pick_network(
+                        src, tried, dest_client=dst, source_exchange=str(task.get("source_exchange") or ""))
                     if nxt and switch_network(nxt, tried):
                         save()
                         changed = True
                         continue
                     names = "/".join(dict.fromkeys([x for x in [cur_net, *blocked, *tried] if x]))
-                    return rollback_and_fail(f"提现网络暂不可用（被交易所暂停）：{names}")
+                    return rollback_and_fail(f"提现网络暂不可用（源所暂停或目标所不支持）：{names}")
                 task["withdraw_submitted_ts"] = float(now)
                 task["withdraw_inflight"] = True
                 save()   # 先落盘 in-flight，再提交提现，防止崩溃后重复提现
@@ -320,7 +340,8 @@ class FundingRouter:
                 ]))
                 task["tried_networks"] = tried
                 if is_network_unavailable_error(res.error):
-                    nxt, _blocked = self._pick_network(src, tried)
+                    nxt, _blocked = self._pick_network(
+                        src, tried, dest_client=dst, source_exchange=str(task.get("source_exchange") or ""))
                     if nxt and switch_network(nxt, tried):
                         task["events"].append(
                             f"{now:.0f} 提现被拒（{cur_net}：{str(res.error)[:120]}），自动回退 {nxt}"

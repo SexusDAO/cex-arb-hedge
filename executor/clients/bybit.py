@@ -31,6 +31,7 @@ class BybitClient(TradingClient):
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
         "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
         "OPTIMISM": "OP.E", "OP": "OP.E",  # OP 是 USDT0；OP.E 才是与币安互通的原生/bridged USDT
+        "SOL": "SOL", "SOLANA": "SOL",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0,
@@ -627,7 +628,7 @@ class BybitClient(TradingClient):
         res = res if isinstance(res, dict) else {}
         rows = res.get("rows") or []
         start_s = max(0.0, since - DEPOSIT_MATCH_LOOKBACK_S)
-        candidates: list[tuple[float, dict]] = []
+        candidates: list[tuple[float, dict, float]] = []
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -647,12 +648,12 @@ class BybitClient(TradingClient):
             credited = float(r.get("amount") or 0.0) - max(0.0, float(r.get("depositFee") or 0.0))
             if not deposit_amount_matches(credited, amount, gross_amount):
                 continue
-            candidates.append((ts, r))
+            candidates.append((ts, r, credited))
         if not candidates:
             return TransferResult(False, self.name, "deposit_credit", amount,
                                   error="bybit 尚未查询到匹配的 USDT 充值到账记录",
                                   status=TRANSFER_PENDING)
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: (abs(x[2] - amount), x[0]))
         row = candidates[0][1]
         rid = str(row.get("id") or row.get("txID") or "")
         if rid:

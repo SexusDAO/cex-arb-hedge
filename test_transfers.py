@@ -156,6 +156,19 @@ def scenario_binance(results: list[bool]) -> None:
         expect(results, "Binance 充值记录去重：已认领记录不重复匹配",
                (not d2.ok) and d2.final is False and d2.status == TRANSFER_PENDING, f"{d2}")
 
+        # 多笔候选（重启后已认领集合丢失场景）：优先金额最接近预期净额，而非最早时间
+        now2 = _now()
+        c_near = _NoNetBinance("k", "s", base_url="https://fapi.test", sapi_base="https://sapi.test")
+        c_near.session = _FakeSession(lambda call: _FakeResp([
+            {"id": "bybit-other", "coin": "USDT", "amount": "9.52", "status": 1,
+             "completeTime": int((now2 - 8) * 1000), "txId": "tx-other"},
+            {"id": "okx-exact", "coin": "USDT", "amount": "9.5", "status": 1,
+             "completeTime": int((now2 - 5) * 1000), "txId": "tx-exact"},
+        ]))
+        dn = c_near.credit_spot_deposit(9.5, since_ts=now2 - 60.0, gross_amount=10.0)
+        expect(results, "多笔候选优先金额最接近预期净额（不被更早的 9.52 误匹配）",
+               dn.ok and dn.transfer_id == "tx-exact" and abs(dn.net_amount - 9.5) < 1e-9, f"{dn}")
+
         def reject(call):
             return _FakeResp({"code": -2010, "msg": "insufficient balance"}, 400)
 

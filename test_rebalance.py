@@ -543,6 +543,24 @@ def scenario_guards(results: list[bool]) -> None:
             expect(results, "冷却期满（未到当日上限）→ 恢复可发起（okx/bybit 共 2 笔）",
                    res2["created"] is True and len(rb_tasks(store)) == 3, res2["reason"])
 
+    # 6.3b 链上确认中(RW00441)属瞬时错误 → 仅短冷却，不占用 30 分钟失败冷却
+    with tempfile.TemporaryDirectory() as tmp:
+        with settings_override(REBALANCE_ENABLED=True, TRANSFER_ENABLED=True, LEVERAGE=5.0, EXCHANGE_LEVERAGE=6.0):
+            clock = Clock()
+            eng, src, clients, store, logs = build_env(tmp, clock, dict(hub_bal))
+            bad = eng.funding.create_task(position_id="rebalance", coin="USDT",
+                                          source_exchange="binance", dest_exchange="okx",
+                                          amount_usd=10.0, now=clock.now() - 60)
+            bad.update({"state": "FAILED", "updated_ts": clock.now() - 60,
+                        "last_error": "binance 提现被拒：[RW00441] still being confirmed on the blockchain"})
+            store.transfers.append(bad)
+            b1 = eng._rebalance_recent_block("okx", clock.now())
+            b2 = eng._rebalance_recent_block(
+                "okx", clock.now() + settings.REBALANCE_TRANSIENT_COOLDOWN_S + 1)
+            expect(results, "RW00441 瞬时错误：60s 内短冷却、120s 后立即解除（不等 30 分钟）",
+                   "秒冷却中" in b1 and b2 == "",
+                   f"b1={b1} b2={b2}")
+
     # 6.4 当日上限
     with tempfile.TemporaryDirectory() as tmp:
         with settings_override(REBALANCE_ENABLED=True, TRANSFER_ENABLED=True, LEVERAGE=5.0, EXCHANGE_LEVERAGE=6.0):

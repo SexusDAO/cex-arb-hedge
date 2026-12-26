@@ -108,8 +108,9 @@ def scenario_okx_status(results: list[bool]) -> None:
         path = urlparse(call["url"]).path
         if path == "/api/v5/asset/currencies":
             return _FakeResp({"code": "0", "msg": "", "data": [
-                {"chain": "USDT-Polygon", "ccy": "USDT", "canWd": False, "fee": "0"},
-                {"chain": "USDT-Optimism", "ccy": "USDT", "canWd": True, "fee": "0.008"},
+                {"chain": "USDT-Polygon", "ccy": "USDT", "canWd": False, "canDep": True, "fee": "0"},
+                {"chain": "USDT-Optimism", "ccy": "USDT", "canWd": True, "canDep": True, "fee": "0.008"},
+                {"chain": "USDT-Solana", "ccy": "USDT", "canWd": True, "canDep": True, "fee": "0.5"},
             ]})
         raise AssertionError(f"unexpected okx {call['method']} {call['url']}")
 
@@ -119,6 +120,10 @@ def scenario_okx_status(results: list[bool]) -> None:
         expect(results, "OKX Polygon canWd=false → False；Optimism canWd=true → True",
                c.withdraw_network_available("POLYGON") is False
                and c.withdraw_network_available("OPTIMISM") is True)
+        expect(results, "OKX 目标所充值支持：无 BSC 链 → False；Polygon/SOL → True",
+               c.deposit_network_available("BSC") is False
+               and c.deposit_network_available("POLYGON") is True
+               and c.deposit_network_available("SOL") is True)
 
         def boom(call):
             raise RuntimeError("timeout")
@@ -209,6 +214,18 @@ def scenario_fee_and_order(results: list[bool]) -> None:
     with _cfg(TRANSFER_NETWORK="POLYGON", TRANSFER_FALLBACK_NETWORKS=[]):
         expect(results, "未配置备用网络时仅主网络",
                settings.transfer_networks() == ["POLYGON"], str(settings.transfer_networks()))
+    with _cfg(TRANSFER_NETWORK="POLYGON", TRANSFER_FALLBACK_NETWORKS=["OPTIMISM"],
+              TRANSFER_FALLBACK_NETWORKS_BY_EXCHANGE={"bybit": ["BSC", "SOL"]},
+              TRANSFER_FEE_BY_EXCHANGE_NETWORK={("bybit", "BSC"): 0.15, ("bybit", "SOL"): 0.5}):
+        expect(results, "Bybit 专用回退 [POLYGON, BSC, SOL]，其它所仍 [POLYGON, OPTIMISM]",
+               settings.transfer_networks("bybit") == ["POLYGON", "BSC", "SOL"]
+               and settings.transfer_networks("okx") == ["POLYGON", "OPTIMISM"]
+               and settings.transfer_networks("binance") == ["POLYGON", "OPTIMISM"],
+               f"{settings.transfer_networks('bybit')} / {settings.transfer_networks('okx')}")
+        expect(results, "Bybit BSC 0.15 / SOL 0.5；默认仍 POLYGON 0.07",
+               abs(settings.transfer_fee_for("bybit", "BSC") - 0.15) < 1e-12
+               and abs(settings.transfer_fee_for("bybit", "SOL") - 0.5) < 1e-12
+               and abs(settings.transfer_fee_for("bybit", "POLYGON") - 0.07) < 1e-12)
 
 
 # ====================================================================== 路由回退
@@ -254,9 +271,13 @@ class _Dst:
     name = "gate"
     live = True
 
-    def __init__(self):
+    def __init__(self, deposit_avail: dict | None = None):
         self.credit_calls: list[dict] = []
         self.transfer_calls = 0
+        self.deposit_avail = deposit_avail
+
+    def deposit_network_available(self, network):
+        return None if self.deposit_avail is None else self.deposit_avail.get(network)
 
     def credit_spot_deposit(self, amount, since_ts=None, gross_amount=None):
         self.credit_calls.append({"amount": amount, "since_ts": since_ts,
@@ -300,7 +321,8 @@ _BASE_CFG = dict(
     TRANSFER_ENABLED=True,
     TRANSFER_NETWORK="POLYGON",
     TRANSFER_FALLBACK_NETWORKS=["OPTIMISM"],
-    TRANSFER_ADDRESSES={"gate": "0xGateAddr", "binance": "0xBinAddr"},
+    TRANSFER_FALLBACK_NETWORKS_BY_EXCHANGE={"bybit": ["BSC", "SOL"]},
+    TRANSFER_ADDRESSES={"gate": "0xGateAddr", "binance": "0xBinAddr", "okx": "0xOkxAddr", "bybit": "0xBybitAddr"},
     TRANSFER_MEMOS={"gate": "", "binance": ""},
     TRANSFER_MIN_WITHDRAW_USDT=0.0,
     TRANSFER_FEE_USDT=0.07,
@@ -370,11 +392,49 @@ def scenario_create_task(results: list[bool]) -> None:
         # 6.6 目标所地址缺失仍 fail
         router6 = FundingRouter({"okx": _Src({"POLYGON": False, "OPTIMISM": True}),
                                  "bybit": _Dst()})
-        t6 = router6.create_task(position_id="p6", coin="GALA", source_exchange="okx",
-                                 dest_exchange="bybit", amount_usd=10.0, now=now)
+        with _cfg(TRANSFER_ADDRESSES={"gate": "0xGateAddr", "binance": "0xBinAddr",
+                                      "okx": "0xOkxAddr"}):
+            t6 = router6.create_task(position_id="p6", coin="GALA", source_exchange="okx",
+                                     dest_exchange="bybit", amount_usd=10.0, now=now)
         expect(results, "缺少目标所地址 → FAILED（不受回退影响）",
                t6["state"] == TRANSFER_FAILED and "充值地址" in t6["last_error"],
                f"{t6['state']} {t6.get('last_error')}")
+
+        # 6.7 Bybit 专用回退：Polygon 暂停 → Binance 目标走 BSC（0.15），不走贵的 OP.E
+        src7 = _Src({"POLYGON": False, "BSC": True, "SOL": True})
+        router7 = FundingRouter({"bybit": src7, "binance": _Dst()})
+        with _cfg(TRANSFER_FEE_BY_EXCHANGE_NETWORK={("bybit", "BSC"): 0.15, ("bybit", "SOL"): 0.5},
+                  TRANSFER_FEE_BY_EXCHANGE={"bybit": 0.07}):
+            t7 = router7.create_task(position_id="p7", coin="GALA", source_exchange="bybit",
+                                     dest_exchange="binance", amount_usd=10.0, now=now)
+        expect(results, "Bybit→Binance：Polygon 暂停 → BSC、费 0.15、净 9.85",
+               t7["state"] == TRANSFER_CREATED and t7["network"] == "BSC"
+               and abs(t7["fee_est_usd"] - 0.15) < 1e-12
+               and abs(t7["net_est_usd"] - 9.85) < 1e-9,
+               f"{t7['state']} {t7.get('network')} {t7.get('fee_est_usd')}")
+
+        # 6.8 Bybit→OKX：目标所不支持 BSC（OKX 无 USDT-BSC）→ 跳过 BSC 选 SOL
+        src8 = _Src({"POLYGON": False, "BSC": True, "SOL": True})
+        dst8 = _Dst({"POLYGON": True, "BSC": False, "SOL": True})
+        router8 = FundingRouter({"bybit": src8, "okx": dst8})
+        with _cfg(TRANSFER_FEE_BY_EXCHANGE_NETWORK={("bybit", "BSC"): 0.15, ("bybit", "SOL"): 0.5},
+                  TRANSFER_FEE_BY_EXCHANGE={"bybit": 0.07}):
+            t8 = router8.create_task(position_id="p8", coin="GALA", source_exchange="bybit",
+                                     dest_exchange="okx", amount_usd=10.0, now=now)
+        expect(results, "Bybit→OKX：目标所不支持 BSC → 自动跳过选 SOL、费 0.5",
+               t8["state"] == TRANSFER_CREATED and t8["network"] == "SOL"
+               and abs(t8["fee_est_usd"] - 0.5) < 1e-12,
+               f"{t8['state']} {t8.get('network')} {t8.get('fee_est_usd')} calls={src8.avail_calls}")
+
+        # 6.9 Bybit→OKX：Polygon 可用时仍默认 Polygon（不受专用回退影响）
+        src9 = _Src({"POLYGON": True, "BSC": True, "SOL": True})
+        dst9 = _Dst({"POLYGON": True, "BSC": False, "SOL": True})
+        router9 = FundingRouter({"bybit": src9, "okx": dst9})
+        t9 = router9.create_task(position_id="p9", coin="GALA", source_exchange="bybit",
+                                 dest_exchange="okx", amount_usd=10.0, now=now)
+        expect(results, "Bybit→OKX：Polygon 可用 → 仍默认 POLYGON",
+               t9["state"] == TRANSFER_CREATED and t9["network"] == "POLYGON",
+               f"{t9['state']} {t9.get('network')}")
 
 
 def scenario_runtime_fallback(results: list[bool]) -> None:
@@ -427,6 +487,27 @@ def scenario_runtime_fallback(results: list[bool]) -> None:
                t3["state"] == TRANSFER_FAILED and not src3.withdraw_calls
                and src3.rollback_calls == [10.0] and "暂停" in t3["last_error"],
                f"{t3['state']} {src3.withdraw_calls} {src3.rollback_calls} {t3.get('last_error')}")
+
+        # Bybit→OKX：创建时 Polygon 可用，提交前暂停 → 跳过目标不支持的 BSC，自动切 SOL
+        src4 = _Src({"POLYGON": True, "BSC": True, "SOL": True},
+                    on_withdraw=lambda net: TransferResult(True, "bybit", "withdraw", 10.0,
+                                                           fee_usd=0.5, net_amount=9.5,
+                                                           transfer_id="wd-bybit-sol",
+                                                           status=TRANSFER_PENDING))
+        dst4 = _Dst({"POLYGON": True, "BSC": False, "SOL": True})
+        router4 = FundingRouter({"bybit": src4, "okx": dst4})
+        with _cfg(TRANSFER_FEE_BY_EXCHANGE_NETWORK={("bybit", "BSC"): 0.15, ("bybit", "SOL"): 0.5},
+                  TRANSFER_FEE_BY_EXCHANGE={"bybit": 0.07}):
+            t4 = router4.create_task(position_id="p4", coin="GALA", source_exchange="bybit",
+                                     dest_exchange="okx", amount_usd=10.0, now=now)
+            src4.avail["POLYGON"] = False
+            router4.process_task(t4, now + 5.0, persist=lambda: None)
+        expect(results, "Bybit→OKX 提交前 Polygon 暂停 → 跳过 BSC 自动切 SOL 成功提交",
+               t4["network"] == "SOL" and t4["state"] == TRANSFER_WITHDRAW_PENDING
+               and [c["network"] for c in src4.withdraw_calls] == ["SOL"]
+               and t4["tried_networks"] == ["POLYGON", "SOL"]
+               and abs(t4["fee_est_usd"] - 0.5) < 1e-12,
+               f"{t4['state']} {t4.get('network')} {src4.withdraw_calls} {t4.get('tried_networks')}")
 
 
 def scenario_reject_fallback(results: list[bool]) -> None:

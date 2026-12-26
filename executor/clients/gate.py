@@ -33,6 +33,7 @@ class GateClient(TradingClient):
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
         "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
         "OPTIMISM": "OPETH", "OP": "OPETH",
+        "SOL": "SOL", "SOLANA": "SOL",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,
@@ -556,7 +557,7 @@ class GateClient(TradingClient):
                                   error=f"gate 充值记录查询失败：{str(exc)[:180]}",
                                   status=TRANSFER_PENDING)
         rows = rows if isinstance(rows, list) else []
-        candidates: list[tuple[float, dict]] = []
+        candidates: list[tuple[float, dict, float]] = []
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -573,12 +574,12 @@ class GateClient(TradingClient):
             credited = float(r.get("amount") or 0.0)
             if not deposit_amount_matches(credited, amount, gross_amount):
                 continue
-            candidates.append((ts, r))
+            candidates.append((ts, r, credited))
         if not candidates:
             return TransferResult(False, self.name, "deposit_credit", amount,
                                   error="gate 尚未查询到匹配的 USDT 充值到账记录",
                                   status=TRANSFER_PENDING)
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: (abs(x[2] - amount), x[0]))
         row = candidates[0][1]
         rid = str(row.get("id") or row.get("txid") or "")
         if rid:

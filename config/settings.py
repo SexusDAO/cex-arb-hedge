@@ -247,6 +247,12 @@ TRANSFER_NETWORK = _s("TRANSFER_NETWORK", "POLYGON")         # 提现主网络�
 TRANSFER_FALLBACK_NETWORKS = [
     n.strip().upper() for n in _s("TRANSFER_FALLBACK_NETWORKS", "OPTIMISM").split(",") if n.strip()
 ]
+# 按源所覆盖备用网络（不配置则沿用上面的全局备用列表）；Bybit 的 OP.E 提现费 1U 太贵，改用 BSC/SOL
+TRANSFER_FALLBACK_NETWORKS_BY_EXCHANGE = {
+    "bybit": [
+        n.strip().upper() for n in _s("TRANSFER_FALLBACK_NETWORKS_BYBIT", "BSC,SOL").split(",") if n.strip()
+    ],
+}
 TRANSFER_MIN_WITHDRAW_USDT = _f("TRANSFER_MIN_WITHDRAW_USDT", 1.0)
 TRANSFER_FEE_USDT = _f("TRANSFER_FEE_USDT", 0.07)            # 未单独配置源所费率时的兜底（覆盖当前三所最大值）
 # 各源所单次提现实测手续费（Polygon USDT）：可按所覆盖，未配置时回落到 TRANSFER_FEE_USDT
@@ -259,11 +265,13 @@ TRANSFER_FEE_BY_EXCHANGE = {
 }
 # 备用网络单次提现实测手续费（按 (源所, 网络) 精确匹配；未配置时回落到该源所的主网络费率）
 # 仅列实测值：OKX USDT-Optimism 0.008；Binance OPTIMISM 0.04；Bitget Optimism 0.014；
-# Bybit 原生 USDT 走 OP Mainnet(bridged)（OP.E）1.0（不映射 USDT0 的 OP/ARBI）
+# Bybit 原生 USDT 走 OP Mainnet(bridged)（OP.E）1.0（不映射 USDT0 的 OP/ARBI）；Bybit BSC 0.15、SOL 0.5
 TRANSFER_FEE_BY_EXCHANGE_NETWORK = {
     ("okx", "OPTIMISM"): _f("TRANSFER_FEE_USDT_OKX_OPTIMISM", 0.008),
     ("binance", "OPTIMISM"): _f("TRANSFER_FEE_USDT_BINANCE_OPTIMISM", 0.04),
     ("bybit", "OPTIMISM"): _f("TRANSFER_FEE_USDT_BYBIT_OPTIMISM", 1.0),
+    ("bybit", "BSC"): _f("TRANSFER_FEE_USDT_BYBIT_BSC", 0.15),
+    ("bybit", "SOL"): _f("TRANSFER_FEE_USDT_BYBIT_SOL", 0.5),
     ("bitget", "OPTIMISM"): _f("TRANSFER_FEE_USDT_BITGET_OPTIMISM", 0.014),
 }
 TRANSFER_ADDRESSES = {
@@ -276,10 +284,12 @@ TRANSFER_MEMOS = {
 }
 
 
-def transfer_networks() -> list[str]:
-    """提现网络候选顺序：主网络在前，备用网络依次在后（去重、大写）。"""
+def transfer_networks(exchange: str | None = None) -> list[str]:
+    """提现网络候选顺序：主网络在前，备用网络依次在后（去重、大写）；可按源所覆盖备用列表。"""
+    ex = str(exchange or "").strip().lower()
+    fallback = TRANSFER_FALLBACK_NETWORKS_BY_EXCHANGE.get(ex, TRANSFER_FALLBACK_NETWORKS)
     out: list[str] = []
-    for n in [TRANSFER_NETWORK, *TRANSFER_FALLBACK_NETWORKS]:
+    for n in [TRANSFER_NETWORK, *fallback]:
         u = str(n or "").strip().upper()
         if u and u not in out:
             out.append(u)
@@ -304,6 +314,7 @@ REBALANCE_IDLE_RESERVE_USDT = _f("REBALANCE_IDLE_RESERVE_USDT", 2.0)   # 闲置/
 REBALANCE_MIN_TRANSFER_USDT = _f("REBALANCE_MIN_TRANSFER_USDT", 1.0)   # 单笔净补足低于此值不发起（与最低提现额一致）
 REBALANCE_MAX_PER_DAY = _i("REBALANCE_MAX_PER_DAY", 20)                # 每日自动资金调度笔数上限（回笼+分配，含失败/跳过）
 REBALANCE_FAIL_COOLDOWN_S = _f("REBALANCE_FAIL_COOLDOWN_S", 1800.0)    # 同一目标所补足失败/跳过后的冷却（秒）
+REBALANCE_TRANSIENT_COOLDOWN_S = _f("REBALANCE_TRANSIENT_COOLDOWN_S", 120.0)  # 链上确认中(RW00441)等瞬时错误的短冷却（秒）
 # 资金中心协调：空仓时把非中心所资金自动回笼到中心所，开仓前由中心所按整数金额统一分配给两腿
 REBALANCE_HUB_EXCHANGE = _s("REBALANCE_HUB_EXCHANGE", "binance").strip().lower()
 REBALANCE_SWEEP_ENABLED = _b("REBALANCE_SWEEP_ENABLED", True)
