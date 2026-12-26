@@ -58,7 +58,8 @@ CLOCK_SYNC_TIMEOUT_S = _f("CLOCK_SYNC_TIMEOUT_S", 4.0)     # 单个交易所时�
 CLOCK_SYNC_MIN_SOURCES = _i("CLOCK_SYNC_MIN_SOURCES", 2)   # 至少几个时间源一致才应用偏移（fail-closed）
 CLOCK_SYNC_MAX_SKEW_S = _f("CLOCK_SYNC_MAX_SKEW_S", 2.0)   # 多源偏移最大允许分歧（秒）
 CLOCK_SYNC_MAX_OFFSET_S = _f("CLOCK_SYNC_MAX_OFFSET_S", 604800.0)  # 偏移合理上限（秒），防解析异常
-CLOCK_SYNC_RESYNC_INTERVAL_S = _f("CLOCK_SYNC_RESYNC_INTERVAL_S", 3600.0)  # 常驻运行重同步间隔（秒）
+# 本机时钟实测漂移约 2.4s/小时，币安对超前 1s 的签名时间戳直接拒单，故需高频重同步
+CLOCK_SYNC_RESYNC_INTERVAL_S = _f("CLOCK_SYNC_RESYNC_INTERVAL_S", 120.0)  # 常驻运行重同步间隔（秒）
 CLOCK_SYNC_DIRECT_FALLBACK = _b("CLOCK_SYNC_DIRECT_FALLBACK", True)  # 代理失败后允许直连公开时间接口
 
 # ---------------- 信号源 ----------------

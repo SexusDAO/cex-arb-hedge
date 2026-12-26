@@ -308,6 +308,10 @@ def scenario_schedule(results: list[bool]) -> None:
     clock_sync.restore_for_tests()
     expect(results, "未初始化配置时 maybe_resync 不联网直接返回 None",
            clock_sync.maybe_resync() is None, "")
+    from config import settings as prod_settings
+    expect(results, "生产配置默认重同步间隔 ≤ 300s（防止本机时钟漂移触发签名时间戳拒单）",
+           0 < float(prod_settings.CLOCK_SYNC_RESYNC_INTERVAL_S) <= 300.0,
+           f"interval={prod_settings.CLOCK_SYNC_RESYNC_INTERVAL_S}")
 
 
 def scenario_okx_and_ledger(results: list[bool]) -> None:
