@@ -685,6 +685,17 @@ def scenario_funding_router(results: list[bool]) -> None:
     trace: list[str] = []
     src = PendingWithdrawClient("bybit", trace)
     dst = PaperClient("binance", latency_ms=0.1, balance_usd=1000.0)
+    orig_credit = dst.credit_spot_deposit
+    credit_checks = {"n": 0}
+
+    def delayed_credit(amount, since_ts=None, gross_amount=None):
+        credit_checks["n"] += 1
+        if credit_checks["n"] <= 2:
+            return TransferResult(False, "binance", "deposit_credit", amount,
+                                  error="尚未到账", status=TRANSFER_PENDING)
+        return orig_credit(amount, since_ts=since_ts, gross_amount=gross_amount)
+
+    dst.credit_spot_deposit = delayed_credit
     router = FundingRouter({"bybit": src, "binance": dst})
     task = router.create_task(position_id="p1", coin="A", source_exchange="bybit",
                               dest_exchange="binance", amount_usd=10.0, now=1_800_000_000.0)
@@ -719,7 +730,7 @@ def scenario_funding_router(results: list[bool]) -> None:
 
     router.process_task(task, 1_800_000_003.0, persist=persist)
     fee_b = settings.transfer_fee_for("bybit")
-    expect(results, "提现确认成功 → 中心所目标现货到账并保留现货统一分配，COMPLETED",
+    expect(results, "目标所实际到账确认 → 中心所目标现货到账并保留现货统一分配，COMPLETED",
                task["state"] == TRANSFER_COMPLETED and task["deposited"] is True
                and abs(task["fee_usd"] - fee_b) < 1e-9
                and abs(task["net_amount"] - (10.0 - fee_b)) < 1e-9

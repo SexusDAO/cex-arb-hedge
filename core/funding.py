@@ -332,6 +332,33 @@ class FundingRouter:
                 return rollback_and_fail(f"提现失败：{res.error}")
 
             if state == TRANSFER_WITHDRAW_PENDING:
+                # 到账以目标所实际入账为准；源所提现状态可能滞后，不能阻塞入账确认。
+                net = float(task.get("net_amount") or task.get("net_est_usd")
+                            or max(0.0, amount - float(task.get("fee_usd") or 0.0)))
+                since = float(task.get("withdraw_submitted_ts") or 0.0) or None
+                dst_err = ""
+                try:
+                    cres = dst.credit_spot_deposit(net, since_ts=since, gross_amount=amount)
+                except Exception as exc:  # noqa: BLE001
+                    cres = None
+                    dst_err = f"目标所到账查询异常（保持待确认）：{exc}"
+                if cres is not None and cres.ok:
+                    if cres.net_amount and float(cres.net_amount) > 0:
+                        task["net_amount"] = float(cres.net_amount)
+                    task["deposited"] = True
+                    task["last_error"] = ""
+                    task["state"] = TRANSFER_DEPOSIT_CREDITED
+                    task["updated_ts"] = float(now)
+                    task["events"].append(
+                        f"{now:.0f} 目标所现货已实际到账 ${task['net_amount']:.2f}（不等待源所提现状态）"
+                    )
+                    save()
+                    changed = True
+                    continue
+                if cres is not None:
+                    if getattr(cres, "final", False):
+                        return self._fail(task, f"目标所到账失败：{cres.error}", now)
+                    dst_err = f"目标所到账待确认：{cres.error}"
                 try:
                     res = src.withdraw_status(str(task.get("withdraw_id") or ""))
                 except Exception as exc:  # noqa: BLE001
@@ -351,17 +378,19 @@ class FundingRouter:
                     break
                 self._apply(task, res, now)
                 if res.status == TRANSFER_PENDING:
+                    if dst_err:
+                        task["last_error"] = dst_err
                     task["updated_ts"] = float(now)
                     break
                 if not task.get("net_amount"):
                     task["net_amount"] = max(0.0, amount - float(task.get("fee_usd") or 0.0))
                 task["state"] = TRANSFER_WITHDRAW_DONE
                 task["updated_ts"] = float(now)
-                task["last_error"] = ""
+                task["last_error"] = dst_err
                 task["events"].append(f"{now:.0f} 提现已确认，净 ${task['net_amount']:.2f}")
                 save()
                 changed = True
-                continue
+                break
 
             if state == TRANSFER_WITHDRAW_DONE:
                 net = float(task.get("net_amount") or max(0.0, amount - float(task.get("fee_usd") or 0.0)))

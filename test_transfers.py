@@ -694,10 +694,33 @@ def scenario_router(results: list[bool]) -> None:
     task["withdraw_id"] = "wd-1"
     task["net_amount"] = 9.5
     router.process_task(task, now + 10.0, persist=lambda: None)
-    expect(results, "提现状态明确 final=True → 任务 FAILED 且仅查询 1 次、不重发提现",
+    expect(results, "提现状态明确 final=True 且目标尚未到账 → 任务 FAILED 且仅查询 1 次、不重发提现",
            task["state"] == TRANSFER_FAILED and "明确终止" in task.get("last_error", "")
-           and src.withdraw_calls == 0 and src.status_calls == 1 and not dst.credit_calls,
+           and src.withdraw_calls == 0 and src.status_calls == 1 and len(dst.credit_calls) == 1,
            f"{task['state']} {task.get('last_error')}")
+
+    # 1b) 源所状态仍在处理中，但目标所已实际到账 → 直接确认到账并完成，不等源所状态
+    src_b = _RouterSrc(TransferResult(True, "bybit", "withdraw_status", 10.0, fee_usd=0.5,
+                                      net_amount=9.5, transfer_id="wd-1",
+                                      status=TRANSFER_PENDING))
+    dst_b = _RouterDst(name="binance")
+    dst_b.credit_result = TransferResult(True, "binance", "deposit_credit", 9.5,
+                                         net_amount=9.4, transfer_id="deptx-b",
+                                         status=TRANSFER_SUCCESS)
+    router_b = FundingRouter({"bybit": src_b, "binance": dst_b})
+    t_b = router_b.create_task(position_id="p1b", coin="A", source_exchange="bybit",
+                               dest_exchange="binance", amount_usd=10.0, now=now)
+    t_b["withdraw_submitted_ts"] = now
+    t_b["state"] = TRANSFER_WITHDRAW_PENDING
+    t_b["withdraw_id"] = "wd-1"
+    t_b["net_amount"] = 9.5
+    router_b.process_task(t_b, now + 15.0, persist=lambda: None)
+    expect(results, "源所仍 WITHDRAW_PENDING 但目标所已实际到账 → 直接 COMPLETED，不等待源所状态",
+           t_b["state"] == TRANSFER_COMPLETED and t_b.get("deposited") is True
+           and abs(t_b["net_amount"] - 9.4) < 1e-9
+           and src_b.status_calls == 0 and len(dst_b.credit_calls) == 1
+           and any("不等待源所提现状态" in e for e in t_b["events"]),
+           f"{t_b['state']} status={src_b.status_calls} calls={len(dst_b.credit_calls)} ev={t_b['events'][-2:]}")
 
     # 2) 到账未确认（非终态失败）→ 保持 WITHDRAW_DONE，重试，不误划转
     src2 = _RouterSrc(TransferResult(True, "bybit", "withdraw_status", 10.0, fee_usd=0.5,
@@ -710,6 +733,7 @@ def scenario_router(results: list[bool]) -> None:
     t2["withdraw_submitted_ts"] = now
     t2["state"] = TRANSFER_WITHDRAW_PENDING
     t2["withdraw_id"] = "wd-1"
+    t2["net_amount"] = 9.5
     router2.process_task(t2, now + 20.0, persist=lambda: None)
     expect(results, "提现确认成功但充值尚未到账 → 停在 WITHDRAW_DONE 并记录待确认，不提前划转",
            t2["state"] == TRANSFER_WITHDRAW_DONE and t2.get("deposited") is False
