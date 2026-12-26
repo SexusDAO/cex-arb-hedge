@@ -90,12 +90,17 @@ class FundingRouter:
         net_est = max(0.0, amount - fee_est) if amount > fee_est else 0.0
         address = self.address_for(dst)
         memo = self.memo_for(dst)
+        hub = str(getattr(settings, "REBALANCE_HUB_EXCHANGE", "binance") or "").strip().lower()
+        source_hub = bool(src == hub)
+        dest_hub = bool(dst == hub)
         task = {
             "id": f"tr-{position_id}-{int(now * 1000)}-{self._seq}",
             "position_id": position_id,
             "coin": coin,
             "source_exchange": src,
             "dest_exchange": dst,
+            "source_hub": source_hub,
+            "dest_hub": dest_hub,
             "amount_usd": amount,
             "fee_est_usd": fee_est,
             "net_est_usd": net_est,
@@ -188,6 +193,9 @@ class FundingRouter:
         dst = self.clients.get(str(task.get("dest_exchange", "")).lower())
         if src is None or dst is None:
             return self._fail(task, "缺少划转所需客户端", now)
+        hub = str(getattr(settings, "REBALANCE_HUB_EXCHANGE", "binance") or "").strip().lower()
+        source_is_hub = bool(task.get("source_hub")) or str(task.get("source_exchange") or "").lower() == hub
+        dest_is_hub = bool(task.get("dest_hub")) or str(task.get("dest_exchange") or "").lower() == hub
 
         def save() -> None:
             if persist is not None:
@@ -198,6 +206,11 @@ class FundingRouter:
 
         def rollback_and_fail(msg: str) -> bool:
             amt = float(task.get("amount_usd") or 0.0)
+            if source_is_hub:
+                task["events"].append(
+                    f"{now:.0f} 中心所来源失败不回滚：资金保留 {task.get('source_exchange')} 现货，由中心所统一分配"
+                )
+                return self._fail(task, f"{msg}；资金保留中心所现货，不回滚期货", now)
             rollback = ""
             if amt > 0:
                 try:
@@ -235,6 +248,14 @@ class FundingRouter:
             state = task.get("state")
             amount = float(task.get("amount_usd") or 0.0)
             if state == TRANSFER_CREATED:
+                if task.get("source_hub") is True:
+                    task["state"] = TRANSFER_FUTURES_TO_SPOT
+                    task["updated_ts"] = float(now)
+                    task["events"].append(
+                        f"{now:.0f} 中心所现货直出 ${amount:.2f}（跳过期货→现货，资金已在现货账户）"
+                    )
+                    changed = True
+                    continue
                 try:
                     res = src.transfer_futures_to_spot(amount)
                 except Exception as exc:  # noqa: BLE001
@@ -371,6 +392,16 @@ class FundingRouter:
 
             if state == TRANSFER_DEPOSIT_CREDITED:
                 net = float(task.get("net_amount") or max(0.0, amount - float(task.get("fee_usd") or 0.0)))
+                if dest_is_hub:
+                    task["state"] = TRANSFER_COMPLETED
+                    task["completed_ts"] = float(now)
+                    task["updated_ts"] = float(now)
+                    task["events"].append(
+                        f"{now:.0f} COMPLETED: 目标所中心现货到账 +${net:.2f}（保留中心所现货统一分配）"
+                    )
+                    save()
+                    changed = True
+                    break
                 try:
                     res = dst.transfer_spot_to_futures(net)
                 except Exception as exc:  # noqa: BLE001

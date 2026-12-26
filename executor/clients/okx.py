@@ -29,7 +29,8 @@ class OkxClient(TradingClient):
     live = True
     live_tested = False
     BASE = "https://www.okx.com"
-    PUBLIC_MARKET_PATHS = frozenset({"/api/v5/market/ticker", "/api/v5/market/books"})
+    PUBLIC_MARKET_PATHS = frozenset({"/api/v5/market/ticker", "/api/v5/market/books",
+                                     "/api/v5/public/funding-rate", "/api/v5/public/mark-price"})
     NETWORK_CHAINS = {
         "TRC20": "USDT-TRC20", "TRON": "USDT-TRC20", "TRX": "USDT-TRC20",
         "ERC20": "USDT-ERC20", "ETH": "USDT-ERC20", "ETHEREUM": "USDT-ERC20",
@@ -355,6 +356,42 @@ class OkxClient(TradingClient):
                 self._record_quote_meta(symbol, row.get("ts"), received, "ticker")
                 return (bid, ask)
             return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def live_derivatives_snapshot(self, symbol: str) -> dict | None:
+        """实时标记价/资金费率（公开 funding-rate + mark-price；转账前复验与实时 gate 用）。"""
+        try:
+            fr_rows = self._request("GET", "/api/v5/public/funding-rate",
+                                    query={"instId": symbol}) or []
+            mk_rows = self._request("GET", "/api/v5/public/mark-price",
+                                    query={"instId": symbol, "instType": "SWAP"}) or []
+            if not mk_rows:
+                return None
+            mk = mk_rows[0]
+            mark = float(mk.get("markPx") or 0)
+            if mark <= 0:
+                return None
+            fr_row = fr_rows[0] if fr_rows else {}
+            fr = fr_row.get("fundingRate")
+            next_ts = normalize_exchange_ts(fr_row.get("nextFundingTime") or fr_row.get("fundingTime"))
+            interval_h = None
+            try:
+                ft = normalize_exchange_ts(fr_row.get("fundingTime"))
+                nf = normalize_exchange_ts(fr_row.get("nextFundingTime"))
+                if ft and nf and nf > ft:
+                    interval_h = (nf - ft) / 3600.0
+            except Exception:  # noqa: BLE001
+                interval_h = None
+            return {
+                "exchange": self.name, "symbol": symbol,
+                "mark_price": mark,
+                "index_price": float(mk.get("idxPx") or 0) or None,
+                "funding_rate": float(fr) if fr not in (None, "") else None,
+                "funding_interval_h": interval_h,
+                "next_funding_ts": next_ts,
+                "ts": normalize_exchange_ts(mk.get("ts")) or time.time(), "live": True,
+            }
         except Exception:  # noqa: BLE001
             return None
 

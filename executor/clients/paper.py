@@ -83,6 +83,15 @@ class PaperClient(TradingClient):
     def available_usd(self) -> float:
         return self.balance
 
+    def spot_available_usd(self) -> float:
+        return self.spot_balance
+
+    def live_derivatives_snapshot(self, symbol: str) -> dict | None:
+        m = self._mark(symbol)
+        return {"exchange": self.name, "symbol": symbol, "mark_price": m, "index_price": m,
+                "funding_rate": None, "funding_interval_h": None, "next_funding_ts": None,
+                "ts": time.time(), "live": False}
+
     def fee_bps(self, symbol: str) -> float | None:
         if self._fee_bps is not None:
             return self._fee_bps

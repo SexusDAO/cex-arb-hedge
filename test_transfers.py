@@ -623,21 +623,30 @@ class _RouterSrc:
     name = "bybit"
     live = True
 
-    def __init__(self, status_result: TransferResult | None = None):
+    def __init__(self, status_result: TransferResult | None = None, name: str = "bybit",
+                 withdraw_reject: bool = False):
+        self.name = name
         self.withdraw_calls = 0
         self.status_calls = 0
+        self.futures_calls = 0
+        self.spot_calls = 0
         self._status = status_result
+        self._withdraw_reject = withdraw_reject
 
     def transfer_futures_to_spot(self, amount):
+        self.futures_calls += 1
         return TransferResult(True, self.name, "futures_to_spot", amount, net_amount=amount,
                               status=TRANSFER_SUCCESS)
 
     def transfer_spot_to_futures(self, amount):
+        self.spot_calls += 1
         return TransferResult(True, self.name, "spot_to_futures", amount, net_amount=amount,
                               status=TRANSFER_SUCCESS, raw={"uta_noop": True})
 
     def withdraw_usdt(self, amount, network, address, memo=""):
         self.withdraw_calls += 1
+        if self._withdraw_reject:
+            return TransferResult(False, self.name, "withdraw", amount, error="withdraw rejected")
         return TransferResult(True, self.name, "withdraw", amount, fee_usd=0.5,
                               net_amount=amount - 0.5, transfer_id="wd-1",
                               status=TRANSFER_PENDING)
@@ -651,7 +660,8 @@ class _RouterDst:
     name = "binance"
     live = True
 
-    def __init__(self):
+    def __init__(self, name: str = "binance"):
+        self.name = name
         self.credit_calls: list[dict] = []
         self.credit_result = TransferResult(False, self.name, "deposit_credit", 9.5,
                                             error="尚未到账", status=TRANSFER_PENDING)
@@ -712,11 +722,29 @@ def scenario_router(results: list[bool]) -> None:
                                         net_amount=9.4, transfer_id="deptx",
                                         status=TRANSFER_SUCCESS)
     router2.process_task(t2, now + 30.0, persist=lambda: None)
-    expect(results, "充值到账确认 → 用实际到账净额划入期货，任务 COMPLETED",
+    expect(results, "充值到账确认到中心所现货 → 保留现货统一分配，不划期货，任务 COMPLETED",
            t2["state"] == TRANSFER_COMPLETED and t2["deposited"] is True
-           and abs(t2["net_amount"] - 9.4) < 1e-9 and dst2.transfer_calls == 1
-           and "COMPLETED" in t2["events"][-1],
-           f"{t2['state']} net={t2['net_amount']}")
+           and abs(t2["net_amount"] - 9.4) < 1e-9 and dst2.transfer_calls == 0
+           and "目标所中心现货到账" in t2["events"][-1],
+           f"{t2['state']} net={t2['net_amount']} calls={dst2.transfer_calls} ev={t2['events'][-1][-60:]}")
+
+    # 2b) 非中心所目标到账 → 按实际到账净额划入期货
+    dst_nh = _RouterDst(name="gate")
+    dst_nh.credit_result = TransferResult(True, "gate", "deposit_credit", 9.5,
+                                          net_amount=9.4, transfer_id="deptx",
+                                          status=TRANSFER_SUCCESS)
+    router_nh = FundingRouter({"bybit": src2, "gate": dst_nh})
+    t_nh = router_nh.create_task(position_id="p2b", coin="A", source_exchange="bybit",
+                                 dest_exchange="gate", amount_usd=10.0, now=now)
+    t_nh["state"] = TRANSFER_WITHDRAW_DONE
+    t_nh["net_amount"] = 9.5
+    t_nh["withdraw_submitted_ts"] = now
+    router_nh.process_task(t_nh, now + 30.0, persist=lambda: None)
+    expect(results, "非中心所目标到账 → 按实际到账净额 9.4 划入期货，任务 COMPLETED",
+           t_nh["state"] == TRANSFER_COMPLETED and dst_nh.transfer_calls == 1
+           and abs(t_nh["net_amount"] - 9.4) < 1e-9
+           and "目标所期货可用" in t_nh["events"][-1],
+           f"{t_nh['state']} calls={dst_nh.transfer_calls} ev={t_nh['events'][-1][-60:]}")
 
     # 3) 到账明确终态失败 → FAILED
     dst3 = _RouterDst()
@@ -732,6 +760,31 @@ def scenario_router(results: list[bool]) -> None:
     expect(results, "到账核对明确终态失败 → 任务 FAILED",
            t3["state"] == TRANSFER_FAILED and "充值被拦截" in t3.get("last_error", ""),
            f"{t3['state']} {t3.get('last_error')}")
+
+    # 3b) 中心所来源：跳过期货→现货；提现失败不回滚期货（资金保留中心所现货）
+    hub_src = _RouterSrc(name="binance")
+    hub_dst = _RouterDst(name="bybit")
+    router_h = FundingRouter({"binance": hub_src, "bybit": hub_dst})
+    t_h = router_h.create_task(position_id="p3b", coin="A", source_exchange="binance",
+                               dest_exchange="bybit", amount_usd=10.0, now=now)
+    router_h.process_task(t_h, now + 5.0, persist=lambda: None)
+    expect(results, "中心所来源 CREATED → 跳过期货→现货，直接提交提现",
+           t_h.get("source_hub") is True and hub_src.futures_calls == 0
+           and hub_src.withdraw_calls == 1 and t_h["state"] == TRANSFER_WITHDRAW_PENDING
+           and any("跳过期货→现货" in e for e in t_h["events"]),
+           f"futures={hub_src.futures_calls} wd={hub_src.withdraw_calls} state={t_h['state']}")
+
+    hub_src2 = _RouterSrc(name="binance", withdraw_reject=True)
+    router_h2 = FundingRouter({"binance": hub_src2, "bybit": hub_dst})
+    t_h2 = router_h2.create_task(position_id="p3c", coin="A", source_exchange="binance",
+                                dest_exchange="bybit", amount_usd=10.0, now=now)
+    router_h2.process_task(t_h2, now + 6.0, persist=lambda: None)
+    expect(results, "中心所来源提现失败 → 不回滚期货/不调现货→期货，任务 FAILED 保留中心所现货",
+           t_h2["state"] == TRANSFER_FAILED and hub_src2.futures_calls == 0
+           and hub_src2.spot_calls == 0 and hub_src2.withdraw_calls == 1
+           and "资金保留中心所现货" in t_h2.get("last_error", "")
+           and any("中心所来源失败不回滚" in e for e in t_h2["events"]),
+           f"state={t_h2['state']} spot={hub_src2.spot_calls} err={t_h2.get('last_error')}")
 
     # 4) 新任务自带 withdraw_submitted_ts 字段；提交提现时写入当时的 now
     orig = (settings.TRANSFER_ENABLED, settings.TRANSFER_ADDRESSES,
@@ -776,11 +829,77 @@ def scenario_polygon(results: list[bool]) -> None:
                all(v == want for v in got.values()), str(got))
 
 
+def scenario_spot_and_snapshots(results: list[bool]) -> None:
+    print("\n中心所现货余额读取 + 三所实时衍生品快照（mark/funding）")
+
+    def bin_resp(call):
+        path = urlparse(call["url"]).path
+        if path == "/api/v3/account":
+            return _FakeResp({"balances": [
+                {"asset": "USDT", "free": "48.90", "locked": "0"},
+                {"asset": "USDT", "free": "0", "locked": "0"}]})
+        if path == "/fapi/v1/premiumIndex":
+            return _FakeResp({"symbol": "AUSDT", "markPrice": "1.005", "indexPrice": "1.0",
+                              "lastFundingRate": "-0.0012", "nextFundingTime": str(int(_now() * 1000) + 3600_000)})
+        raise AssertionError(f"unexpected binance {call['url']}")
+
+    cb = _NoNetBinance("k", "s", base_url="https://fapi.test", sapi_base="https://sapi.test")
+    cb.session = _FakeSession(bin_resp)
+    spot = cb.spot_available_usd()
+    scr = next(x for x in cb.session.calls if urlparse(x["url"]).path == "/api/v3/account")
+    sn_b = cb.live_derivatives_snapshot("AUSDT")
+    expect(results, "Binance 现货可用 → SAPI /api/v3/account 读取 USDT free=48.90",
+           abs(spot - 48.90) < 1e-9 and scr["url"].startswith("https://sapi.test/"),
+           f"spot={spot} url={scr['url']}")
+    expect(results, "Binance 实时快照 → mark=1.005 / funding=-0.0012 / live=True",
+           isinstance(sn_b, dict) and abs(sn_b["mark_price"] - 1.005) < 1e-9
+           and abs(sn_b["funding_rate"] + 0.0012) < 1e-9 and sn_b["live"] is True
+           and sn_b["next_funding_ts"] and sn_b["next_funding_ts"] > _now(),
+           str(sn_b))
+
+    def by_resp(call):
+        path = urlparse(call["url"]).path
+        if path == "/v5/market/tickers":
+            return _FakeResp({"retCode": 0, "retMsg": "OK", "result": {"list": [{
+                "symbol": "AUSDT", "markPrice": "1.006", "indexPrice": "1.0",
+                "fundingRate": "0.0002", "nextFundingTime": str(int(_now() * 1000) + 3600_000)}]}})
+        raise AssertionError(f"unexpected bybit {call['url']}")
+
+    cy = _NoNetBybit("k", "s", base_url="https://bybit.test")
+    cy.session = _FakeSession(by_resp)
+    sn_y = cy.live_derivatives_snapshot("AUSDT")
+    q = _q(next(x for x in cy.session.calls if "tickers" in x["url"])["url"])
+    expect(results, "Bybit 实时快照 → category=linear，mark=1.006 / funding=0.0002",
+           isinstance(sn_y, dict) and abs(sn_y["mark_price"] - 1.006) < 1e-9
+           and abs(sn_y["funding_rate"] - 0.0002) < 1e-9 and sn_y["live"] is True
+           and q.get("category") == "linear" and q.get("symbol") == "AUSDT", f"{sn_y} {q}")
+
+    def ok_resp(call):
+        path = urlparse(call["url"]).path
+        if path == "/api/v5/public/funding-rate":
+            return _FakeResp({"code": "0", "msg": "", "data": [{
+                "fundingRate": "0.0003", "fundingTime": str(int(_now() * 1000) - 3600_000),
+                "nextFundingTime": str(int(_now() * 1000) + 3600_000)}]})
+        if path == "/api/v5/public/mark-price":
+            return _FakeResp({"code": "0", "msg": "", "data": [{
+                "markPx": "1.007", "idxPx": "1.0", "ts": str(int(_now() * 1000))}]})
+        raise AssertionError(f"unexpected okx {call['url']}")
+
+    co = OkxClient("k", "s", "p", base_url="https://okx.test", demo=False)
+    co.session = _FakeSession(ok_resp)
+    sn_o = co.live_derivatives_snapshot("A-USDT-SWAP")
+    expect(results, "OKX 实时快照 → mark=1.007 / funding=0.0003 / interval=2h",
+           isinstance(sn_o, dict) and abs(sn_o["mark_price"] - 1.007) < 1e-9
+           and abs(sn_o["funding_rate"] - 0.0003) < 1e-9 and sn_o["live"] is True
+           and abs(float(sn_o["funding_interval_h"] or 0) - 2.0) < 1e-9, str(sn_o))
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
     for fn in (scenario_binance, scenario_bybit, scenario_gate, scenario_bitget,
-               scenario_okx, scenario_polygon, scenario_router):
+               scenario_okx, scenario_polygon, scenario_router,
+               scenario_spot_and_snapshots):
         fn(results)
     print(f"\n{'=' * 88}\n自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

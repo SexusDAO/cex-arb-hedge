@@ -86,11 +86,13 @@ POLL_INTERVAL = _f("POLL_INTERVAL", 60.0)
 
 # ---------------- 执行 ----------------
 DRY_RUN = _b("DRY_RUN", True)
-CAPITAL_USD = _f("CAPITAL_USD", 100.0)          # 总本金（USDT），两边交易所均分
-LEVERAGE = _f("LEVERAGE", 5.0)                  # 默认杠杆：本金/2 × 杠杆 = 每腿名义仓位
-ORDER_SIZE_USD = _f("ORDER_SIZE_USD", 0.0)      # 手动覆盖每腿名义仓位（>0 时优先，不再按本金×杠杆算）
-NOTIONAL_ROUND_USD = _f("NOTIONAL_ROUND_USD", 50.0)  # 每腿名义取整步长（如 250/300/500U）；0=不取整
-MAX_LEVERAGE = _f("MAX_LEVERAGE", 10.0)         # 余额略不足时允许提高到的交易所杠杆上限（名义仓位不变）
+CAPITAL_USD = _f("CAPITAL_USD", 100.0)          # 示例本金/无余额时 fallback；实盘按每轮归拢后的中心所现货动态计算
+LEVERAGE = _f("LEVERAGE", 5.0)                  # 实际名义敞口倍数：每腿净本金 × 此倍数 = 每腿名义仓位
+ORDER_SIZE_USD = _f("ORDER_SIZE_USD", 0.0)      # [仅兼容保留] 动态仓位下不再作为实际开仓依据
+NOTIONAL_ROUND_USD = _f("NOTIONAL_ROUND_USD", 50.0)  # [仅兼容保留] 动态仓位不再做名义取整
+MAX_LEVERAGE = _f("MAX_LEVERAGE", 10.0)         # [仅兼容保留] 不再自动升杠杆；交易所杠杆硬上限见 EXCHANGE_LEVERAGE
+# 交易所杠杆固定 6x（硬上限，绝不自动上调）；保证金 ≈ 名义/6，每腿本金中留约 1/6 作缓冲
+EXCHANGE_LEVERAGE = min(6.0, max(1.0, _f("EXCHANGE_LEVERAGE", 6.0)))
 MARGIN_BUFFER_PCT = _f("MARGIN_BUFFER_PCT", 0.0)   # 开仓前余额需 ≥ 本批保证金 ×(1+缓冲)；0=刚好用满本金/杠杆
 FEE_REFRESH_S = _f("FEE_REFRESH_S", 1800.0)     # 真实费率档刷新间隔（秒）
 # 分批建仓：拆成 N 个小批次两腿同时挂 IOC 限价，避免一笔大单打穿盘口/单腿成交
@@ -113,6 +115,9 @@ MAX_CROSS_EXCHANGE_SKEW_MS = _f("MAX_CROSS_EXCHANGE_SKEW_MS", 1000.0)  # 两腿�
 # 开仓前实时复验（fail-closed）：盘口取不到/信号价差漂移/实时净期望<=0 一律拒绝开仓
 ENTRY_REQUIRE_BOOK = _b("ENTRY_REQUIRE_BOOK", True)
 ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT = _f("ENTRY_MAX_LIVE_SPREAD_DRIFT_PCT", 1.0)  # 实时跨腿价差与信号价差最大漂移（%）
+# 候选确认后、转账前的只读实时复验：实时资金费率/标记价/盘口必须仍符合方案，否则直接放弃找下一个机会
+ENTRY_LIVE_GATE_ENABLED = _b("ENTRY_LIVE_GATE_ENABLED", True)
+ENTRY_LIVE_MARK_DRIFT_PCT = _f("ENTRY_LIVE_MARK_DRIFT_PCT", 1.0)  # 实时标记价相对信号价最大偏离（%）
 # 盘口深度/VWAP 冲击检查：按本腿目标名义额吃单，深度不足或冲击超限则拒绝开仓
 ENTRY_DEPTH_CHECK = _b("ENTRY_DEPTH_CHECK", True)
 ENTRY_DEPTH_LIMIT = _i("ENTRY_DEPTH_LIMIT", 20)
@@ -418,14 +423,33 @@ BASIS_PRED_VALID_HORIZON_FRAC = _f("BASIS_PRED_VALID_HORIZON_FRAC", 0.5)
 BASIS_PRED_DECAY_FACTOR_FLOOR = _f("BASIS_PRED_DECAY_FACTOR_FLOOR", 0.25)
 
 
+def dynamic_per_leg_principal(principal_usd: float, fees_usd: float = 0.0) -> float:
+    """按中心所可投资本金计算每腿净本金（整 USDT）：M = floor((B - F) / 2)。
+
+    B=97.9、F=0.06 → M=48；B=101、F=0.06 → M=50。余额不足以覆盖分配费用时返回 0。
+    """
+    b = float(principal_usd or 0.0)
+    f = max(0.0, float(fees_usd or 0.0))
+    if b - f <= 0:
+        return 0.0
+    return float(math.floor((b - f) / 2.0 + 1e-9))
+
+
+def dynamic_per_leg_notional(principal_usd: float, fees_usd: float = 0.0,
+                             leverage: float | None = None) -> float:
+    """动态每腿名义仓位 = 每腿净本金 M × 实际敞口倍数（默认 5x）。"""
+    lev = float(LEVERAGE if leverage is None else leverage)
+    return dynamic_per_leg_principal(principal_usd, fees_usd) * max(0.0, lev)
+
+
+def open_exchange_leverage() -> float:
+    """交易所杠杆固定值（6x 硬上限，不再根据余额自动上调）。"""
+    return float(min(6.0, max(1.0, float(EXCHANGE_LEVERAGE or 6.0))))
+
+
 def per_leg_notional_usd() -> float:
-    """每腿目标名义仓位：ORDER_SIZE_USD 显式设置时优先，否则 本金/2 × 杠杆；
-    再按 NOTIONAL_ROUND_USD 取整为 250/300/500 这类整数名义。"""
-    raw = float(ORDER_SIZE_USD) if ORDER_SIZE_USD > 0 else CAPITAL_USD / 2.0 * LEVERAGE
-    step = float(NOTIONAL_ROUND_USD)
-    if step > 0 and raw >= step:
-        raw = math.floor(raw / step + 0.5) * step
-    return float(raw)
+    """无实盘余额/旧调用点 fallback：按 CAPITAL_USD 动态口径（默认 100 → 250U）；不再做固定名义取整。"""
+    return dynamic_per_leg_notional(CAPITAL_USD, 0.0)
 
 
 TAKER_FEE_BPS = {

@@ -399,6 +399,30 @@ class BybitClient(TradingClient):
         except Exception:  # noqa: BLE001
             return None
 
+    def live_derivatives_snapshot(self, symbol: str) -> dict | None:
+        """实时标记价/资金费率（tickers 公开行情；转账前复验与实时 gate 用）。"""
+        try:
+            res = self._call("GET", "/v5/market/tickers", {"category": "linear", "symbol": symbol})
+            rows = res.get("list") or []
+            if not rows:
+                return None
+            row = rows[0]
+            mark = float(row.get("markPrice") or 0)
+            if mark <= 0:
+                return None
+            fr = row.get("fundingRate")
+            return {
+                "exchange": self.name, "symbol": symbol,
+                "mark_price": mark,
+                "index_price": float(row.get("indexPrice") or 0) or None,
+                "funding_rate": float(fr) if fr not in (None, "") else None,
+                "funding_interval_h": None,
+                "next_funding_ts": normalize_exchange_ts(row.get("nextFundingTime")),
+                "ts": time.time(), "live": True,
+            }
+        except Exception:  # noqa: BLE001
+            return None
+
     def execution_best_bid_ask(self, symbol: str) -> tuple[float, float] | None:
         """执行侧盘口：固定走模拟盘端点签名只读查询，用于计算 IOC 限价；不写主网 quote_meta。"""
         try:

@@ -251,16 +251,17 @@ def scenario_trigger_transfer_restore(results: list[bool]) -> None:
                and any("COMPLETED" in e for e in task.get("events", [])),
                f"state={task.get('state')} {task.get('source_exchange')}→{task.get('dest_exchange')} "
                f"amt={amt:.4f} fee={task.get('fee_usd')} net={net:.4f}")
-        expect(results, "纸面余额：源所扣款、目标所到账净额；提现仅提交 1 次，通道中无残留",
+        expect(results, "纸面余额：源所扣款、中心所目标到账净额保留现货（不划期货）；提现仅提交 1 次",
                abs(clients["bybit"].balance - (1000.0 - amt)) < 1e-6
                and abs(clients["bybit"].spot_balance) < 1e-9
-               and abs(clients["binance"].balance - (1000.0 + net)) < 1e-6
-               and abs(clients["binance"].spot_balance) < 1e-9
+               and abs(clients["binance"].balance - 1000.0) < 1e-9
+               and abs(clients["binance"].spot_balance - net) < 1e-6
                and sum(1 for x in clients["bybit"].transfer_calls if x["action"] == "withdraw") == 1
                and [x["action"] for x in clients["bybit"].transfer_calls] == ["futures_to_spot", "withdraw"]
-               and [x["action"] for x in clients["binance"].transfer_calls] == ["deposit_credit", "spot_to_futures"],
+               and [x["action"] for x in clients["binance"].transfer_calls] == ["deposit_credit"],
                f"bybit={clients['bybit'].balance:.4f}/{clients['bybit'].spot_balance:.4f} "
-               f"binance={clients['binance'].balance:.4f}/{clients['binance'].spot_balance:.4f}")
+               f"binance={clients['binance'].balance:.4f}/{clients['binance'].spot_balance:.4f} "
+               f"calls={[x['action'] for x in clients['binance'].transfer_calls]}")
 
         st_reload = StateStore(Path(tmp) / "state.json")
         expect(results, "减仓/划转状态已持久化（重启可续）",
@@ -293,18 +294,18 @@ def scenario_trigger_transfer_restore(results: list[bool]) -> None:
         restored = g3["restored"]
         cl = clients["binance"].position_qty(pos.long_symbol)
         cs = clients["bybit"].position_qty(pos.short_symbol)
-        expect(results, "稳定 120s 后按 5x 恢复原目标名义，两腿等币数（约 250U/腿、50U 保证金）",
+        expect(results, "稳定 120s 后按固定 6x 恢复原目标名义，两腿等币数（约 250U/腿、41.67U 保证金）",
                len(restored) == 1 and restored[0]["report"].ok
                and not pos.delever_active and pos.delever_steps == 0
                and abs(pos.qty_long_base - pos.qty_short_base) < 1e-6
                and abs(cl + cs) < 1e-6 and abs(cl - pos.qty) < 1e-6
                and abs(pos.qty - (old_notional / 0.92)) < 0.5
                and abs(pos.notional_usd - old_notional) < 1.0
-               and abs(pos.notional_usd / eng.leverage - 50.0) < 0.5
-               and abs(clients["binance"].leverage.get(pos.long_symbol, 0) - 5.0) < 1e-9
-               and abs(clients["bybit"].leverage.get(pos.short_symbol, 0) - 5.0) < 1e-9,
+               and abs(pos.notional_usd / 6.0 - 41.6667) < 0.5
+               and abs(clients["binance"].leverage.get(pos.long_symbol, 0) - 6.0) < 1e-9
+               and abs(clients["bybit"].leverage.get(pos.short_symbol, 0) - 6.0) < 1e-9,
                f"restored={len(restored)} base={cl:.4f}/{cs:.4f} notional={pos.notional_usd:.2f} "
-               f"margin={pos.notional_usd / eng.leverage:.2f}")
+               f"margin={pos.notional_usd / 6.0:.2f} lev={clients['binance'].leverage.get(pos.long_symbol)}")
         expect(results, "恢复后更新加权入场价/入场价差/入场费，强平基线重置且状态复位",
                old_entry_l > pos.entry_price_long > 0.92
                and old_entry_s > pos.entry_price_short > 0.92
@@ -718,12 +719,13 @@ def scenario_funding_router(results: list[bool]) -> None:
 
     router.process_task(task, 1_800_000_003.0, persist=persist)
     fee_b = settings.transfer_fee_for("bybit")
-    expect(results, "提现确认成功 → 自动到账并把净额划入目标所期货，COMPLETED",
+    expect(results, "提现确认成功 → 中心所目标现货到账并保留现货统一分配，COMPLETED",
                task["state"] == TRANSFER_COMPLETED and task["deposited"] is True
                and abs(task["fee_usd"] - fee_b) < 1e-9
                and abs(task["net_amount"] - (10.0 - fee_b)) < 1e-9
                and abs(task["completed_ts"] - 1_800_000_003.0) < 1e-6
-               and abs(dst.balance - (1000.0 + 10.0 - fee_b)) < 1e-6 and abs(dst.spot_balance) < 1e-9
+               and abs(dst.balance - 1000.0) < 1e-9
+               and abs(dst.spot_balance - (10.0 - fee_b)) < 1e-6
                and src.withdraw_calls == 1 and trace.count("withdraw") == 1,
                f"state={task['state']} dst={dst.balance:.2f}/{dst.spot_balance:.2f} withdraws={src.withdraw_calls}")
 

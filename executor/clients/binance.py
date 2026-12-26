@@ -26,7 +26,8 @@ class BinanceClient(TradingClient):
     live_tested = False
     BASE = "https://fapi.binance.com"
     SAPI_BASE = "https://api.binance.com"
-    PUBLIC_MARKET_PATHS = frozenset({"/fapi/v1/ticker/bookTicker", "/fapi/v1/depth"})
+    PUBLIC_MARKET_PATHS = frozenset({"/fapi/v1/ticker/bookTicker", "/fapi/v1/depth",
+                                     "/fapi/v1/premiumIndex"})
     NETWORK_CHAINS = {
         "TRC20": "TRX", "TRON": "TRX", "TRX": "TRX",
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
@@ -308,6 +309,36 @@ class BinanceClient(TradingClient):
             if str(r.get("asset", "")).upper() == "USDT":
                 return float(r.get("availableBalance") or 0)
         return 0.0
+
+    def spot_available_usd(self) -> float:
+        """Binance 现货账户可用 USDT（中心所 hub 统一归拢/分配口径；走 SAPI 签名接口）。"""
+        data = self._request("GET", "/api/v3/account", {}, signed=True, host=self.sapi_base)
+        for b in (data.get("balances") or []) if isinstance(data, dict) else []:
+            if str(b.get("asset", "")).upper() == "USDT":
+                return float(b.get("free") or 0.0)
+        return 0.0
+
+    def live_derivatives_snapshot(self, symbol: str) -> dict | None:
+        """实时标记价/指数价/资金费率（公开 premiumIndex；转账前复验与实时 gate 用）。"""
+        try:
+            d = self._request("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False)
+            if not isinstance(d, dict):
+                return None
+            mark = float(d.get("markPrice") or 0)
+            if mark <= 0:
+                return None
+            funding = d.get("lastFundingRate")
+            return {
+                "exchange": self.name, "symbol": symbol,
+                "mark_price": mark,
+                "index_price": float(d.get("indexPrice") or 0) or None,
+                "funding_rate": float(funding) if funding is not None and str(funding) != "" else None,
+                "funding_interval_h": None,
+                "next_funding_ts": normalize_exchange_ts(d.get("nextFundingTime")),
+                "ts": time.time(), "live": True,
+            }
+        except Exception:  # noqa: BLE001
+            return None
 
     def fee_bps(self, symbol: str) -> float | None:
         cache = getattr(self, "_fees", None)

@@ -538,8 +538,9 @@ def scenario_commands_and_pause() -> None:
                    all(t.get("network") for t in tasks) and all(float(t.get("amount_usd") or 0) > 0 for t in tasks)
                    and all(t.get("coin") == "USDT" for t in tasks),
                    str([(t.get("network"), t.get("amount_usd")) for t in tasks]))
-            expect("币安余额增加（归拢到账净额入账）",
-                   clients["binance"].balance > 1000.0, f"binance={clients['binance'].balance}")
+            expect("币安现货增加（归拢到账净额保留中心所现货，不划期货）",
+                   clients["binance"].spot_balance > 0.0 and abs(clients["binance"].balance - 1000.0) < 1e-9,
+                   f"binance={clients['binance'].balance}/{clients['binance'].spot_balance}")
         pause_msgs = outbox_msgs(root, "pause")
         done_msg = [m for m in pause_msgs if "资金归拢结果" in m["text"]]
         expect("桥接消息：归拢结果含每笔来源/到账净额/网络/当前本金合计/保持暂停 /resume 提示",

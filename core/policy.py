@@ -493,6 +493,17 @@ class RotationPolicy:
             settings.PRICE_CONV_SPIKE_CARRY_FACTOR if price_conv_spike_carry_factor is None
             else float(price_conv_spike_carry_factor))
         self.price_conv_spike_carry_factor = max(0.0, min(1.0, self.price_conv_spike_carry_factor))
+        # 动态每腿名义仓位提示：引擎每轮按中心所现货池/实际计划更新；None=回退 settings 默认
+        self.live_notional_usd: float | None = None
+
+    def _default_notional(self, notional_usd: float | None = None) -> float:
+        """隐式名义仓位口径：显式传参优先 → 引擎动态提示 → settings fallback。"""
+        if notional_usd is not None:
+            return float(notional_usd or 0.0)
+        live = getattr(self, "live_notional_usd", None)
+        if live is not None and float(live) > 0:
+            return float(live)
+        return float(settings.per_leg_notional_usd())
 
     # ---------------- 成本 / 收益估算 ----------------
     def entry_cost_pct(self, opp: Opportunity) -> float:
@@ -541,8 +552,7 @@ class RotationPolicy:
         其余情况（缺 next_ts / 窗口外 / 未覆盖摩擦）一律退化旧 annualized_net_pct 排序，
         旧字段 expected_net_pct / annualized_net_pct / net_horizon_pct 的数值保持不变。
         """
-        n = (float(settings.per_leg_notional_usd()) if notional_usd is None
-             else float(notional_usd or 0.0))
+        n = self._default_notional(notional_usd)
         out: dict[str, Any] = {
             "enabled": bool(self.cashflow_rank_enabled),
             "ranking_source": "annualized_fallback",
@@ -785,7 +795,7 @@ class RotationPolicy:
         d = self.candidate_basis_decision(opp, now=now)
         if d is None:
             return 0.0
-        base_n = float(d.get("notional_usd") or settings.per_leg_notional_usd() or 0.0)
+        base_n = float(d.get("notional_usd") or self._default_notional() or 0.0)
         if base_n <= 0:
             return 0.0
         return self._decision_usd(d, base_n) / base_n * 100.0
@@ -1782,7 +1792,7 @@ class RotationPolicy:
                 fallback_pools[sel.coin.upper()] = pool
             for cand in selected:
                 mode_txt = "价差" if cand.mode == "price" else "资费"
-                open_notional = float(settings.per_leg_notional_usd())
+                open_notional = float(self._default_notional())
                 cf_fields = self.cashflow_action_fields(cand, open_notional, now)
                 cf_open = self.funding_cashflow_metrics(cand, now=now, notional_usd=open_notional)
                 cf_open_txt = ""

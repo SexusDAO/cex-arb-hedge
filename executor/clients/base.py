@@ -452,6 +452,17 @@ class TradingClient(ABC):
         """可用保证金（USDT）。0 表示取不到/不足。"""
         return 0.0
 
+    def spot_available_usd(self) -> float:
+        """现货账户可用 USDT（中心所 hub 统一归拢/分配口径）。共享账户客户端默认等同可用保证金。"""
+        return self.available_usd()
+
+    def live_derivatives_snapshot(self, symbol: str) -> dict | None:
+        """只读实时衍生品快照（转账前复验用）：mark_price/index_price/funding_rate/next_funding_ts/ts。
+
+        funding_rate 为交易所原始小数（如 0.0001）；取不到返回 None（实盘调用方 fail-closed）。
+        """
+        return None
+
     def fee_bps(self, symbol: str) -> float | None:
         """实时 taker 费率（bps）。None=取不到，调用方回退到配置。"""
         return None

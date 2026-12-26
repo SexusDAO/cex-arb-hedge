@@ -551,9 +551,9 @@ def scenario_preflight(results: list[bool]) -> None:
         notional = settings.per_leg_notional_usd()
         cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
         why = eng._preflight(cand, notional)
-        expect(results, "正常：检查通过，两腿都设置 5x 杠杆",
-               why == "" and clients["binance"].leverage.get("AUSDT") == 5.0
-               and clients["bybit"].leverage.get("AUSDT") == 5.0,
+        expect(results, "正常：检查通过，两腿都设置固定 6x 杠杆",
+               why == "" and clients["binance"].leverage.get("AUSDT") == 6.0
+               and clients["bybit"].leverage.get("AUSDT") == 6.0,
                f"why={why!r} lev={clients['binance'].leverage}/{clients['bybit'].leverage}")
         orig_ping = clients["binance"].ping
         clients["binance"].ping = lambda: (False, "timeout")
