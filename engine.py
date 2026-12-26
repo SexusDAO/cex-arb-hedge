@@ -54,7 +54,8 @@ from core.qq_notify import (MODE_TXT, QQNotifier, build_close_message, build_fai
                             build_open_message, count_boundaries_between, fmt_ts, format_report,
                             report_window, should_push_alert)
 from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_usd,
-                         funding_carry_gone, funding_forward_net_pct, funding_hourly_usd,
+                         funding_both_legs_settled, funding_carry_gone,
+                         funding_forward_net_pct, funding_hourly_usd,
                          horizon_yield_pct, leg_spread_pct, next_funding_income_usd,
                          oneway_fee_pct, position_entry_price_gap_pct, price_carry_gone,
                          roundtrip_friction_pct, trade_cost_pct)
@@ -2310,15 +2311,27 @@ class ArbEngine:
             if act.type in ("CLOSE", "ROTATE"):
                 pos = self.store.get_position(act.position_id)
                 if pos is not None:
-                    deferred, why, until = settlement_guard_until(pos, now)
-                    if not deferred and settings.PROFIT_LEG_TTF_GUARD_S > 0:
-                        deferred, why, until = profit_leg_ttf_guard(pos, now)
-                    if deferred:
+                    if act.bypass_exit_guard:
                         self._log(
-                            f"离场保护：{pos.coin} {why}；普通/轮换离场延后至 "
-                            f"{datetime.fromtimestamp(until):%H:%M:%S} 再评估（紧急风控/分级减仓不受限）"
+                            f"离场保护跳过：{pos.coin} 基差超额止盈，无视结算/TTF 保护直接锁利"
                         )
-                        continue
+                    else:
+                        ignore_post = bool(
+                            act.settle_post_bypass
+                            and settings.FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD
+                            and funding_both_legs_settled(pos)
+                            and float(pos.last_gap_8h_pct or 0.0) <= 0.0
+                        )
+                        deferred, why, until = settlement_guard_until(
+                            pos, now, ignore_post=ignore_post)
+                        if not deferred and settings.PROFIT_LEG_TTF_GUARD_S > 0:
+                            deferred, why, until = profit_leg_ttf_guard(pos, now)
+                        if deferred:
+                            self._log(
+                                f"离场保护：{pos.coin} {why}；普通/轮换离场延后至 "
+                                f"{datetime.fromtimestamp(until):%H:%M:%S} 再评估（紧急风控/分级减仓不受限）"
+                            )
+                            continue
             if act.type == "OPEN" and act.candidate is not None:
                 cands = [act.candidate]
                 seen_ids = {opportunity_identity(act.candidate)}
@@ -2504,6 +2517,16 @@ class ArbEngine:
                     if chosen is None:
                         tried_txt = "；".join(
                             failures + [f"{coin} 入场保护（{why}）" for coin, why, _ in guards])
+                        if act.close_if_rotate_fails:
+                            self._log(
+                                f"轮换取消：新候选 {tried_txt}；原仓 {pos.coin} 资费已翻转为负 carry，"
+                                f"直接平仓而不是继续持有"
+                            )
+                            reports.append(self._close(
+                                pos, now,
+                                f"{act.reason}；新候选不可执行（{tried_txt}）→ 直接平仓"))
+                            self.store.save()
+                            continue
                         if failures:
                             self._log(f"轮换取消：新候选 {tried_txt}；"
                                       f"保留原仓 {pos.coin}，本轮不平仓")

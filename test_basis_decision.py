@@ -1,10 +1,10 @@
-"""基差预测收益接入决策验收自检（13 项，全离线：纯函数 + 纸面客户端 + 假时钟，不联网不下真单）。
+"""基差预测收益接入决策验收自检（14 项，全离线：纯函数 + 纸面客户端 + 假时钟，不联网不下真单）。
 
 覆盖：正向/负向基差预测、样本不足、低可信度折扣、不利尾部惩罚、预测不可用回退、
 旧仓持有基差收益、新仓不利降低轮换、同窗口口径、实际收益不重复记账、合约乘数差异、
-方向反转符号、极端基差风控不被正向预测阻止。
+方向反转符号、极端基差风控不被正向预测阻止、资费仓基差超额止盈与旧仓结算表估值。
 
-用法：python test_basis_decision.py [场景编号 1-13 | all]
+用法：python test_basis_decision.py [场景编号 1-14 | all]
 """
 from __future__ import annotations
 
@@ -417,7 +417,9 @@ def scenario_8_rotate_new_adverse(results: list[bool]) -> None:
                and act1.hold_basis_usd == 0.0
                and act1.advantage_usd is not None and act1.advantage_usd < 0
                and _approx(act1.switch_window_usd,
-                           (1.2 * 3.0 - 0.34) / 100.0 * 250.0 + cand2._basis_decision["adjusted_expected_pnl_usd"], 1e-6),
+                           (1.2 * 3.0 - 0.34) / 100.0 * 250.0
+                           + cand2._basis_decision["adjusted_expected_pnl_usd"]
+                           - pol.old_exit_cost_usd(_pos_a()), 1e-6),
                f"{act1.type} adv={act1.advantage_usd} sw={act1.switch_window_usd} sb={act1.switch_basis_usd} reason={act1.reason}")
         cand3 = make_opp("B", "gate", -1.0, "bybit", 0.2, price=2.0)
         cand3._basis_decision = _decision(5.0)
@@ -452,9 +454,9 @@ def scenario_9_same_window(results: list[bool]) -> None:
     cand._basis_decision = _decision(4.0, horizon_h=24.0)
     sw24 = pol.switch_window_usd(pos, cand, 24.0)
     sw12 = pol.switch_window_usd(pos, cand, 12.0)
-    base_sw24 = (1.2 * 3.0 - 0.34) / 100.0 * 250.0
-    base_sw12 = (1.2 * 1.5 - 0.34) / 100.0 * 250.0
-    expect(results, "同窗口：24h 切换收益 = 资金费(24h) + 基差保守调整 − 往返成本；12h 切换不混用 24h 基差",
+    base_sw24 = (1.2 * 3.0 - 0.34) / 100.0 * 250.0 - exit_cost
+    base_sw12 = (1.2 * 1.5 - 0.34) / 100.0 * 250.0 - exit_cost
+    expect(results, "同窗口：24h 切换收益 = 资金费(24h) + 基差保守调整 − 往返成本 − 旧仓退出成本；12h 不混用 24h 基差",
            _approx(sw24, base_sw24 + adj4, 1e-6) and _approx(sw12, base_sw12, 1e-6),
            f"sw24={sw24:.6f}(base+adj={base_sw24 + adj4:.6f}) sw12={sw12:.6f}(base={base_sw12:.6f})")
     # 周期不匹配的决策必须被忽略（防时间口径错配）
@@ -673,6 +675,54 @@ def scenario_13_risk_overrides_forecast(results: list[bool]) -> None:
                    f"{acts[0].type if acts else None} {acts[0].reason if acts else ''}")
 
 
+# ====================================================================== 14
+def scenario_14_basis_take_profit(results: list[bool]) -> None:
+    print("\n场景 14：资费仓基差超额止盈（扣平仓成本、倍数门槛、最短持有期）与旧仓真实结算表")
+    pol = _policy(horizon_h=24.0, min_hold_min=15.0)
+    now = BASE_T + 3600.0
+    with tempfile.TemporaryDirectory() as tmp:
+        store = StateStore(Path(tmp) / "state.json")
+        pos = _pos_a(entry_ts=BASE_T, last_basis_pnl_usd=12.0)
+        exit_cost = pol.old_exit_cost_usd(pos)
+        expected_funding = pol.position_funding_window_usd(pos, pol.horizon_h, now=now)
+        tp = pol.basis_take_profit_usd(pos, now=now)
+        act = pol.decide([pos], [], store, now)[0]
+        expect(results, "浮盈净额 $11.64 ≥ max($0.30, 24h资费$7.50×1.5=$11.25) → CLOSE 并标记跳过结算保护",
+               _approx(expected_funding, 7.5, 1e-9)
+               and tp is not None and _approx(tp, 12.0 - exit_cost, 1e-9)
+               and act.type == "CLOSE" and act.bypass_exit_guard is True
+               and "基差超额止盈" in act.reason,
+               f"tp={tp} act={act.type} reason={act.reason}")
+        pos_low = _pos_a(entry_ts=BASE_T, last_basis_pnl_usd=11.0)
+        tp_low = pol.basis_take_profit_usd(pos_low, now=now)
+        act_low = pol.decide([pos_low], [], store, now)[0]
+        expect(results, "浮盈净额 $10.64 < $11.25 → 不触发止盈，按正常规则 HOLD",
+               tp_low is None and act_low.type == "HOLD"
+               and "基差超额止盈" not in act_low.reason,
+               f"tp={tp_low} act={act_low.type} reason={act_low.reason}")
+        with settings_override(BASIS_TAKE_PROFIT_ENABLED=False):
+            act_off = pol.decide([pos], [], store, now)[0]
+        expect(results, "BASIS_TAKE_PROFIT_ENABLED=false → 关闭止盈",
+               act_off.type == "HOLD" and "基差超额止盈" not in act_off.reason,
+               f"act={act_off.type} reason={act_off.reason}")
+        pos_young = _pos_a(entry_ts=now - 60.0, last_basis_pnl_usd=12.0)
+        act_young = pol.decide([pos_young], [], store, now)[0]
+        expect(results, "未满最短持有期（1/15 分钟）→ 即使浮盈超阈值也不止盈",
+               act_young.type == "HOLD" and "最短持有期" in act_young.reason
+               and "基差超额止盈" not in act_young.reason,
+               f"act={act_young.type} reason={act_young.reason}")
+        # 旧仓未来窗口资费按真实结算时间表：距 8h 结算 30 分钟、horizon=1h → 吃到完整一笔 $2.50
+        pos_sched = _pos_a(entry_ts=BASE_T, next_funding_long_ts=now + 1800.0,
+                           next_funding_short_ts=now + 1800.0,
+                           funding_interval_long_h=8.0, funding_interval_short_h=8.0)
+        h1 = pol.hold_window_usd(pos_sched, 1.0, now=now)
+        h1_funding = pol.position_funding_window_usd(pos_sched, 1.0, now=now)
+        expect(results, "旧仓 hold 估值：窗口内真实结算一笔 → 资金费 $2.50（旧线性仅 $0.3125），扣退出成本",
+               _approx(h1_funding, 2.5, 1e-9)
+               and _approx(h1, 2.5 - pol.old_exit_cost_usd(pos_sched), 1e-9),
+               f"funding={h1_funding} hold1h={h1} linear={pol.current_funding_hourly_usd(pos_sched)}")
+
+
 SCENARIOS = {
     1: ("场景 1：正向基差预测增加预期收益", scenario_1_positive_basis),
     2: ("场景 2：负向基差预测降低预期收益与排名", scenario_2_negative_basis),
@@ -687,6 +737,7 @@ SCENARIOS = {
     11: ("场景 11：不同合约乘数组合", scenario_11_multipliers),
     12: ("场景 12：方向反转组合符号", scenario_12_direction_reversal),
     13: ("场景 13：极端风控不被正向预测阻止", scenario_13_risk_overrides_forecast),
+    14: ("场景 14：资费仓基差超额止盈与旧仓真实结算表", scenario_14_basis_take_profit),
 }
 
 
@@ -705,7 +756,7 @@ def main() -> int:
                 print(f"未知场景参数：{a}")
                 return 2
             if n not in SCENARIOS:
-                print(f"场景编号超出范围（1-13）：{a}")
+                print(f"场景编号超出范围（1-14）：{a}")
                 return 2
             todo.append(SCENARIOS[n])
     for title, fn in todo:

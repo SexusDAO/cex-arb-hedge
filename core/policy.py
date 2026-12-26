@@ -11,20 +11,27 @@
      仅当 EXIT_ON_INTERVAL_CHANGE=true 时 CLOSE 退出重估；默认只记录，
      继续按实时 APR 优势消失、结算窗口和风控规则处理。
   1. 资费翻转亏损（gap ≤ 0，资费已倒挂）：直接找机会平仓/换仓（默认 1 轮确认，
-     FUNDING_FLIP_EXIT_CONFIRM_CYCLES），有合格候选则 ROTATE，没有/风险暂停/基差告警/
-     单日上限则 CLOSE；执行仍受结算窗口/收益腿 TTF 保护约束。
+     FUNDING_FLIP_EXIT_CONFIRM_CYCLES）；有合格候选则 ROTATE（全部候选不可执行时直接平旧仓，
+     不再保留负 carry），没有/风险暂停/基差告警/单日上限则 CLOSE。执行仍受结算前保护约束，
+     但两腿均已结算后忽略结算后 EXIT_SETTLE_POST_S 稳定窗（FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD），
+     结算后资费断崖不再被 180s 延迟。
   1a. 资费衰减但仍为正收益（gap > 0，但 APR < exit_min_apr 或未来 horizon_h 扣平仓
      成本净收益 ≤ 0）：暂不退出，先持有到两腿都完成开仓后首次资费结算（吃完一次资费），
      之后再按第 2 条共同窗口增量比较决定继续持有/轮换；关闭
      FUNDING_DECAY_WAIT_SETTLEMENT 时回退旧规则（× exit_confirm_cycles 轮退出）。
      价差仓由价差仓资费失效规则处理（不变）。
+  1b. 资费仓基差超额止盈（默认开启，BASIS_TAKE_PROFIT_*）：当前基差浮盈扣除旧仓平仓成本
+     后的净额 ≥ max(BASIS_TAKE_PROFIT_MIN_USD, 预期 horizon_h 资费收益 × BASIS_TAKE_PROFIT_MULT)
+     且满最短持有期 → CLOSE 并跳过结算/TTF 保护，直接锁定一次性基差收益。
   2. 更优机会（已有持仓按同一未来窗口的共同窗口增量 USD 排序，年化只用于展示）：
-     - 资费仓：两腿都完成结算后，按同一未来窗口（默认 ROTATE_HORIZON_H=24h）
-       比较「继续持有净收益」与「平旧换新净收益」的增量 USD；两分支都持有到共同
-       窗口末，旧仓平仓成本相互抵消，沉没的开仓/平仓成本不重复扣；增量须同时超过
-       ROTATE_MIN_ADVANTAGE_USD 与名义×ROTATE_MIN_ADVANTAGE_PCT% 才 ROTATE。
-       基差按「不变」情景记 0，不计入交易成本，也不预扣负价差；实际顺向/收敛盈亏
-       在持仓与平仓时分项核算。
+     - 资费仓：两腿都完成结算后，按同一未来窗口（默认 ROTATE_HORIZON_H=24h）比较
+       「继续持有净收益」与「平旧换新净收益」的增量 USD；两分支资金费均按两腿真实结算
+       时间表统计（缺 next_ts 退化线性），且两边都扣旧仓退出成本（比较中抵消），新仓扣
+       完整开+平往返成本；增量须同时超过 ROTATE_MIN_ADVANTAGE_USD 与名义×
+       ROTATE_MIN_ADVANTAGE_PCT% 才 ROTATE。基差按「不变」情景记 0，不计入交易成本，
+       也不预扣负价差；实际顺向/收敛盈亏在持仓与平仓时分项核算。
+     - 单仓模式（MAX_POSITIONS=1）下同等达标候选优先旧仓两腿交易所配对（可复用平旧释放
+       的保证金），跨所候选保留为备选。
      - 价差仓：价差缩小后，比较「剩余价差收敛收益 × 折算系数 + 下一笔资费触发」
        与市场最优资费套利的净期望 USD；前者必须低于后者且增量达到最小优势才平仓换套利。
      - 候选按组合身份（币种+多腿交易所/合约+空腿交易所/合约）竞争：当前持仓的同组合
@@ -343,6 +350,9 @@ class Action:
     switch_basis_usd: float | None = None        # 切换候选的未来基差预期收益 USD（保守）
     hold_funding_usd: float | None = None        # 继续持有旧仓的未来资金费收益 USD
     hold_exit_cost_usd: float | None = None      # 继续持有旧仓到窗口末的退出成本 USD
+    bypass_exit_guard: bool = False              # 基差超额止盈：无视结算/TTF 保护直接平仓锁利
+    settle_post_bypass: bool = False             # 资费翻转为亏损：结算后保护窗不再延迟离场（结算前仍保护）
+    close_if_rotate_fails: bool = False          # 资费翻转为亏损：新候选不可执行时也直接平旧仓
     fallback_candidates: list[Opportunity] = field(default_factory=list)  # 轮换备选（按净时薪降序）
     basis_meta: dict = field(default_factory=dict)  # 本次决策的周期/预测有效期/插值元数据
     score_1h_usd: float | None = None            # 最后窗口候选：Score_1h (USD)
@@ -954,27 +964,80 @@ class RotationPolicy:
     def basis_warn_active(pos: Position, now: float) -> bool:
         return float(getattr(pos, "basis_warn_until", 0.0) or 0.0) > now
 
+    def basis_take_profit_usd(self, pos: Position, now: float | None = None) -> float | None:
+        """基差浮盈扣平仓成本后 ≥ 预期 24h 资费收益 × 倍数（且不低于最小金额）时返回净浮盈。
+
+        仅对资费仓生效；与“无更优机会继续持有”不冲突：触发时基差一次性收益已显著超过
+        未来 24h 资费，锁定利润优于继续承担基差回撤。价差仓仍走原收敛规则。
+        """
+        if not bool(getattr(settings, "BASIS_TAKE_PROFIT_ENABLED", True)):
+            return None
+        mode = getattr(pos, "mode", "funding") or "funding"
+        if mode != "funding":
+            return None
+        gross = getattr(pos, "last_basis_pnl_usd", None)
+        if gross is None:
+            return None
+        net = float(gross) - self.old_exit_cost_usd(pos)
+        expected_funding = max(0.0, self.position_funding_window_usd(
+            pos, self.horizon_h, now=now))
+        mult = max(1.0, float(getattr(settings, "BASIS_TAKE_PROFIT_MULT", 1.5)))
+        floor = max(0.0, float(getattr(settings, "BASIS_TAKE_PROFIT_MIN_USD", 0.30)))
+        threshold = max(floor, expected_funding * mult)
+        if net > 0.0 and net + 1e-9 >= threshold:
+            return net
+        return None
+
+    def position_funding_window_usd(self, pos: Position, horizon_h: float | None = None,
+                                    now: float | None = None) -> float:
+        """旧仓未来窗口内的资费现金流 USD：有完整结算时间表时按实际结算点统计，否则线性外推。"""
+        h = self.horizon_h if horizon_h is None else float(horizon_h)
+        notional = float(pos.notional_usd or 0.0)
+        if now is not None and notional > 0:
+            lr, sr = position_leg_rates(pos)
+            sched = scheduled_funding_income_usd(
+                long_rate_8h_pct=lr,
+                short_rate_8h_pct=sr,
+                notional_usd=notional,
+                long_next_ts=float(pos.next_funding_long_ts or 0.0),
+                short_next_ts=float(pos.next_funding_short_ts or 0.0),
+                long_interval_h=float(pos.funding_interval_long_h or 8.0),
+                short_interval_h=float(pos.funding_interval_short_h or 8.0),
+                horizon_h=h,
+                now=float(now),
+            )
+            if sched is not None:
+                return sched
+        return self.current_funding_hourly_usd(pos) * h
+
+    def old_exit_cost_usd(self, pos: Position) -> float:
+        notional = float(pos.notional_usd or 0.0)
+        return notional * self.exit_cost_pct(pos) / 100.0
+
     def hold_window_usd(self, pos: Position, horizon_h: float | None = None,
                         now: float | None = None) -> float:
         """继续持有旧仓到共同未来窗口末的预期净收益 USD：
-        未来资金费收益 + 未来基差变化收益（保守，仅有效预测） − 未来退出成本。
+        未来资金费收益（按实际结算时间表） + 未来基差变化收益（保守，仅有效预测） − 未来退出成本。
         已发生的历史浮盈/浮亏与已支付的开仓手续费属于沉没项，不重复计入。"""
         h = self.horizon_h if horizon_h is None else float(horizon_h)
         notional = float(pos.notional_usd or 0.0)
-        funding = self.current_funding_hourly_usd(pos) * h
+        funding = self.position_funding_window_usd(pos, h, now=now)
         basis = self.position_basis_usd(pos, h, notional, now=now)
-        exit_cost = notional * self.exit_cost_pct(pos) / 100.0
-        return funding + basis - exit_cost
+        return funding + basis - self.old_exit_cost_usd(pos)
 
     def switch_window_usd(self, pos: Position, cand: Opportunity,
                           horizon_h: float | None = None, now: float | None = None) -> float:
         """轮换候选到共同未来窗口末的预期净收益 USD；无效候选返回 -inf。
 
-        资费候选：新仓未来资金费 + 新仓保守基差预测收益 − 新仓开仓成本 − 新仓未来平仓成本。
-        共同窗口内两分支都持有到窗口末并各自扣除退出成本（同窗口同口径，历史成本不重复扣）。
+        资费候选：新仓未来资金费（按真实结算时间表，缺失时退化线性） + 新仓保守基差预测收益
+        − 新仓完整开+平成本 − 旧仓退出成本（与继续持有分支同口径，旧仓平仓成本在比较中抵消）。
         """
         h = self.horizon_h if horizon_h is None else float(horizon_h)
         notional = float(pos.notional_usd or 0.0)
+        pos_mode = getattr(pos, "mode", "funding") or "funding"
+        # 资费仓继续持有分支已扣旧仓未来退出成本；切换分支也扣同一笔，
+        # 否则会凭空多出 old_exit 的优势。价差仓旧分支未扣退出成本，保持原口径。
+        old_exit = self.old_exit_cost_usd(pos) if pos_mode != "price" else 0.0
         if cand.mode == "price" and self.price_convergence_enabled:
             t = self.price_conv_hours(cand)
             net_t = self.price_conv_net_pct(cand)
@@ -987,6 +1050,7 @@ class RotationPolicy:
                 carry = float(cand.gap_8h_pct) * h / 8.0
                 net = spread + carry - self.roundtrip_cost_pct(cand)
                 val = net / 100.0 * notional
+            val -= old_exit
             return val if math.isfinite(val) else float("-inf")
         same_window = abs(h - self.horizon_h) <= 1e-9
         basis_pct = self.candidate_basis_pct(cand, now=now) if same_window else 0.0
@@ -995,30 +1059,30 @@ class RotationPolicy:
                        + horizon_yield_pct(cand.gap_8h_pct, h)
                        - self.roundtrip_cost_pct(cand)
                        + (basis_pct if self.basis_price_mode else 0.0))
-            return net_pct / 100.0 * notional
-        # 最后窗口现金流候选：按两腿真实结算时间表统计共同窗口内的实际资费现金流，
-        # 而不是用平均时薪线性外推；入场后立即吃到的完整结算优先兑现。
-        if now is not None:
-            cf = self.funding_cashflow_metrics(cand, now=now, notional_usd=notional)
-            if cf.get("ranking_source") == "cashflow_1h":
-                scheduled = scheduled_funding_income_usd(
-                    long_rate_8h_pct=cand.long.rate_8h_pct,
-                    short_rate_8h_pct=cand.short.rate_8h_pct,
-                    notional_usd=notional,
-                    long_next_ts=float(cand.long.next_funding_ts or 0.0),
-                    short_next_ts=float(cand.short.next_funding_ts or 0.0),
-                    long_interval_h=float(cand.long.funding_interval_h or 8.0),
-                    short_interval_h=float(cand.short.funding_interval_h or 8.0),
-                    horizon_h=h,
-                    now=float(now),
-                )
-                if scheduled is not None:
-                    net_pct = (scheduled / notional * 100.0
-                               - self.roundtrip_cost_pct(cand) + basis_pct)
-                    val = net_pct / 100.0 * notional
-                    return val if math.isfinite(val) else float("-inf")
+            val = net_pct / 100.0 * notional - old_exit
+            return val if math.isfinite(val) else float("-inf")
+        # 资费候选统一按两腿真实结算时间表统计共同窗口内资费现金流，缺失 next_ts 时退化线性。
+        scheduled = None
+        if now is not None and notional > 0:
+            scheduled = scheduled_funding_income_usd(
+                long_rate_8h_pct=cand.long.rate_8h_pct,
+                short_rate_8h_pct=cand.short.rate_8h_pct,
+                notional_usd=notional,
+                long_next_ts=float(cand.long.next_funding_ts or 0.0),
+                short_next_ts=float(cand.short.next_funding_ts or 0.0),
+                long_interval_h=float(cand.long.funding_interval_h or 8.0),
+                short_interval_h=float(cand.short.funding_interval_h or 8.0),
+                horizon_h=h,
+                now=float(now),
+            )
+        if scheduled is not None:
+            val = (scheduled
+                   + basis_pct / 100.0 * notional
+                   - self.roundtrip_cost_pct(cand) / 100.0 * notional
+                   - old_exit)
+            return val if math.isfinite(val) else float("-inf")
         net_pct = horizon_yield_pct(cand.gap_8h_pct, h) + basis_pct - self.roundtrip_cost_pct(cand)
-        return net_pct / 100.0 * notional
+        return net_pct / 100.0 * notional - old_exit
 
     def rotate_advantage_usd(self, pos: Position, cand: Opportunity,
                              hold_usd: float | None = None, now: float | None = None) -> float:
@@ -1333,15 +1397,26 @@ class RotationPolicy:
                     scored.append((adv, c))
             min_adv = self.min_rotate_advantage_usd(pos)
             notional = float(pos.notional_usd or 0.0)
+            old_ex = {str(pos.long_exchange).lower(), str(pos.short_exchange).lower()}
+            single_position = int(self.max_positions) == 1
 
-            def _prio(item: tuple[float, Opportunity]) -> tuple[int, float, float]:
+            def _prio(item: tuple[float, Opportunity]) -> tuple[int, int, float, float]:
                 adv, c = item
                 mult = 1.0
                 cf = self.funding_cashflow_metrics(c, now=now, notional_usd=notional)
                 if cf.get("boost_applied"):
                     mult = float(cf.get("boost_mult") or 1.0)
                 qualifies = 1 if self._meaningful_advantage(adv, min_adv) else 0
-                return (qualifies, adv * mult, adv)
+                # 单仓资金通常已占用在旧仓两腿交易所：同等达标时优先旧仓交易所配对，
+                # 可直接复用平旧释放的保证金；跨所仍保留为备选，不硬性丢弃有闲置余额的机会。
+                same_pair = 0
+                if single_position:
+                    try:
+                        legs_ex = {str(c.long.exchange).lower(), str(c.short.exchange).lower()}
+                        same_pair = 1 if legs_ex <= old_ex else 0
+                    except Exception:  # noqa: BLE001
+                        same_pair = 0
+                return (qualifies, same_pair, adv * mult, adv)
 
             scored.sort(key=_prio, reverse=True)
             return scored
@@ -1553,6 +1628,7 @@ class RotationPolicy:
                             live_apr_pct=pos.last_apr_pct,
                             gain_pct=round(self.gain_pct(pos, cand), 4),
                             cost_pct=round(self.switch_cost_pct(pos, cand), 4),
+                            settle_post_bypass=True, close_if_rotate_fails=True,
                             reason=(f"{flip_why}，连续 {seen} 轮 → 直接平掉换盈利机会 "
                                     f"{cand.coin} ({self.candidate_label(cand)})"),
                         ))
@@ -1563,7 +1639,7 @@ class RotationPolicy:
                                             else "无合格替代 → 平仓")))
                         actions.append(Action(
                             "CLOSE", position_id=pos.id, coin=pos.coin,
-                            live_apr_pct=pos.last_apr_pct,
+                            live_apr_pct=pos.last_apr_pct, settle_post_bypass=True,
                             reason=f"{flip_why}，连续 {seen} 轮 → 直接平仓，寻找下一个盈利机会（{tail}）",
                         ))
                 else:
@@ -1571,6 +1647,23 @@ class RotationPolicy:
                         "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
                         reason=f"{flip_why}，待确认 {seen}/{confirm}",
                     ))
+                continue
+
+            # 1b) 基差超额止盈：浮盈扣平仓成本后 ≥ 预期 24h 资费收益 × 倍数 → 无视结算直接锁利
+            held_s = now - pos.entry_ts
+            tp_net = self.basis_take_profit_usd(pos, now=now)
+            if tp_net is not None and held_s >= self.min_hold_min * 60.0:
+                expected_f = max(0.0, self.position_funding_window_usd(
+                    pos, self.horizon_h, now=now))
+                closing.add(pos.id)
+                actions.append(Action(
+                    "CLOSE", position_id=pos.id, coin=pos.coin,
+                    live_apr_pct=pos.last_apr_pct, bypass_exit_guard=True,
+                    reason=(f"基差超额止盈：当前基差浮盈净额 ${tp_net:+.2f}（已扣平仓成本 "
+                            f"${self.old_exit_cost_usd(pos):.2f}）≥ 预期{self.horizon_h:g}h资费 "
+                            f"${expected_f:.2f}×{float(getattr(settings, 'BASIS_TAKE_PROFIT_MULT', 1.5)):g} "
+                            f"→ 无视结算窗口直接平仓锁定利润"),
+                ))
                 continue
 
             # 1a) 资费衰减但仍为正收益（gap > 0）：先吃完一次资费再与市场比较，不提前退出
@@ -1587,7 +1680,7 @@ class RotationPolicy:
                     continue
                 decay_ready_why = decay_why   # 已吃完一次资费：进入下方共同窗口比较
 
-            # 1b) 旧行为回退（FUNDING_DECAY_WAIT_SETTLEMENT=false）：衰减按 exit_confirm_cycles 退出
+            # 1c) 旧行为回退（FUNDING_DECAY_WAIT_SETTLEMENT=false）：衰减按 exit_confirm_cycles 退出
             elif decay_why is not None:
                 exit_why = self.funding_exit_reason(pos)
                 if exit_why is not None:
@@ -1627,7 +1720,7 @@ class RotationPolicy:
 
             cmp_prefix = f"{decay_ready_why}，已吃完一次资费；" if decay_ready_why else ""
 
-            # 1b) 基差风险告警期：禁止轮换/新开仓，继续持有原仓等待恢复（正常 CLOSE 仍可走上面的失效/紧急通道）
+            # 1d) 基差风险告警期：禁止轮换/新开仓，继续持有原仓等待恢复（正常 CLOSE 仍可走上面的失效/紧急通道）
             if basis_warn:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
@@ -1643,7 +1736,6 @@ class RotationPolicy:
                             f"（多腿 {pos.last_settlement_long_ts:g} / 空腿 {pos.last_settlement_short_ts:g}）"),
                 ))
                 continue
-            held_s = now - pos.entry_ts
             if held_s < self.min_hold_min * 60.0:
                 actions.append(Action(
                     "HOLD", position_id=pos.id, coin=pos.coin, live_apr_pct=pos.last_apr_pct,
@@ -1676,8 +1768,9 @@ class RotationPolicy:
                 switch_window_usd=(round(switch_usd, 6) if math.isfinite(switch_usd) else None),
                 hold_basis_usd=round(self.position_basis_usd(pos, now=now), 6),
                 switch_basis_usd=round(self.candidate_basis_usd(best, pos.notional_usd, now=now), 6),
-                hold_funding_usd=round(cur_hourly * self.horizon_h, 6),
-                hold_exit_cost_usd=round(float(pos.notional_usd or 0.0) * self.exit_cost_pct(pos) / 100.0, 6),
+                hold_funding_usd=round(self.position_funding_window_usd(
+                    pos, self.horizon_h, now=now), 6),
+                hold_exit_cost_usd=round(self.old_exit_cost_usd(pos), 6),
                 basis_meta=self.basis_action_meta(pos, now=now, opp=best),
                 **cf_fields,
                 **self._adv_fields(adv, pos.notional_usd, min_adv),

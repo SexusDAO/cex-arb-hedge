@@ -13,7 +13,8 @@ from config.console import ensure_utf8_stdout
 from core.policy import (RotationPolicy, funding_both_legs_settled, funding_carry_gone,
                          funding_decay_only, funding_flip_loss)
 from core.state import Position, StateStore
-from test_engine import (BASE_T, Clock, build_engine, expect, is_flat, make_opp, make_quote)
+from test_engine import (BASE_T, Clock, build_engine, expect, is_flat, make_opp, make_quote,
+                         settings_override)
 
 
 def _pos(**kw) -> Position:
@@ -350,6 +351,9 @@ def scenario_flip_respects_exit_guard(results: list[bool]) -> None:
         pos.next_funding_short_ts = ns
         pos.funding_interval_long_h = 8.0
         pos.funding_interval_short_h = 8.0
+        # 两腿已结算（settle_post_bypass 已生效）时，结算前 60s 保护仍必须拦截
+        pos.last_settlement_long_ts = pos.entry_ts
+        pos.last_settlement_short_ts = pos.entry_ts
         src.opps = []
         src.quotes = {"A": [make_quote("A", [("binance", -1.0, 1.0, 1.0, 8.0, nl),
                                             ("bybit", -1.0, 1.0, 1.0, 8.0, ns)])]}
@@ -437,6 +441,107 @@ def scenario_state_compat(results: list[bool]) -> None:
            p2.funding_flip_streak == 0 and p2.coin == "A")
 
 
+# ====================================================================== J
+def scenario_flip_ignores_post_settle_guard(results: list[bool]) -> None:
+    print("\n资费规则 J：资费翻转为亏损且两腿已结算 → 结算后 180s 稳定窗不再延迟离场")
+    for enabled in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = Clock()
+            eng, src, clients, store, logs = build_engine(tmp, clock)
+            _open_a(eng, src, clock)
+            pos = store.positions[0]
+            t0 = float(pos.next_funding_long_ts)
+            clock.t = t0 + 30.0          # 刚结算 30s，处于结算后 180s 稳定窗
+            nl2 = t0 + 8 * 3600.0
+            src.opps = []
+            src.quotes = {"A": [make_quote("A", [
+                ("binance", -1.0, 1.0, 1.0, 8.0, nl2),
+                ("bybit", -1.0, 1.0, 1.0, 8.0, nl2),
+            ])]}
+            with settings_override(FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD=enabled):
+                out = eng.run_once()
+            act = out["actions"][0]
+            if enabled:
+                expect(results, "翻转为负 + 两腿已结算 + 结算后 30s → 当轮直接 CLOSE，不被 180s 保护窗拖延",
+                       act.type == "CLOSE" and "资费翻转为亏损" in act.reason
+                       and len(out["reports"]) == 1 and len(store.positions) == 0
+                       and is_flat(clients) and len(store.trades) == 1
+                       and not any("离场保护" in l for l in logs),
+                       f"act={act.type} reports={len(out['reports'])} pos={len(store.positions)} "
+                       f"logs={[l for l in logs if '离场' in l]}")
+            else:
+                expect(results, "关闭 FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD → 恢复旧行为，结算后保护窗仍延后",
+                       act.type == "CLOSE" and "资费翻转为亏损" in act.reason
+                       and out["reports"] == [] and len(store.positions) == 1
+                       and len(store.trades) == 0
+                       and any("离场保护" in l and "普通/轮换离场延后" in l for l in logs),
+                       f"act={act.type} reports={len(out['reports'])} pos={len(store.positions)} "
+                       f"logs={[l for l in logs if '离场' in l]}")
+
+
+# ====================================================================== K
+def scenario_flip_rotate_unexecutable_closes_old(results: list[bool]) -> None:
+    print("\n资费规则 K：翻转找到候选但全部不可执行（入场保护）→ 直接平旧仓，不保留负 carry")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        _open_a(eng, src, clock)
+        clock.advance(60)
+        nb = BASE_T + 7 * 3600.0          # 8h 周期距结算约 7h：不在最后 1h 入场窗口
+        b = make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.05,
+                     long_next_ts=nb, short_next_ts=nb)
+        src.opps = [b]
+        src.quotes = {
+            "A": _flip_quotes(-1.0, -1.0)["A"],
+            "B": [make_quote("B", [("gate", -2.0, 2.0, 1.0, 8.0, nb),
+                                   ("bybit", 1.0, 2.0, 1.0, 8.0, nb)])],
+        }
+        out = eng.run_once()
+        act = out["actions"][0]
+        expect(results, "策略给出 ROTATE B（资费翻转 + 更高收益候选）",
+               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "B"
+               and "资费翻转为亏损" in act.reason,
+               f"act={act.type} reason={act.reason[:80]}")
+        expect(results, "新候选 B 被入场保护拦截 → 直接平旧仓 A，不开 B、不保留负 carry",
+               len(out["reports"]) == 1 and len(store.positions) == 0
+               and is_flat(clients) and len(store.trades) == 1
+               and store.trades[0].get("coin") == "A"
+               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
+               and any("新候选不可执行" in l and "直接平仓" in l for l in logs),
+               f"reports={len(out['reports'])} pos={[p.coin for p in store.positions]} "
+               f"trades={len(store.trades)} logs={[l for l in logs if '轮换取消' in l or '平仓 A' in l][:2]}")
+
+
+# ====================================================================== L
+def scenario_basis_take_profit_bypasses_guard(results: list[bool]) -> None:
+    print("\n资费规则 L：基差超额止盈 → 无视结算前 60s 保护直接平仓锁利")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = Clock()
+        eng, src, clients, store, logs = build_engine(tmp, clock)
+        _open_a(eng, src, clock)
+        pos = store.positions[0]
+        t0 = float(pos.next_funding_long_ts)
+        clock.t = t0 - 30.0               # 结算前 30s：普通离场会被保护拦截
+        src.opps = []
+        # 多腿大涨 6%，基差浮盈约 +$15，远超 24h 预期资费 $7.5 × 1.5 = $11.25
+        src.quotes = {"A": [make_quote("A", [
+            ("binance", -1.0, 1.06, 1.0, 8.0, t0),
+            ("bybit", 0.0, 1.00, 1.0, 8.0, t0),
+        ])]}
+        out = eng.run_once()
+        act = out["actions"][0]
+        expect(results, "策略识别基差浮盈扣平仓成本后 ≥ 预期 24h 资费 × 1.5 → CLOSE 并标记绕过保护",
+               act.type == "CLOSE" and "基差超额止盈" in act.reason
+               and act.bypass_exit_guard is True,
+               f"act={act.type} reason={act.reason}")
+        expect(results, "引擎跳过结算前保护直接平仓锁利：仓位清零、成交 1 笔、日志明确",
+               len(out["reports"]) == 1 and len(store.positions) == 0
+               and is_flat(clients) and len(store.trades) == 1
+               and any("离场保护跳过" in l and "基差超额止盈" in l for l in logs),
+               f"reports={len(out['reports'])} pos={len(store.positions)} "
+               f"logs={[l for l in logs if '离场保护' in l or '基差超额止盈' in l][:3]}")
+
+
 def main() -> int:
     ensure_utf8_stdout()
     results: list[bool] = []
@@ -444,7 +549,9 @@ def main() -> int:
                scenario_decay_after_settlement, scenario_flip_exit,
                scenario_flip_never_rotates_when_blocked, scenario_flip_respects_exit_guard,
                scenario_legacy_decay_fallback, scenario_price_position_unchanged,
-               scenario_state_compat):
+               scenario_state_compat, scenario_flip_ignores_post_settle_guard,
+               scenario_flip_rotate_unexecutable_closes_old,
+               scenario_basis_take_profit_bypasses_guard):
         fn(results)
     print(f"\n{'=' * 88}\n资费规则自检结果：{sum(results)}/{len(results)} 通过")
     return 0 if all(results) else 1

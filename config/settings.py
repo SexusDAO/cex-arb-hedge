@@ -169,6 +169,12 @@ ROTATE_HORIZON_H = _f("ROTATE_HORIZON_H", 24.0)     # 轮换按多少小时摊�
 ROTATE_COST_MULT = _f("ROTATE_COST_MULT", 1.5)      # 旧轮换安全倍数（现改为净时薪/价差对比，保留兼容）
 ROTATE_MIN_ADVANTAGE_USD = _f("ROTATE_MIN_ADVANTAGE_USD", 0.10)   # 轮换相对继续持有的最小未来窗口增量净收益（USD）
 ROTATE_MIN_ADVANTAGE_PCT = _f("ROTATE_MIN_ADVANTAGE_PCT", 0.10)   # 同上，按名义仓位百分比（取两者较大值）
+# 资费仓基差超额止盈：当前基差浮盈扣平仓成本后 ≥ max(最小金额, 预期 ROTATE_HORIZON_H 资费 × 倍数) → 直接 CLOSE 锁利
+BASIS_TAKE_PROFIT_ENABLED = _b("BASIS_TAKE_PROFIT_ENABLED", True)
+BASIS_TAKE_PROFIT_MULT = _f("BASIS_TAKE_PROFIT_MULT", 1.5)
+BASIS_TAKE_PROFIT_MIN_USD = _f("BASIS_TAKE_PROFIT_MIN_USD", 0.30)
+# 资费翻转为亏损(gap≤0)且两腿均已结算：忽略结算后 EXIT_SETTLE_POST_S 保护窗（结算前保护仍保留）；False=完全沿用旧窗口
+FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD = _b("FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD", True)
 MIN_HOLD_MIN = _f("MIN_HOLD_MIN", 15.0)             # 最短持有分钟数（期内只响应优势消失）
 COOLDOWN_MIN = _f("COOLDOWN_MIN", 30.0)             # 平仓后同币冷却分钟数
 OPEN_FAIL_COOLDOWN_MIN = _f("OPEN_FAIL_COOLDOWN_MIN", 5.0)  # 开仓失败后同币冷却分钟数

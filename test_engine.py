@@ -953,8 +953,10 @@ def scenario_rotate_fallback_candidate(results: list[bool]) -> None:
         eng.run_once()
         clock.advance(20 * 60)
 
-        # B 净时薪最高但走 gate（余额不足）；C 次优且高于当前 A，走 binance/bybit 可开
-        clients["gate"].balance = 10.0
+        # 单仓同配优先：C 与旧仓同为 binance/bybit（净时薪次优）优先；B(gate/bybit) 为备选。
+        # 让首选 C 在 binance 设杠杆失败，验证仍会自动改选备选 B 执行。
+        clients["gate"].balance = 10_000.0
+        clients["binance"].set_leverage = lambda sym, lev: False
         opp_b = make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=0.0)
         opp_c = make_opp("C", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=0.0)
         src.opps = [opp_b, opp_c]
@@ -967,52 +969,54 @@ def scenario_rotate_fallback_candidate(results: list[bool]) -> None:
         act = out["actions"][0]
         new_pos = store.positions[0] if store.positions else None
         trade_a = store.trades[0] if store.trades else {}
-        expect(results, "策略返回首选 B + 备选 C（均高于当前时薪）",
-               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "B"
-               and [c.coin for c in act.fallback_candidates] == ["C"]
+        expect(results, "单仓同配优先：策略返回首选 C(binance/bybit) + 备选 B(gate/bybit)",
+               act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "C"
+               and [(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates]
+               == [("B", "gate", "bybit")]
                and act.current_hourly_usd is not None and abs(act.current_hourly_usd - 0.3125) < 1e-6,
                f"cand={act.candidate.coin if act.candidate else None} "
-               f"fallback={[c.coin for c in act.fallback_candidates]} cur={act.current_hourly_usd}")
-        expect(results, "首选 B 预检失败 → 冷却 B，同轮自动改选 C：平 A 开 C",
-               new_pos is not None and new_pos.coin == "C"
-               and new_pos.long_exchange == "binance" and new_pos.short_exchange == "bybit"
+               f"fallback={[(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates]} "
+               f"cur={act.current_hourly_usd}")
+        expect(results, "首选 C 预检失败 → 冷却 C，同轮自动改选备选 B：平 A 开 B",
+               new_pos is not None and new_pos.coin == "B"
+               and new_pos.long_exchange == "gate" and new_pos.short_exchange == "bybit"
                and abs(clients["binance"].position_qty("AUSDT")) < 1e-9
                and abs(clients["bybit"].position_qty("AUSDT")) < 1e-9
                and abs(clients["binance"].position_qty("CUSDT")
                        + clients["bybit"].position_qty("CUSDT")) < 1e-9
-               and clients["binance"].position_qty("CUSDT") > 0
-               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
-               and store.candidate_in_cooldown("B", "gate", "bybit", clock.now())
-               and not store.in_cooldown("B", clock.now())
+               and clients["gate"].position_qty("B_USDT") > 0
+               and store.candidate_in_cooldown("C", "binance", "bybit", clock.now())
+               and not store.in_cooldown("C", clock.now())
                and len(store.trades) == 1 and trade_a.get("coin") == "A"
-               and any("轮换备选" in l and "改选 C" in l for l in logs),
-               f"new={new_pos.coin if new_pos else None} trades={len(store.trades)} "
-               f"cooldownB={store.candidate_in_cooldown('B', 'gate', 'bybit', clock.now())}")
+               and any("轮换备选" in l and "改选 B(gate/bybit)" in l for l in logs),
+               f"new={(new_pos.coin, new_pos.long_exchange, new_pos.short_exchange) if new_pos else None} "
+               f"trades={len(store.trades)} "
+               f"cooldownC={store.candidate_in_cooldown('C', 'binance', 'bybit', clock.now())}")
 
-        # C 当前净时薪=2.0%/8h→$0.625/h；D 最高但 gate 不可开；E 扣成本后时薪低于 C → 不作为备选
+        # 当前 B gate/bybit gap 3%/8h；D 最高但 gate 不可开；E 扣成本后时薪低于 B → 不作为备选
         clock.advance(20 * 60)
-        clients["gate"].balance = 10.0
+        clients["gate"].set_leverage = lambda sym, lev: False
         opp_d = make_opp("D", "gate", -4.0, "bybit", 2.0, price=2.0, price_gap=0.0)
         opp_e = make_opp("E", "binance", -1.0, "bybit", 1.0, price=1.0, price_gap=0.0)
         src.opps = [opp_d, opp_e]
         src.quotes = {
-            "C": [make_quote("C", [("binance", -1.5, 1.0), ("bybit", 0.5, 1.0)])],
+            "B": [make_quote("B", [("gate", -2.0, 2.0), ("bybit", 1.0, 2.0)])],
             "D": [make_quote("D", [("gate", -4.0, 2.0), ("bybit", 2.0, 2.0)])],
             "E": [make_quote("E", [("binance", -1.0, 1.0), ("bybit", 1.0, 1.0)])],
         }
         calls0 = total_calls(clients)
         out = eng.run_once()
         act = out["actions"][0]
-        expect(results, "首选 D 不可开且无严格更优备选 → 取消轮换，保留 C 不发单",
+        expect(results, "首选 D 不可开且无严格更优备选 → 取消轮换，保留 B 不发单",
                act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "D"
                and act.fallback_candidates == []
-               and store.positions and store.positions[0].coin == "C"
-               and abs(clients["binance"].position_qty("CUSDT")) > 0
+               and store.positions and store.positions[0].coin == "B"
+               and abs(clients["gate"].position_qty("B_USDT")) > 0
                and abs(clients["binance"].position_qty("EUSDT")) < 1e-9
                and total_calls(clients) == calls0 and len(store.trades) == 1
                and store.candidate_in_cooldown("D", "gate", "bybit", clock.now())
                and not store.in_cooldown("D", clock.now())
-               and any("轮换取消" in l and "保留原仓 C" in l for l in logs),
+               and any("轮换取消" in l and "保留原仓 B" in l for l in logs),
                f"cand={act.candidate.coin if act.candidate else None} "
                f"fallback={[c.coin for c in act.fallback_candidates]} "
                f"pos={store.positions[0].coin if store.positions else None} "
@@ -1029,7 +1033,8 @@ def scenario_rotate_fallback_same_coin_other_pair(results: list[bool]) -> None:
         eng.run_once()
         clock.advance(20 * 60)
 
-        clients["gate"].balance = 10.0
+        clients["gate"].balance = 10_000.0
+        clients["binance"].set_leverage = lambda sym, lev: False
         opp_b_gate = make_opp("B", "gate", -2.0, "bybit", 0.5, price=1.0, price_gap=-0.1)
         opp_b_binance = make_opp("B", "binance", -1.5, "bybit", 0.5, price=1.0, price_gap=-0.1)
         src.opps = [opp_b_gate, opp_b_binance]
@@ -1041,24 +1046,22 @@ def scenario_rotate_fallback_same_coin_other_pair(results: list[bool]) -> None:
         out = eng.run_once()
         act = out["actions"][0]
         new_pos = store.positions[0] if store.positions else None
-        expect(results, "策略返回首选 B(gate/bybit) + 同币备选 B(binance/bybit)",
+        expect(results, "同配优先：策略返回首选 B(binance/bybit) + 同币备选 B(gate/bybit)",
                act.type == "ROTATE" and act.candidate is not None
-               and act.candidate.long.exchange == "gate"
+               and act.candidate.long.exchange == "binance"
                and [(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates]
-               == [("B", "binance", "bybit")],
+               == [("B", "gate", "bybit")],
                f"cand={act.candidate.long.exchange if act.candidate else None} "
                f"fallback={[(c.coin, c.long.exchange, c.short.exchange) for c in act.fallback_candidates]}")
-        expect(results, "首选 gate 余额不足后改选同币 binance/bybit：平 A 开 B(binance/bybit)",
+        expect(results, "首选 binance 预检失败后改选同币 B(gate/bybit)：平 A 开 B(gate/bybit)",
                new_pos is not None and new_pos.coin == "B"
-               and new_pos.long_exchange == "binance" and new_pos.short_exchange == "bybit"
+               and new_pos.long_exchange == "gate" and new_pos.short_exchange == "bybit"
                and abs(clients["binance"].position_qty("AUSDT")) < 1e-9
                and abs(clients["bybit"].position_qty("AUSDT")) < 1e-9
-               and abs(clients["gate"].position_qty("B_USDT")) < 1e-9
-               and clients["binance"].position_qty("BUSDT") > 0
-               and abs(clients["binance"].position_qty("BUSDT")
-                       + clients["bybit"].position_qty("BUSDT")) < 1e-9
+               and clients["gate"].position_qty("B_USDT") > 0
+               and abs(clients["binance"].position_qty("BUSDT")) < 1e-9
                and len(store.trades) == 1 and store.trades[0].get("coin") == "A"
-               and any("轮换备选" in l and "改选 B(binance/bybit)" in l for l in logs),
+               and any("轮换备选" in l and "改选 B(gate/bybit)" in l for l in logs),
                f"new={((new_pos.coin, new_pos.long_exchange, new_pos.short_exchange) if new_pos else None)} "
                f"trades={len(store.trades)} logs={[l for l in logs if '轮换备选' in l][:1]}")
 
@@ -1541,22 +1544,23 @@ def scenario_funding_hard_exit_and_rotate_window(results: list[bool]) -> None:
                out["actions"][0].type == "OPEN" and len(store.positions) == 1,
                f"action={out['actions'][0].type}")
         clock.advance(60)
-        b1 = make_opp("B", "gate", -1.0, "bybit", 0.09, price=2.0, price_gap=0.0)
+        b1 = make_opp("B", "gate", -1.0, "bybit", 0.13, price=2.0, price_gap=0.0)
         src.opps = [b1]
         src.quotes = {
             "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
-            "B": [make_quote("B", [("gate", -1.0, 2.0), ("bybit", 0.09, 2.0)])],
+            "B": [make_quote("B", [("gate", -1.0, 2.0), ("bybit", 0.13, 2.0)])],
         }
         calls0 = total_calls(clients)
         out = eng.run_once()
         act = out["actions"][0]
         # 继续持有：未来资金费 − 未来退出成本（历史开仓成本/浮盈为沉没项，不计入）
         exit_cost_a = trade_cost_pct("binance", "bybit", settings.TAKER_FEE_BPS, 2.0)
-        hold_usd = 0.01 * notional / 8.0 * 24.0 - notional * exit_cost_a / 100.0
-        switch_usd = (1.09 * 3.0 - 0.34) / 100.0 * notional
+        old_exit_a = notional * exit_cost_a / 100.0
+        hold_usd = 0.01 * notional / 8.0 * 24.0 - old_exit_a
+        switch_usd = (1.13 * 3.0 - 0.34) / 100.0 * notional - old_exit_a
         adv_usd = switch_usd - hold_usd
         min_adv = max(0.10, 0.001 * notional)
-        expect(results, "B 仅优 $0.19 < 最小优势 $0.25：HOLD，不因时薪略高就换仓",
+        expect(results, "B 仅优 $0.125 < 最小优势 $0.25：HOLD，不因时薪略高就换仓",
                act.type == "HOLD" and "低于最小优势" in act.reason
                and act.hold_window_h == 24.0
                and act.hold_window_usd is not None and abs(act.hold_window_usd - hold_usd) < 1e-6
@@ -1575,7 +1579,7 @@ def scenario_funding_hard_exit_and_rotate_window(results: list[bool]) -> None:
         }
         out = eng.run_once()
         act = out["actions"][0]
-        switch2 = (1.2 * 3.0 - 0.34) / 100.0 * notional
+        switch2 = (1.2 * 3.0 - 0.34) / 100.0 * notional - old_exit_a
         adv2 = switch2 - hold_usd
         expect(results, "B gap 升到 1.2%：共同窗口增量 $0.65 ≥ $0.25 → ROTATE A→B",
                act.type == "ROTATE" and act.candidate is not None and act.candidate.coin == "B"

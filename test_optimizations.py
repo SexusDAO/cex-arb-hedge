@@ -2895,9 +2895,11 @@ def scenario_cashflow_score(results: list[bool]) -> None:
         pos = make_position("HOLDX", "binance", "bybit", qty_long=250.0, notional_usd=250.0)
         sw1 = pol.switch_window_usd(pos, fast, horizon_h=1.0, now=now)
         sw24 = pol.switch_window_usd(pos, fast, horizon_h=24.0, now=now)
-        expect(results, "轮换估值：最后窗口按真实结算表（1h=9.275、24h=29.275），不再用线性外推",
-               abs(sw1 - 9.275) < 1e-9 and abs(sw24 - 29.275) < 1e-9,
-               f"sw1={sw1} sw24={sw24}")
+        old_exit = pol.old_exit_cost_usd(pos)
+        expect(results, "轮换估值：最后窗口按真实结算表（1h=9.275、24h=29.275）并同口径扣旧仓退出成本",
+               abs(sw1 - (9.275 - old_exit)) < 1e-9
+               and abs(sw24 - (29.275 - old_exit)) < 1e-9,
+               f"sw1={sw1} sw24={sw24} old_exit={old_exit}")
         expect(results, "effective_horizon_h：最后窗口资费候选按有效持有期 0.5h；普通候选仍 24h",
                abs(pol.effective_horizon_h(fast, now=now) - 0.5) < 1e-9
                and abs(pol.effective_horizon_h(slow, now=now) - 24.0) < 1e-9,

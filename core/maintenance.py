@@ -32,8 +32,12 @@ def _settlement_window_guard(
     *,
     pre_s: float | None = None,
     post_s: float | None = None,
+    ignore_post: bool = False,
 ) -> tuple[bool, str, float]:
-    """任一腿处于资费结算波动窗口时返回 (True, 原因, 可再评估时间)。"""
+    """任一腿处于资费结算波动窗口时返回 (True, 原因, 可再评估时间)。
+
+    ignore_post=True 时只忽略“刚完成结算后的稳定窗口”，结算前 pre_s 保护仍然生效。
+    """
     pre = settings.EXIT_SETTLE_PRE_S if pre_s is None else float(pre_s)
     post = settings.EXIT_SETTLE_POST_S if post_s is None else float(post_s)
     if pre < 0:
@@ -60,6 +64,8 @@ def _settlement_window_guard(
             until = upcoming + post
             active.append((f"临近{label}结算（{upcoming - now:.0f}s 后），结算后需等待 {post / 60.0:g} 分钟", until))
         elif recent <= now < recent + post:
+            if ignore_post:
+                continue
             until = recent + post
             active.append((f"{label} 刚完成结算（{now - recent:.0f}s 前），结算后稳定窗口内", until))
 
@@ -76,6 +82,7 @@ def settlement_guard_until(
     *,
     pre_s: float | None = None,
     post_s: float | None = None,
+    ignore_post: bool = False,
 ) -> tuple[bool, str, float]:
     """普通平仓是否处于资费结算波动窗口；返回 (是否延后, 原因, 可再评估时间)。
 
@@ -87,7 +94,7 @@ def settlement_guard_until(
     return _settlement_window_guard([
         (f"多腿 {pos.long_exchange}", pos.next_funding_long_ts, pos.funding_interval_long_h),
         (f"空腿 {pos.short_exchange}", pos.next_funding_short_ts, pos.funding_interval_short_h),
-    ], now, pre_s=pre_s, post_s=post_s)
+    ], now, pre_s=pre_s, post_s=post_s, ignore_post=ignore_post)
 
 
 def entry_settlement_guard(

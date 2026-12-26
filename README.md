@@ -341,10 +341,11 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 
 | 情况 | 动作 | 条件 |
 |---|---|---|
-| 资费仓翻转为亏损 | **CLOSE / ROTATE** | 实时 `gap_8h ≤ 0`（多腿付费/空腿收款倒挂，直接资费亏损）连续 `FUNDING_FLIP_EXIT_CONFIRM_CYCLES`（默认 1=当轮直接执行）后立刻处理：有合格资费候选且允许开新仓 → ROTATE 换盈利机会；无合格替代/基差告警/风险暂停/单日上限 → 直接 CLOSE 寻找下一个盈利机会；`gap` 回升为正收益时翻转计数清零；仍受结算窗口/TTF 执行保护 |
+| 资费仓翻转为亏损 | **CLOSE / ROTATE** | 实时 `gap_8h ≤ 0`（多腿付费/空腿收款倒挂，直接资费亏损）连续 `FUNDING_FLIP_EXIT_CONFIRM_CYCLES`（默认 1=当轮直接执行）后立刻处理：有合格资费候选且允许开新仓 → ROTATE 换盈利机会；无合格替代/基差告警/风险暂停/单日上限 → 直接 CLOSE 寻找下一个盈利机会；两腿均已完成结算后可忽略结算后 `EXIT_SETTLE_POST_S` 稳定窗（`FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD=true`，结算前 `EXIT_SETTLE_PRE_S` 仍保护）；若资费翻转触发 ROTATE 但所有新候选均不可执行，直接平掉旧仓而不是继续持有负 carry；`gap` 回升为正收益时翻转计数清零 |
+| 基差超额止盈 | **CLOSE** | 仅资费仓，且 `BASIS_TAKE_PROFIT_ENABLED=true`、持有满 `MIN_HOLD_MIN`：当前基差浮盈净额（已扣旧仓平仓成本）`≥ max(BASIS_TAKE_PROFIT_MIN_USD, 预期 ROTATE_HORIZON_H 资费 × BASIS_TAKE_PROFIT_MULT)` 时直接 CLOSE 锁利，可绕过结算窗口与 TTF 保护 |
 | 资费衰减但仍盈利 | **HOLD / CLOSE / ROTATE** | `gap_8h > 0` 但 `live_APR < EXIT_MIN_APR` 或未来 `ROTATE_HORIZON_H` 扣平仓成本净收益 `≤ 0`：默认（`FUNDING_DECAY_WAIT_SETTLEMENT=true`）先持有，**吃完一次资费**（两腿均完成开仓后各自首次结算）再与市场候选按共同窗口增量比较，更优才换、否则继续持有；设为 `false` 回退旧行为（连续 `EXIT_CONFIRM_CYCLES` 轮确认退出） |
 | 资费仓原优势消失确认 | **CLOSE / ROTATE** | 未启用衰减等待结算时（`FUNDING_DECAY_WAIT_SETTLEMENT=false`）：`gap_8h ≤ 0`、`live_APR < EXIT_MIN_APR` 或未来窗口净收益 `≤ 0` 连续 `EXIT_CONFIRM_CYCLES` 轮确认后退出；有合格候选直接换，否则平仓 |
-| 资费仓更优机会 | **ROTATE** | 两腿都完成结算 + 满 `MIN_HOLD_MIN` 后，候选池与当前仓在同一未来窗口 `ROTATE_HORIZON_H` 比较「共同窗口增量 USD」（`rotate_advantage_usd`）并降序选最优；增量需 `≥ max(ROTATE_MIN_ADVANTAGE_USD, ROTATE_MIN_ADVANTAGE_PCT%×名义)` 才换；旧仓平仓成本在两分支抵消，沉没开仓成本不重复扣。年化只用于展示，不用于已有持仓的换仓排序 |
+| 资费仓更优机会 | **ROTATE** | 两腿都完成结算 + 满 `MIN_HOLD_MIN` 后，候选池与当前仓在同一未来窗口 `ROTATE_HORIZON_H` 比较「共同窗口增量 USD」（`rotate_advantage_usd`）并降序选最优；未来资费按真实 `next_ts`/周期结算时间表统计（缺时间戳时退化线性）；hold/switch 两分支均扣旧仓退出成本（比较差额中抵消，避免切换显得更便宜）；增量需 `≥ max(ROTATE_MIN_ADVANTAGE_USD, ROTATE_MIN_ADVANTAGE_PCT%×名义)` 才换；单仓模式下达标候选优先当前仓的交易所配对（可复用平旧保证金），跨所候选仍保留为备选；年化只用于展示，不用于已有持仓的换仓排序 |
 | 价差仓资费消失 | **HOLD / CLOSE / ROTATE** | 正资费入场仓：`funding_carry_gone`（`gap_8h ≤ 0`、或低于 `PRICE_EXIT_MIN_APR`、或未来窗口扣平仓成本净收益 `≤ 0`）连续 `PRICE_EXIT_CONFIRM_CYCLES` 轮确认后退出；入场即负资费仓：两腿资费比入场再恶化超过 `PRICE_NEG_CARRY_WORSEN_EXIT_PCT`（默认 1%/8h）并连续确认才退出；有合格资费候选则换 |
 | 价差仓价差收窄 | **HOLD / ROTATE** | `剩余价差收敛面值 × PRICE_SPREAD_HAIRCUT + 下一笔资费触发` **严格小于**市场最优资费套利的共同窗口净收益 USD（候选与备选同样按 `rotate_advantage_usd` 降序、且增量需超过上述最小优势）时，平价差仓转做套利；否则继续持有 |
 | 基差风险告警期间 | **HOLD / 仅允许平仓** | 浮亏 `≤ -HEDGE_BASIS_WARN_PCT` 或滑动窗口内不利扩大速度 `> HEDGE_BASIS_EXPANSION_VELOCITY_PCT_MIN` → WARN 并禁新开/轮换；正常 CLOSE 与紧急强平不受限，窗口回落后自动恢复（`basis_warn_until` 归零） |
@@ -365,7 +366,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
   `scheduled_funding_income_usd` 统计共同窗口内实际落袋的完整结算。未满足条件（缺 `next_ts`/窗口外/未覆盖摩擦）严格退化旧
   `annualized_net_pct` 排序，旧字段 `expected_net_pct`/`net_horizon_pct`/`annualized_net_pct` 数值保持不变；`FUNDING_CASHFLOW_RANK_ENABLED=false` 可整体关闭。**已有持仓的轮换**（资费仓正常轮换/硬退出、价差仓收敛后换套利）统一按同一未来窗口 `ROTATE_HORIZON_H` 的**共同窗口增量 USD** `rotate_advantage_usd = 切换候选窗口净收益 − 继续持有窗口净收益` 降序选首选与备选，年化仅展示；增量须超过最小优势才换。`PRICE_REQUIRE_POSITIVE_FUNDING=false`（默认）下负资费不直接拒绝，仅在净收益/年化不占优时自然落选；设为 `true` 才恢复旧正资费硬门槛。
 - **价差估值**：价差收敛按 `PRICE_SPREAD_HAIRCUT`（默认 0.5，0~1 可调，1=按面值）保守折算，入场排序、持有和切换比较使用同一口径；收敛后仍按「剩余价差×折算 + 下一笔资费」对比市场最优资费套利净期望 USD。
-- **轮换备选**：首选候选在执行前预检（接口/盘口/深度/余额/杠杆/入场结算窗口）不可执行时，按与首选同一口径（共同窗口增量 USD 降序）自动尝试后续候选；备选也必须超过同一最小优势（资费仓：共同窗口增量 USD 达标；价差仓：净期望 USD 超过继续持有价值且达最小优势）。全部不可行则保留原仓、绝不先平旧仓；**预检失败仅冷却该候选组合 5 分钟（不冻结同币）**，同币其他交易所组合仍可作备选；真实执行失败（NO_FILL/NAKED/UNCERTAIN 等）仍按币种冷却。
+- **轮换备选**：首选候选在执行前预检（接口/盘口/深度/余额/杠杆/入场结算窗口）不可执行时，按与首选同一口径（共同窗口增量 USD 降序）自动尝试后续候选；备选也必须超过同一最小优势（资费仓：共同窗口增量 USD 达标；价差仓：净期望 USD 超过继续持有价值且达最小优势）。全部不可行则保留原仓、绝不先平旧仓（唯一例外：资费翻转触发的 ROTATE 若所有新候选不可执行，直接平掉旧仓避免继续负 carry）；**预检失败仅冷却该候选组合 5 分钟（不冻结同币）**，同币其他交易所组合仍可作备选；真实执行失败（NO_FILL/NAKED/UNCERTAIN 等）仍按币种冷却。
 - **成本与基差分开核算**：
   - **交易成本** `entry_cost_pct` = 两腿 taker + 滑点（`roundtrip_cost_pct` = 开+平 4 笔 taker/滑点）；基差（入场跨腿价差）**不计入交易成本**，不作为开仓即亏损或已实现成本扣减。
   - **资费仓净期望** `net_horizon_pct` = 资费收益 − 往返交易成本，基差按「不变」情景记 0。负价差资费机会（如 BTW/DIA）不再因负基差被扣成本或被保本价差下限拦住，只按资费净期望/年化参与比较；信号价差漂移、盘口深度、余额、执行器相对让价容忍等风控仍保留。
@@ -453,7 +454,7 @@ Gate `/futures/usdt/fee`、Bitget `/mix/account/trade-fee`、OKX `/account/trade
 - 只检查**实际收款腿**的即将结算时间；两腿都是收益腿时取较晚的结算时间，延后到 `结算时间 + EXIT_SETTLE_POST_S`
   再评估；过期时间戳按该腿结算周期（1/4/8h）滚动到下一次结算再判断
 - 延后时日志记录 `离场保护：...普通/轮换离场延后至 HH:MM:SS 再评估（紧急风控/分级减仓不受限）`
-- **紧急风控、分级减仓、强平/ADL 处理不受 TTF 窗口限制**，始终优先执行；TTF 只影响普通 `CLOSE` / `ROTATE`
+- **紧急风控、分级减仓、强平/ADL 处理不受 TTF 窗口限制**，始终优先执行；TTF 只影响普通 `CLOSE` / `ROTATE`；基差超额止盈触发时明确绕过 TTF/结算窗口直接锁利
 
 ### 真实资金费流水校准（Income History，结算点事件驱动）
 - 估算 `funding_est_usd` 只是费率差×时间预估；当监测到**下一笔结算时间前进**（刚跨过 00:00/04:00/08:00 等结算点）
@@ -531,6 +532,9 @@ EXIT_CONFIRM_CYCLES=2      # 连续 N 轮才确认
 ROTATE_HORIZON_H=24        # 共同未来窗口（小时）：成本摊销/时薪/轮换增量收益比较
 ROTATE_MIN_ADVANTAGE_USD=0.10   # 轮换最小增量净收益（USD）
 ROTATE_MIN_ADVANTAGE_PCT=0.10   # 轮换最小增量净收益（%×名义，取较大值）
+BASIS_TAKE_PROFIT_ENABLED=true  # 基差超额止盈（仅资费仓，扣平仓成本后达门槛直接平仓锁利）
+BASIS_TAKE_PROFIT_MULT=1.5      # 止盈门槛倍数：预期 ROTATE_HORIZON_H 资费 × 倍数
+BASIS_TAKE_PROFIT_MIN_USD=0.30  # 止盈门槛下限（USD，净额）
 MIN_HOLD_MIN=15            # 最短持有分钟
 COOLDOWN_MIN=30            # 平仓后同币冷却分钟
 OPEN_FAIL_COOLDOWN_MIN=5   # 开仓失败冷却分钟
@@ -599,6 +603,7 @@ PRICE_CONV_SANITY_RATIO=0.5    # 或按信号价差比例容差
 MONITOR_STALE_WARN_CYCLES=3
 MONITOR_STALE_PAUSE_CYCLES=12  # 连续取不到完整持仓/标记价 → 自动暂停决策，恢复自动继续
 FUNDING_FLIP_EXIT_CONFIRM_CYCLES=1  # 资费翻转为亏损(gap≤0)连续 N 轮确认后直接平仓/轮换（默认 1=当轮）
+FUNDING_FLIP_IGNORE_POST_SETTLE_GUARD=true  # 资费翻转且两腿已结算后忽略结算后稳定窗（结算前仍保护）
 FUNDING_DECAY_WAIT_SETTLEMENT=true  # 资费衰减但仍为正：true=先吃完一次资费再比较；false=旧行为
 MAINTAIN_AFTER_ITERATIONS=true      # --iterations 用完后仍有持仓自动进入维护模式（禁止新开空仓，直到清零/停机）
 HEARTBEAT_STALE_S=60                # 心跳过期阈值（秒）；启动/--status 据此告警有持仓但未维护

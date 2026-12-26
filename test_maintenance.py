@@ -328,6 +328,14 @@ def scenario_settlement_guard(results: list[bool]) -> None:
     expect(results, "两腿结算窗口重叠时取最晚的安全时间",
            deferred and abs(until - (BASE_T + 30 + 180)) < 1e-6, f"until={until - BASE_T} {why}")
 
+    # 资费翻转为亏损：两腿已结算后可忽略结算后稳定窗，但结算前保护仍保留
+    deferred, why, _ = settlement_guard_until(pos, BASE_T + 120, ignore_post=True)
+    expect(results, "ignore_post=True：结算后 120s 稳定窗不再延迟（急离场）",
+           not deferred, f"deferred={deferred} {why}")
+    deferred, why, until = settlement_guard_until(pos, BASE_T - 30, ignore_post=True)
+    expect(results, "ignore_post=True：结算前 30s 保护仍然生效",
+           deferred and abs(until - (BASE_T + 180)) < 1e-6, f"deferred={deferred} {why}")
+
     # 候选开仓：使用同一结算窗口，临近结算 / 刚结算后都不开新仓
     cand = make_opp("A", "binance", -1.0, "bybit", 0.0, price=1.0, price_gap=-0.1)
     cand.long.next_funding_ts = BASE_T
@@ -873,20 +881,20 @@ def scenario_funding_final_hour_guard(results: list[bool]) -> None:
         clock = Clock()
         eng, src, clients, store, logs = build_engine(tmp, clock)
         _open_a(eng, src, clock)
-        clock.advance(60)
+        clock.advance(16 * 60)      # 过最短持有期，原仓保持正 carry（非翻转）
         nb = BASE_T + 7 * 3600.0
         b = make_opp("B", "gate", -2.0, "bybit", 1.0, price=2.0, price_gap=-0.05,
                      long_next_ts=nb, short_next_ts=nb)
         src.opps = [b]
         src.quotes = {
-            "A": [make_quote("A", [("binance", -0.5, 1.0), ("bybit", -1.0, 1.0)])],
+            "A": [make_quote("A", [("binance", -1.0, 1.0), ("bybit", 0.0, 1.0)])],
             "B": [make_quote("B", [("gate", -2.0, 2.0, 1.0, 8.0, nb),
                                    ("bybit", 1.0, 2.0, 1.0, 8.0, nb)])],
         }
         calls0 = total_calls(clients)
         out = eng.run_once()
         act = out["actions"][0]
-        expect(results, "轮换候选 8h 距结算 7h：暂缓轮换、原仓 A 保留、不平仓不下单",
+        expect(results, "轮换候选 8h 距结算超过 1h：暂缓轮换、原仓 A 保留、不平仓不下单",
                act.type == "ROTATE" and len(out["reports"]) == 0
                and len(store.positions) == 1 and store.positions[0].coin == "A"
                and len(store.trades) == 0 and total_calls(clients) == calls0
