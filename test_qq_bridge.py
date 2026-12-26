@@ -23,7 +23,8 @@ from core.alerts import AlertManager
 from core.ledger import AuditLedger
 from core.policy import RotationPolicy
 from core.qq_notify import (QQNotifier, boundary_key, build_close_message, build_fail_message,
-                            build_open_message, clean_text, format_report, report_window)
+                            build_open_message, clean_text, format_report, report_window,
+                            should_push_alert)
 from core.funding import TRANSFER_CREATED
 from core.state import StateStore
 from engine import ArbEngine
@@ -187,6 +188,37 @@ def scenario_format() -> None:
     expect("clean_text：超长截断",
            len(clean_text("测" * 50, 20)) <= 30 and "截断" in clean_text("测" * 50, 20))
 
+    # 排版：分段（分隔线+空行）且平仓消息持有时间按小时显示
+    c_long = build_close_message({
+        "coin": "ZIL", "mode": "price", "position_id": "p-9", "long_exchange": "binance",
+        "short_exchange": "bybit", "entry_price_long": 0.01, "exit_price_long": 0.0101,
+        "entry_price_short": 0.0102, "exit_price_short": 0.0101, "entry_price_gap_pct": -0.5,
+        "exit_price_gap_pct": 0.0, "price_pnl_usd": 0.02, "funding_est_usd": 0.01, "fee_usd": 0.04,
+        "entry_fee_usd": 0.02, "exit_fee_usd": 0.02, "final_net_usd": -0.0187,
+        "final_net_pct_on_notional": -0.02, "held_min": 370.0, "reason": "紧急风控：强平缓冲不足",
+        "actual_slippage_usd": 0.01, "wear_usd": 0.05, "capital": cap, "tz_offset_h": TZ,
+    })
+    expect("平仓消息排版：分隔线分段、亏损/小时显示、关键字段各占一行",
+           "────────────" in c_long and "\n\n" in c_long and "（亏）" in c_long
+           and "持有 6.2 小时" in c_long and "构成" in c_long and "磨损" in c_long
+           and "价格：" in c_long and "价差：" in c_long and "平仓原因" in c_long,
+           c_long)
+    expect("开仓/失败消息排版：分隔线分段",
+           "────────────" in m and "────────────" in f and "\n\n" in m and "\n\n" in f, m + "\n----\n" + f)
+
+    # QQ 静默规则：内部过程告警不转发 QQ，结果类与需人工处理的风险保留
+    silent = ["stale-maintenance", "maintain-mode", "emergency-ZIL", "delever-ZIL-1",
+              "restore-done-ZIL", "data-stale-pause", "data-stale-recovered",
+              "engine-error-run-once", "engine-error-guard-once"]
+    keep = ["", "stop-with-positions", "external-position-tampered", "startup-reconcile-failed",
+            "engine-fatal", "guard-halt-ZIL", "open-uncertain-ZIL", "open-naked-ZIL",
+            "close-naked-ZIL", "delever-partial-uncertain-ZIL-1", "delever-partial-naked-ZIL-1",
+            "restore-uncertain-ZIL", "restore-naked-ZIL", "transfer-ambiguous-t1",
+            "transfer-FAILED-t1", "funding-spike-A-spike"]
+    expect("QQ 静默规则：内部过程告警静默、关键风险告警保留",
+           all(not should_push_alert(k) for k in silent) and all(should_push_alert(k) for k in keep),
+           f"silent_ok={[k for k in silent if should_push_alert(k)]} keep_ok={[k for k in keep if not should_push_alert(k)]}")
+
 
 # ====================================================================== B 引擎钩子
 def scenario_engine_open_close() -> None:
@@ -263,7 +295,7 @@ def scenario_engine_open_close() -> None:
             tm = fails[0]["text"]
             expect("开仓失败消息：含原因 NO_FILL/币种/单腿成交金额/处置（继续扫描）/冷却/引擎状态",
                    "开仓失败" in tm and "NO_FILL" in tm and "A" in tm and "binance" in tm and "bybit" in tm
-                   and "成交情况" in tm and "扫描下一个机会" in tm and "冷却" in tm and "引擎状态" in tm
+                   and "成交：" in tm and "扫描下一个机会" in tm and "冷却" in tm and "状态 NORMAL" in tm
                    and fails[0]["level"] == "WARN", tm)
 
     # ---- 预检拒绝：只记审计，不推 QQ
@@ -283,6 +315,48 @@ def scenario_engine_open_close() -> None:
 
 
 # ====================================================================== C 8h 战报
+def scenario_alert_silence() -> None:
+    print("\nB2. 引擎告警 QQ 静默：内部过程只留日志/webhook，关键风险照常推 QQ")
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = te.Clock()
+        eng, src, clients, store, logs, ntf, root = build_qq_engine(tmp, clock)
+        recorded: list[tuple[str, str]] = []
+
+        class _RecAlerts:
+            def notify(self, text, *, key="", level="WARN", force=False):
+                recorded.append((key, text))
+                return True
+
+        eng.alerts = _RecAlerts()
+        before = len(outbox_msgs(root, "alert"))
+        for key, text in [
+            ("emergency-ZIL", "紧急风控触发 ZIL，立即双腿市价平仓"),
+            ("delever-ZIL-1", "分级减仓触发 ZIL"),
+            ("restore-done-ZIL", "分级减仓恢复完成 ZIL"),
+            ("data-stale-pause", "仓位数据连续 12 轮拉取失败"),
+            ("data-stale-recovered", "仓位数据暂停已解除"),
+            ("stale-maintenance", "启动检查：账本仍有 1 个持仓"),
+            ("maintain-mode", "进入常驻维护模式"),
+            ("engine-error-run-once", "引擎执行异常（已隔离继续维护）"),
+        ]:
+            eng._notify(text, key=key, level="CRITICAL", force=True)
+        after_silent = len(outbox_msgs(root, "alert"))
+        n_rec_silent = len(recorded)
+        eng._notify("仓位巡检异常 ZIL，引擎停机", key="guard-halt-ZIL", level="CRITICAL")
+        eng._notify("引擎主循环异常退出：RuntimeError: boom", key="engine-fatal", level="CRITICAL", force=True)
+        after_keep = len(outbox_msgs(root, "alert"))
+        msgs = outbox_msgs(root, "alert")
+        expect("内部过程告警（紧急风控/分级减仓/数据抖动/启动检查/维护/异常隔离）只走 webhook/日志，不写 QQ outbox",
+               after_silent == before and n_rec_silent == 8
+               and any(k == "emergency-ZIL" for k, _ in recorded),
+               f"before={before} after_silent={after_silent} recorded={n_rec_silent}")
+        expect("关键风险告警（巡检异常停机/引擎 fatal）仍正常写 QQ outbox",
+               after_keep == after_silent + 2
+               and any("guard-halt-ZIL" == m.get("dedup_key") for m in msgs)
+               and any("engine-fatal" == m.get("dedup_key") for m in msgs),
+               f"after_keep={after_keep} keys={[m.get('dedup_key') for m in msgs]}")
+
+
 def scenario_report() -> None:
     print("\nC. 8h 战报：资费/价差分账、已实现+浮动分开、资金费流水、失败复盘、窗口逻辑")
     # ---- 直接测 _qq_build_report + _qq_maybe_report
@@ -974,6 +1048,7 @@ def main() -> int:
     print("=" * 88)
     scenario_format()
     scenario_engine_open_close()
+    scenario_alert_silence()
     scenario_report()
     scenario_commands_and_pause()
     scenario_bridge()

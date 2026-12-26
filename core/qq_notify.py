@@ -21,6 +21,29 @@ from pathlib import Path
 from typing import Any
 
 MODE_TXT = {"funding": "资费套利", "price": "价差套利"}
+
+# QQ 群只播报「结果」与「需人工处理的异常」；下列告警 key 属于内部过程，
+# 只走日志/webhook 通道，不再转发到 QQ（避免分级减仓/紧急风控/数据抖动刷屏）。
+QQ_ALERT_SILENT_KEYS = {
+    "stale-maintenance", "maintain-mode",
+}
+QQ_ALERT_SILENT_PREFIXES = (
+    "emergency-", "restore-done-", "data-stale-", "engine-error-",
+)
+QQ_ALERT_KEEP_PREFIXES = ("delever-partial-",)
+
+
+def should_push_alert(key: str) -> bool:
+    k = str(key or "")
+    if not k:
+        return True
+    if k in QQ_ALERT_SILENT_KEYS:
+        return False
+    if k.startswith(QQ_ALERT_KEEP_PREFIXES):
+        return True
+    if k.startswith("delever-"):
+        return False
+    return not k.startswith(QQ_ALERT_SILENT_PREFIXES)
 STATE_CN = {
     "HEDGED": "双腿成交", "RECOVERED": "单腿后已补齐", "NO_FILL": "两腿均未成交",
     "FAILED": "执行失败", "REJECTED": "预检未通过", "UNCERTAIN": "下单结果不明",
@@ -313,8 +336,16 @@ def _capital_lines(capital: dict | None, digits: int = 2) -> list[str]:
         parts.append(f"{ex} {float(info.get('equity') or 0.0):.{digits}f}")
     if parts:
         lines.append("剩余本金（两所合计 " + f"{float(capital.get('total') or 0.0):.{digits}f} USDT）："
-                     + " | ".join(parts))
+                     + " ｜ ".join(parts))
     return lines
+
+
+def _held_text(held_min: Any) -> str:
+    try:
+        m = float(held_min or 0.0)
+    except (TypeError, ValueError):
+        m = 0.0
+    return f"{m / 60.0:.1f} 小时" if m >= 60.0 else f"{m:.0f} 分钟"
 
 
 def build_open_message(p: dict) -> str:
@@ -322,23 +353,27 @@ def build_open_message(p: dict) -> str:
     mode = MODE_TXT.get(str(p.get("mode") or "funding"), str(p.get("mode") or ""))
     lines = [
         f"✅ 双腿开仓成功｜{p.get('coin')}（{mode}）",
-        f"交易所：多 {p.get('long_exchange')} / 空 {p.get('short_exchange')}",
-        f"名义：每腿 ${float(p.get('notional_usd') or 0.0):.2f}（数量 多 {float(p.get('qty_long_base') or 0.0):g} / "
+        "────────────",
+        f"💼 多 {p.get('long_exchange')} ↔ 空 {p.get('short_exchange')}",
+        f"　每腿 ${float(p.get('notional_usd') or 0.0):.2f}（多 {float(p.get('qty_long_base') or 0.0):g} / "
         f"空 {float(p.get('qty_short_base') or 0.0):g} 币，{p.get('leverage', '—')}x）",
-        f"成交价：多 {p.get('entry_price_long')} / 空 {p.get('entry_price_short')}，"
-        f"入场价差 {fmt_pct(p.get('entry_price_gap_pct'), 3)}",
-        f"资金费：多腿 {fmt_pct(p.get('long_rate_8h_pct'), 4)}/8h，空腿 {fmt_pct(p.get('short_rate_8h_pct'), 4)}/8h"
-        f" → 组合 {fmt_pct(p.get('funding_gap_8h_pct'), 4)}/8h（APR {float(p.get('entry_apr_pct') or 0.0):,.0f}%）",
-        f"下次结算：多 {fmt_ts(p.get('long_next_ts'), tz)} / 空 {fmt_ts(p.get('short_next_ts'), tz)}；"
-        f"每小时资费估 ${float(p.get('funding_hourly_usd') or 0.0):+.4f}",
-        f"预期收益：持有期净期望 {fmt_pct(p.get('expected_net_pct'), 3)}，年化 {fmt_pct(p.get('expected_annualized_pct'), 0)}",
-        f"已实现磨损（开仓即亏）：手续费 ${float(p.get('entry_fee_usd') or 0.0):.4f} + 滑点 "
-        f"${float(p.get('entry_slippage_usd') or 0.0):.4f} = ${float(p.get('entry_cost_usd') or 0.0):.4f}"
-        f"（{float(p.get('entry_cost_pct') or 0.0):.3f}% 名义）",
+        f"　成交：多 {p.get('entry_price_long')} ｜ 空 {p.get('entry_price_short')}"
+        f" ｜ 价差 {fmt_pct(p.get('entry_price_gap_pct'), 3)}",
+        "",
+        f"📊 资金费：多腿 {fmt_pct(p.get('long_rate_8h_pct'), 4)}/8h ｜ 空腿 {fmt_pct(p.get('short_rate_8h_pct'), 4)}/8h",
+        f"　组合 {fmt_pct(p.get('funding_gap_8h_pct'), 4)}/8h（APR {float(p.get('entry_apr_pct') or 0.0):,.0f}%）"
+        f" ｜ 每小时约 ${float(p.get('funding_hourly_usd') or 0.0):+.4f}",
+        f"　下次结算：多 {fmt_ts(p.get('long_next_ts'), tz)} ｜ 空 {fmt_ts(p.get('short_next_ts'), tz)}",
+        "",
+        f"🎯 预期：持有期净期望 {fmt_pct(p.get('expected_net_pct'), 3)} ｜ 年化 {fmt_pct(p.get('expected_annualized_pct'), 0)}",
+        f"　开仓磨损：${float(p.get('entry_cost_usd') or 0.0):.4f}（手续费 ${float(p.get('entry_fee_usd') or 0.0):.4f}"
+        f" + 滑点 ${float(p.get('entry_slippage_usd') or 0.0):.4f}，{float(p.get('entry_cost_pct') or 0.0):.3f}% 名义）",
     ]
-    lines += _capital_lines(p.get("capital"))
-    lines.append(f"持仓ID {p.get('position_id', '—')}｜{fmt_ts(p.get('opened_at'), tz, with_date=False)} 开仓，"
-                 f"引擎状态 {p.get('state', '—')}")
+    cap_lines = _capital_lines(p.get("capital"))
+    if cap_lines:
+        lines += [""] + cap_lines
+    lines.append(f"🆔 {p.get('position_id', '—')} ｜ {fmt_ts(p.get('opened_at'), tz, with_date=False)} 开仓"
+                 f" ｜ 状态 {p.get('state', '—')}")
     return "\n".join(lines)
 
 
@@ -350,24 +385,28 @@ def build_close_message(p: dict) -> str:
     if wear is None:
         wear = (float(p.get("entry_fee_usd") or 0.0) + float(p.get("exit_fee_usd") or 0.0)
                 + float(p.get("actual_slippage_usd") or 0.0))
+    wear_parts = [f"开仓费 {float(p.get('entry_fee_usd') or 0.0):.4f}",
+                  f"平仓费 {float(p.get('exit_fee_usd') or 0.0):.4f}"]
+    if p.get("actual_slippage_usd") is not None:
+        wear_parts.append(f"滑点 {float(p['actual_slippage_usd']):.4f}")
     lines = [
         f"🏁 双腿平仓成功｜{p.get('coin')}（{mode}）{_sign_word(total)}",
-        f"交易所：多 {p.get('long_exchange')} / 空 {p.get('short_exchange')}",
-        f"平仓价：多 {p.get('entry_price_long')}→{p.get('exit_price_long')} / "
-        f"空 {p.get('entry_price_short')}→{p.get('exit_price_short')}；"
-        f"价差 {fmt_pct(p.get('entry_price_gap_pct'), 3)}→{fmt_pct(p.get('exit_price_gap_pct'), 3)}",
-        f"已实现净盈亏：{fmt_usd(total)} USDT（持有 {float(p.get('held_min') or 0.0):.1f} 分钟，"
-        f"{fmt_pct(p.get('final_net_pct_on_notional'), 3)} 名义）",
-        f"  构成：价差/基差 ${float(p.get('price_pnl_usd') or 0.0):+.4f} + 资金费 "
-        f"${float(p.get('funding_est_usd') or 0.0):+.4f} − 手续费 ${float(p.get('fee_usd') or 0.0):.4f}",
-        f"已实现磨损：开仓费 ${float(p.get('entry_fee_usd') or 0.0):.4f} + 平仓费 "
-        f"${float(p.get('exit_fee_usd') or 0.0):.4f}"
-        + (f" + 实际滑点 ${float(p['actual_slippage_usd']):.4f}"
-           if p.get("actual_slippage_usd") is not None else "")
-        + f" = ${float(wear or 0.0):.4f}",
+        "────────────",
+        f"💰 已实现净盈亏：{fmt_usd(total)} USDT（{fmt_pct(p.get('final_net_pct_on_notional'), 3)} 名义，"
+        f"持有 {_held_text(p.get('held_min'))}）",
+        f"　构成：价差/基差 ${float(p.get('price_pnl_usd') or 0.0):+.4f} ｜ 资金费 "
+        f"${float(p.get('funding_est_usd') or 0.0):+.4f} ｜ 手续费 −${float(p.get('fee_usd') or 0.0):.4f}",
+        f"　磨损：${float(wear or 0.0):.4f}（" + " ｜ ".join(wear_parts) + "）",
+        "",
+        f"📈 多 {p.get('long_exchange')} ↔ 空 {p.get('short_exchange')}",
+        f"　价格：多 {p.get('entry_price_long')} → {p.get('exit_price_long')} ｜ "
+        f"空 {p.get('entry_price_short')} → {p.get('exit_price_short')}",
+        f"　价差：{fmt_pct(p.get('entry_price_gap_pct'), 3)} → {fmt_pct(p.get('exit_price_gap_pct'), 3)}",
     ]
-    lines += _capital_lines(p.get("capital"))
-    lines.append(f"平仓原因：{p.get('reason', '—')}｜持仓ID {p.get('position_id', '—')}")
+    cap_lines = _capital_lines(p.get("capital"))
+    if cap_lines:
+        lines += [""] + cap_lines
+    lines.append(f"📌 平仓原因：{str(p.get('reason') or '—')[:300]} ｜ 🆔 {p.get('position_id', '—')}")
     return "\n".join(lines)
 
 
@@ -386,18 +425,21 @@ def build_fail_message(p: dict) -> str:
         kind = state_cn
     lines = [
         f"❌ {p.get('title', '开仓失败')}｜{p.get('coin')}（{mode}）",
-        f"交易所：多 {p.get('long_exchange')} / 空 {p.get('short_exchange')}；判定：{kind}"
+        "────────────",
+        f"多 {p.get('long_exchange')} ↔ 空 {p.get('short_exchange')} ｜ 判定：{kind}"
         + (f"（{state}）" if state and state not in kind and state != state_cn else ""),
-        f"成交情况：多腿 ${filled_l:.2f} / 空腿 ${filled_s:.2f}（目标每腿 ${float(p.get('notional_usd') or 0.0):.2f}）",
-        f"原因：{str(p.get('detail') or '—')[:300]}",
+        f"成交：多腿 ${filled_l:.2f} / 空腿 ${filled_s:.2f}（目标每腿 ${float(p.get('notional_usd') or 0.0):.2f}）",
+        "",
+        f"📌 原因：{str(p.get('detail') or '—')[:300]}",
     ]
     if p.get("action"):
-        lines.append(f"处置：{p['action']}")
+        lines.append(f"🛠 处置：{p['action']}")
     if p.get("cooldown_min"):
-        lines.append(f"冷却：{float(p['cooldown_min']):g} 分钟后按最新盘口重新评估（自动继续寻找下一个机会）")
+        lines.append(f"⏳ 冷却：{float(p['cooldown_min']):g} 分钟后按最新盘口重新评估（自动继续寻找下一个机会）")
+    tail = [f"时间 {fmt_ts(p.get('ts'), tz)}", f"状态 {p.get('engine_state', '—')}"]
     if p.get("position_id"):
-        lines.append(f"持仓ID {p['position_id']}")
-    lines.append(f"时间：{fmt_ts(p.get('ts'), tz)}；引擎状态 {p.get('engine_state', '—')}")
+        tail.insert(0, f"🆔 {p['position_id']}")
+    lines.append(" ｜ ".join(tail))
     return "\n".join(lines)
 
 

@@ -52,7 +52,7 @@ from core.maintenance import (HedgeCheck, HedgeMonitor, LEVEL_EMERGENCY, LEVEL_H
                               settlement_guard_until)
 from core.qq_notify import (MODE_TXT, QQNotifier, build_close_message, build_fail_message,
                             build_open_message, count_boundaries_between, fmt_ts, format_report,
-                            report_window)
+                            report_window, should_push_alert)
 from core.policy import (Action, RotationPolicy, basis_pnl_usd, basis_scenarios_usd,
                          funding_carry_gone, funding_forward_net_pct, funding_hourly_usd,
                          horizon_yield_pct, leg_spread_pct, next_funding_income_usd,
@@ -258,8 +258,8 @@ class ArbEngine:
             ok = bool(self.alerts.notify(text, key=key, level=level, force=force))
         except Exception:  # noqa: BLE001
             ok = False
-        # QQ 独立于 webhook 通道：未配置 webhook 时也照常转发（去重由 QQNotifier 按 dedup_key 判定）
-        if self.qq is not None:
+        # QQ 独立于 webhook 通道：仅结果类/需人工处理的告警转发 QQ，内部过程告警只留日志/webhook
+        if self.qq is not None and should_push_alert(key):
             self._qq_push(text, kind="alert", level=level, delay_s=0.0, dedup_key=key, force=force)
         return ok
 
@@ -2773,18 +2773,7 @@ class ArbEngine:
                     self.alerts.notify(text, key=alert_key, level="WARN")
                 except Exception:  # noqa: BLE001
                     pass
-            if self.qq is not None:
-                texts = [text for _k, text in notify_items]
-                if len(texts) == 1:
-                    digest = texts[0]
-                else:
-                    shown = texts[:10]
-                    lines = [f"资金费异常汇总（{len(texts)} 项，仅记录/告警，不改变排序与开仓规则）"]
-                    lines.extend(f"· {t}" for t in shown)
-                    if len(texts) > len(shown):
-                        lines.append(f"…另有 {len(texts) - len(shown)} 项已记录日志/审计")
-                    digest = "\n".join(lines)
-                self._qq_push(digest, kind="alert", level="WARN", dedup_key="")
+            self._log(f"  资金费异常 {len(notify_items)} 项已记录告警/审计（QQ 静默）")
 
     def _safe_expected(self, o: Opportunity) -> float | None:
         try:
