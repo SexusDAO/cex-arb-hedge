@@ -41,6 +41,8 @@ from signals.spread_history import (ConvergenceEstimate, SpreadHistoryProvider,
                                     analyze_spread_series)
 
 BASE_T = 1_800_000_000.0   # 假时钟起点（未来时间，保证 age_s 恒为 0）
+# 旧用例验证余额不足时的 REJECTED/冷却/备选回退行为；开仓前自动补足与本金一致性见 test_rebalance.py
+settings.REBALANCE_ENABLED = False
 
 
 @contextmanager
