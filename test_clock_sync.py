@@ -241,10 +241,11 @@ def scenario_proxy_fallback(results: list[bool]) -> None:
                                      min_sources=2, max_skew_s=2.0)
     by_name = {s.source: s for s in res.samples}
     gate_calls = [px for n, px in calls if n == "gate"]
-    expect(results, "代理成功的源标记 via_proxy=True；Gate 代理失败后回退直连成功",
+    expect(results, "代理成功的源标记 via_proxy=True；Gate 代理两次失败后回退直连成功",
            res.ok and by_name["binance"].via_proxy and by_name["binance"].ok
            and by_name["gate"].ok and not by_name["gate"].via_proxy
-           and len(gate_calls) == 2 and gate_calls[0] == proxies and gate_calls[1] is None
+           and len(gate_calls) == 3 and gate_calls[0] == proxies
+           and gate_calls[1] == proxies and gate_calls[2] is None
            and all(s.inlier for s in res.samples),
            f"gate={by_name['gate']} calls={len(gate_calls)} reason={res.reason}")
 
@@ -260,11 +261,102 @@ def scenario_proxy_fallback(results: list[bool]) -> None:
     res2 = clock_sync.measure_offsets(transport=tr2, proxies=proxies, direct_fallback=False,
                                       min_sources=2, max_skew_s=2.0)
     g2 = next(s for s in res2.samples if s.source == "gate")
-    expect(results, "关闭直连回退：Gate 只尝试代理并失败；其它 4 源仍可达成共识",
+    expect(results, "关闭直连回退：Gate 代理重试后仍失败；其它 4 源仍可达成共识",
            res2.ok and not g2.ok and "SSL EOF" in g2.error
-           and len([1 for n, _ in calls2 if n == "gate"]) == 1
+           and len([1 for n, _ in calls2 if n == "gate"]) == 2
            and len([1 for n, px in calls2 if n != "gate" and px == proxies]) == 4,
            f"ok={res2.ok} gate={g2.error} attempts={len(calls2)}")
+
+
+def scenario_slow_proxy_robustness(results: list[bool]) -> None:
+    print("\n场景 4b：慢代理排队/高 RTT 污染防护（同源重测取最低 RTT + 高延迟源剔除）")
+    clock_sync.restore_for_tests()
+    orig_fast = clock_sync._FAST_RTT_MS
+    orig_filter_min = clock_sync._RTT_FILTER_MIN_MS
+    orig_max = clock_sync._MAX_USABLE_RTT_MS
+    try:
+        clock_sync._FAST_RTT_MS = 40.0
+        fast_offsets = {"okx": -0.015, "bitget": -0.016, "gate": -0.014}
+        calls: dict[str, int] = {}
+
+        def tr_cold(url: str, timeout: float, px: dict | None):
+            name = _source_of(url)
+            calls[name] = calls.get(name, 0) + 1
+            if name == "binance":
+                if calls[name] == 1:
+                    time.sleep(0.065)
+                    return _payload(name, clock_sync.real_time() + 1.189)
+                time.sleep(0.001)
+                return _payload(name, clock_sync.real_time() - 0.015)
+            return _payload(name, clock_sync.real_time() + fast_offsets[name])
+
+        res = clock_sync.measure_offsets(transport=tr_cold, min_sources=2, max_skew_s=2.0)
+        b = next(s for s in res.samples if s.source == "binance")
+        expect(results, "冷连接首个样本 RTT 高且偏移 +1.189s：自动同源重测并取热连接低 RTT 样本（-0.015s）",
+               res.ok and b.ok and calls.get("binance") == 2 and b.rtt_ms < 40.0
+               and abs(b.offset_s - (-0.015)) < 0.03
+               and res.consensus_offset_s is not None
+               and abs(res.consensus_offset_s - (-0.015)) < 0.03,
+               f"ok={res.ok} calls={calls.get('binance')} binance={b.offset_s:+.4f}s/{b.rtt_ms:.1f}ms "
+               f"consensus={res.consensus_offset_s}")
+
+        clock_sync._FAST_RTT_MS = 10.0
+        clock_sync._RTT_FILTER_MIN_MS = 40.0
+        clock_sync._MAX_USABLE_RTT_MS = 1000.0
+        slow_calls: dict[str, int] = {}
+
+        def tr_slow(url: str, timeout: float, px: dict | None):
+            name = _source_of(url)
+            slow_calls[name] = slow_calls.get(name, 0) + 1
+            if name == "binance":
+                time.sleep(0.065)
+                return _payload(name, clock_sync.real_time() + 1.5)
+            return _payload(name, clock_sync.real_time() - 0.015)
+
+        res2 = clock_sync.measure_offsets(transport=tr_slow, min_sources=2, max_skew_s=2.0)
+        b2 = next(s for s in res2.samples if s.source == "binance")
+        expect(results, "单源持续高 RTT（排队 65ms，最快源≈0ms）被剔除，不参与共识",
+               res2.ok and not b2.ok and "RTT" in b2.error and slow_calls.get("binance") == 3
+               and res2.consensus_offset_s is not None
+               and abs(res2.consensus_offset_s - (-0.015)) < 0.03,
+               f"ok={res2.ok} binance_ok={b2.ok} calls={slow_calls.get('binance')} "
+               f"err={b2.error} consensus={res2.consensus_offset_s}")
+
+        clock_sync._RTT_FILTER_MIN_MS = 10.0
+        clock_sync._MAX_USABLE_RTT_MS = 50.0
+
+        def tr_all_slow(url: str, timeout: float, px: dict | None):
+            name = _source_of(url)
+            time.sleep(0.065)
+            return _payload(name, clock_sync.real_time() + 2.0)
+
+        res3 = clock_sync.measure_offsets(transport=tr_all_slow, min_sources=2, max_skew_s=2.0)
+        expect(results, "所有源 RTT 均超过可用上限：失败且不应用（fail-safe 保留原时钟）",
+               not res3.ok and res3.consensus_offset_s is None and "少于最少" in res3.reason,
+               res3.reason)
+
+        clock_sync._RTT_FILTER_MIN_MS = 400.0
+        clock_sync._MAX_USABLE_RTT_MS = 1000.0
+        flaky_calls: dict[str, int] = {}
+
+        def tr_flaky(url: str, timeout: float, px: dict | None):
+            name = _source_of(url)
+            flaky_calls[name] = flaky_calls.get(name, 0) + 1
+            if name == "okx" and flaky_calls[name] == 1:
+                raise TimeoutError("cold proxy timeout")
+            return _payload(name, clock_sync.real_time() - 0.015)
+
+        res4 = clock_sync.measure_offsets(transport=tr_flaky, min_sources=2, max_skew_s=2.0)
+        o4 = next(s for s in res4.samples if s.source == "okx")
+        expect(results, "冷代理首次超时：同源重试一次后成功，不直接丢弃该源",
+               res4.ok and o4.ok and flaky_calls.get("okx") == 2
+               and abs(o4.offset_s - (-0.015)) < 0.03,
+               f"ok={res4.ok} okx_calls={flaky_calls.get('okx')} okx={o4.offset_s:+.4f}s")
+    finally:
+        clock_sync._FAST_RTT_MS = orig_fast
+        clock_sync._RTT_FILTER_MIN_MS = orig_filter_min
+        clock_sync._MAX_USABLE_RTT_MS = orig_max
+        clock_sync.restore_for_tests()
 
 
 def scenario_schedule(results: list[bool]) -> None:
@@ -355,7 +447,8 @@ def main() -> int:
     results: list[bool] = []
     try:
         for fn in (scenario_parse, scenario_consensus, scenario_fail_safe,
-                   scenario_proxy_fallback, scenario_schedule, scenario_okx_and_ledger):
+                   scenario_proxy_fallback, scenario_slow_proxy_robustness,
+                   scenario_schedule, scenario_okx_and_ledger):
             fn(results)
     finally:
         clock_sync.restore_for_tests()

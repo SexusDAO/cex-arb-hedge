@@ -6,7 +6,8 @@
   - 账本/状态/审计时间与交易所时间不一致。
 
 做法：
-  - 并发请求多家交易所公开时间接口，用「请求前后本机墙钟中点」估算单源偏移；
+  - 并发请求多家交易所公开时间接口，复用连接对同一源多次采样取最低 RTT 样本，
+    剔除 RTT 偏高/排队污染的源，避免把代理冷连接延迟误算成服务器时间偏移；
   - 取多源中位数共识，剔除离群源；可用源不足或分歧过大时 fail-safe 保留原时钟；
   - 仅 patch 当前进程的 time.time（engine、各客户端、质量门槛都会使用它），
     不调用系统 API 改时间，也不放宽任何行情质量门槛；
@@ -45,6 +46,16 @@ CLOCK_SOURCES: dict[str, str] = {
 }
 _MIN_VALID_TS = 1_577_836_800.0   # 2020-01-01
 _MAX_VALID_TS = 4_102_444_800.0   # 2100-01-01
+
+# 代理/跨境首次建连可能排队 1~4s，单次请求的墙钟中点会把排队时间误算成服务器偏移；
+# 同一连接上连续探测取最低 RTT 样本，并剔除 RTT 明显偏高的源。
+_PROBES_PER_ATTEMPT = 3
+_FAST_RTT_MS = 250.0
+_MAX_USABLE_RTT_MS = 700.0
+_RTT_FILTER_MIN_MS = 400.0
+_RTT_FILTER_RATIO = 4.0
+_TRANSPORT_LOCK = threading.Lock()
+_TRANSPORT_SESSION: Any = None
 
 
 def real_time() -> float:
@@ -183,11 +194,35 @@ class ClockSyncResult:
 def _default_transport(url: str, timeout: float, proxies: dict | None) -> Any:
     import requests
 
-    resp = requests.get(url, timeout=timeout, proxies=proxies,
-                        headers={"User-Agent": "cex-arb-hedge-clock-sync/1.0"})
+    global _TRANSPORT_SESSION
+    session = _TRANSPORT_SESSION
+    if session is None:
+        with _TRANSPORT_LOCK:
+            if _TRANSPORT_SESSION is None:
+                s = requests.Session()
+                s.trust_env = False
+                _TRANSPORT_SESSION = s
+            session = _TRANSPORT_SESSION
+    resp = session.get(url, timeout=timeout, proxies=proxies,
+                       headers={"User-Agent": "cex-arb-hedge-clock-sync/1.0"})
     if resp.status_code >= 400:
         raise RuntimeError(f"HTTP {resp.status_code}")
     return resp.json()
+
+
+def _probe_once(name: str, url: str, timeout: float, proxies: dict | None,
+                via_proxy: bool, transport: Callable[[str, float, dict | None], Any]) -> ClockSample:
+    t0 = time.monotonic()
+    w0 = real_time()
+    payload = transport(url, timeout, proxies)
+    w1 = real_time()
+    t1 = time.monotonic()
+    server_ts = parse_server_time(name, payload)
+    midpoint = (w0 + w1) / 2.0
+    return ClockSample(
+        source=name, ok=True, offset_s=server_ts - midpoint,
+        rtt_ms=(t1 - t0) * 1000.0, server_time=server_ts, via_proxy=via_proxy,
+    )
 
 
 def _probe_source(
@@ -210,21 +245,26 @@ def _probe_source(
 
     errors: list[str] = []
     for px, to, via_proxy in attempts:
-        try:
-            t0 = time.monotonic()
-            w0 = real_time()
-            payload = transport(url, to, px)
-            w1 = real_time()
-            t1 = time.monotonic()
-            server_ts = parse_server_time(name, payload)
-            midpoint = (w0 + w1) / 2.0
-            return ClockSample(
-                source=name, ok=True, offset_s=server_ts - midpoint,
-                rtt_ms=(t1 - t0) * 1000.0, server_time=server_ts, via_proxy=via_proxy,
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{type(exc).__name__}: {exc}")
-            continue
+        best: ClockSample | None = None
+        probe_error = ""
+        fails = 0
+        for _ in range(_PROBES_PER_ATTEMPT):
+            try:
+                sample = _probe_once(name, url, to, px, via_proxy, transport)
+            except Exception as exc:  # noqa: BLE001
+                probe_error = f"{type(exc).__name__}: {exc}"
+                fails += 1
+                if best is None and fails >= 2:
+                    break
+                continue
+            if best is None or sample.rtt_ms < best.rtt_ms:
+                best = sample
+            if sample.rtt_ms <= _FAST_RTT_MS:
+                break
+        if best is not None:
+            return best
+        if probe_error:
+            errors.append(probe_error)
     return ClockSample(source=name, ok=False, error=" | ".join(errors)[:400])
 
 
@@ -269,6 +309,16 @@ def measure_offsets(
             s.ok = False
             s.error = f"偏移 {s.offset_s:+.3f}s 超过合理上限 {float(max_offset_s):g}s"
     usable = [s for s in samples if s.ok]
+    if usable:
+        min_rtt = min(s.rtt_ms for s in usable)
+        rtt_cap = min(_MAX_USABLE_RTT_MS,
+                      max(_RTT_FILTER_MIN_MS, min_rtt * _RTT_FILTER_RATIO))
+        for s in usable:
+            if s.rtt_ms > rtt_cap:
+                s.ok = False
+                s.error = (f"RTT {s.rtt_ms:.0f}ms 超过可用上限 {rtt_cap:.0f}ms"
+                           f"（最快源 {min_rtt:.0f}ms，排队/不对称延迟会污染偏移）")
+        usable = [s for s in samples if s.ok]
     if len(usable) < int(min_sources):
         result.reason = (f"可用时间源 {len(usable)}/{len(samples)} 少于最少 {int(min_sources)} 个，"
                          f"保留当前时钟 (offset={_OFFSET_S:+.3f}s)")
