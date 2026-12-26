@@ -30,6 +30,7 @@ class BybitClient(TradingClient):
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
         "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
+        "OPTIMISM": "OP.E", "OP": "OP.E",  # OP 是 USDT0；OP.E 才是与币安互通的原生/bridged USDT
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None, timeout: float = 5.0,
@@ -532,7 +533,7 @@ class BybitClient(TradingClient):
         return map_transfer_chain(network, self.NETWORK_CHAINS)
 
     def withdraw_network_available(self, network: str) -> bool | None:
-        # Bybit 的 Arbitrum 链是 USDT0（ARBI），与原生 USDT 不互通，未映射网络一律不支持回退
+        # Bybit 原生 USDT 只映射 OP.E（OP Mainnet bridged），USDT0 的 OP/ARBI 不映射；未映射网络一律不支持回退
         raw = str(network or "").strip().upper()
         return False if raw not in self.NETWORK_CHAINS else None
 

@@ -1,4 +1,4 @@
-"""Polygon 暂停提现 → Arbitrum 自动回退 自检（全离线，不联网）。
+"""Polygon 暂停提现 → Optimism 自动回退 自检（全离线，不联网）。
 
 覆盖：链映射别名、各客户端链状态查询、手续费按 (源所, 网络)、
 路由创建时回退/全暂停跳过、运行时提交前回退、明确拒绝后回退、普通拒绝不回退。
@@ -75,23 +75,28 @@ def _cfg(**kw):
 
 # ====================================================================== 链映射
 def scenario_chain_mapping(results: list[bool]) -> None:
-    print("\n1) Arbitrum 链映射别名")
+    print("\n1) Optimism 链映射别名（Arbitrum 已排除）")
     expected = {
-        OkxClient: "USDT-Arbitrum One",
-        GateClient: "ARBEVM",
-        BinanceClient: "ARBITRUM",
+        OkxClient: "USDT-Optimism",
+        GateClient: "OPETH",
+        BinanceClient: "OPTIMISM",
+        BybitClient: "OP.E",
+        BitgetClient: "optimism",
     }
     for cls, want in expected.items():
         c = cls.__new__(cls)
-        got = {a: c._chain(a) for a in ("ARBITRUM", "arbitrum", "ARB", "ARBEVM", "Arbitrum One")}
-        expect(results, f"{cls.name} ARBITRUM/ARB/ARBEVM → {want}",
+        got = {a: c._chain(a) for a in ("OPTIMISM", "optimism", "OP")}
+        expect(results, f"{cls.name} OPTIMISM/OP → {want}",
                all(v == want for v in got.values()), str(got))
-    # 未映射客户端不得把 ARBITRUM 误落到 USDT0 或未知链
-    for cls in (BybitClient, BitgetClient):
+    expect(results, "Bybit 原生 USDT 使用 OP.E（不用 USDT0 的 OP）",
+           BybitClient.NETWORK_CHAINS.get("OPTIMISM") == "OP.E", str(BybitClient.NETWORK_CHAINS))
+    for cls in (OkxClient, GateClient, BinanceClient, BybitClient, BitgetClient):
         c = cls.__new__(cls)
-        expect(results, f"{cls.name} 不映射 ARBITRUM 且标记不可用",
-               "ARBITRUM" not in c.NETWORK_CHAINS and c.withdraw_network_available("ARBITRUM") is False
-               and c.withdraw_network_available("POLYGON") is None,
+        blocked = True
+        if cls is not OkxClient:
+            blocked = c.withdraw_network_available("ARBITRUM") is False
+        expect(results, f"{cls.name} 已排除 ARBITRUM（不映射且不可回退）",
+               "ARBITRUM" not in c.NETWORK_CHAINS and blocked,
                f"{getattr(c, 'NETWORK_CHAINS', {})}")
 
 
@@ -104,16 +109,16 @@ def scenario_okx_status(results: list[bool]) -> None:
         if path == "/api/v5/asset/currencies":
             return _FakeResp({"code": "0", "msg": "", "data": [
                 {"chain": "USDT-Polygon", "ccy": "USDT", "canWd": False, "fee": "0"},
-                {"chain": "USDT-Arbitrum One", "ccy": "USDT", "canWd": True, "fee": "0.0022"},
+                {"chain": "USDT-Optimism", "ccy": "USDT", "canWd": True, "fee": "0.008"},
             ]})
         raise AssertionError(f"unexpected okx {call['method']} {call['url']}")
 
     c = OkxClient("k", "s", "p", base_url="https://okx.test", demo=False)
     c.session = _FakeSession(responder)
     try:
-        expect(results, "OKX Polygon canWd=false → False；Arbitrum One canWd=true → True",
+        expect(results, "OKX Polygon canWd=false → False；Optimism canWd=true → True",
                c.withdraw_network_available("POLYGON") is False
-               and c.withdraw_network_available("ARBITRUM") is True)
+               and c.withdraw_network_available("OPTIMISM") is True)
 
         def boom(call):
             raise RuntimeError("timeout")
@@ -122,7 +127,7 @@ def scenario_okx_status(results: list[bool]) -> None:
         expect(results, "OKX 查询异常 → None（不误判暂停）", c.withdraw_network_available("POLYGON") is None)
         c2 = OkxClient("k", "s", "p", base_url="https://okx.test", demo=False)
         c2.session = _FakeSession(lambda call: _FakeResp({"code": "0", "msg": "", "data": []}))
-        expect(results, "OKX 缺失该链配置 → False", c2.withdraw_network_available("ARBITRUM") is False)
+        expect(results, "OKX 缺失该链配置 → False", c2.withdraw_network_available("OPTIMISM") is False)
     except Exception as exc:  # noqa: BLE001
         expect(results, "OKX 场景无异常", False, repr(exc))
 
@@ -135,7 +140,7 @@ def scenario_gate_status(results: list[bool]) -> None:
         if path == "/api/v4/wallet/currency_chains":
             return _FakeResp([
                 {"chain": "MATIC", "is_disabled": 0, "is_withdraw_disabled": 0, "name_en": "Polygon"},
-                {"chain": "ARBEVM", "is_disabled": 0, "is_withdraw_disabled": 1, "name_en": "Arbitrum One"},
+                {"chain": "OPETH", "is_disabled": 0, "is_withdraw_disabled": 1, "name_en": "Optimism"},
                 {"chain": "TRX", "is_disabled": 0, "is_withdraw_disabled": 0},
             ])
         raise AssertionError(f"unexpected gate {call['method']} {call['url']}")
@@ -143,9 +148,9 @@ def scenario_gate_status(results: list[bool]) -> None:
     c = GateClient("k", "s", base_url="https://gate.test")
     c.session = _FakeSession(responder)
     try:
-        expect(results, "Gate MATIC enabled → True；ARBEVM is_withdraw_disabled=1 → False",
+        expect(results, "Gate MATIC enabled → True；OPETH is_withdraw_disabled=1 → False",
                c.withdraw_network_available("POLYGON") is True
-               and c.withdraw_network_available("ARBITRUM") is False)
+               and c.withdraw_network_available("OPTIMISM") is False)
         n0 = len(c.session.calls)
         expect(results, "Gate 未映射网络直接 False（不发请求）",
                c.withdraw_network_available("FOOCHAIN") is False and len(c.session.calls) == n0)
@@ -164,7 +169,7 @@ def scenario_binance_status(results: list[bool]) -> None:
             return _FakeResp([
                 {"coin": "USDT", "networkList": [
                     {"network": "MATIC", "withdrawEnable": True},
-                    {"network": "ARBITRUM", "withdrawEnable": False},
+                    {"network": "OPTIMISM", "withdrawEnable": False},
                 ]},
             ])
         raise AssertionError(f"unexpected binance {call['method']} {call['url']}")
@@ -172,9 +177,9 @@ def scenario_binance_status(results: list[bool]) -> None:
     c = _NoNetBinance("k", "s", base_url="https://fapi.test", sapi_base="https://sapi.test")
     c.session = _FakeSession(responder)
     try:
-        expect(results, "Binance MATIC withdrawEnable=true → True；ARBITRUM false → False",
+        expect(results, "Binance MATIC withdrawEnable=true → True；OPTIMISM false → False",
                c.withdraw_network_available("POLYGON") is True
-               and c.withdraw_network_available("ARBITRUM") is False
+               and c.withdraw_network_available("OPTIMISM") is False
                and c.session.calls[-1]["url"].startswith("https://sapi.test/"))
         c.session.responder = lambda call: (_ for _ in ()).throw(RuntimeError("timeout"))
         expect(results, "Binance 查询异常 → None", c.withdraw_network_available("POLYGON") is None)
@@ -185,22 +190,22 @@ def scenario_binance_status(results: list[bool]) -> None:
 # ====================================================================== 配置/费率
 def scenario_fee_and_order(results: list[bool]) -> None:
     print("\n5) 候选网络顺序与按 (源所, 网络) 手续费")
-    with _cfg(TRANSFER_NETWORK="POLYGON", TRANSFER_FALLBACK_NETWORKS=["ARBITRUM"],
+    with _cfg(TRANSFER_NETWORK="POLYGON", TRANSFER_FALLBACK_NETWORKS=["OPTIMISM"],
               TRANSFER_FEE_BY_EXCHANGE={"okx": 0.0031, "gate": 0.05},
-              TRANSFER_FEE_BY_EXCHANGE_NETWORK={("okx", "ARBITRUM"): 0.0022, ("binance", "ARBITRUM"): 0.2},
+              TRANSFER_FEE_BY_EXCHANGE_NETWORK={("okx", "OPTIMISM"): 0.008, ("binance", "OPTIMISM"): 0.04},
               TRANSFER_FEE_USDT=0.07):
-        expect(results, "transfer_networks() = [POLYGON, ARBITRUM]",
-               settings.transfer_networks() == ["POLYGON", "ARBITRUM"], str(settings.transfer_networks()))
-        expect(results, "okx POLYGON 0.0031 / ARBITRUM 0.0022；gate ARBITRUM 回落 gate 0.05；未知所 0.07",
+        expect(results, "transfer_networks() = [POLYGON, OPTIMISM]",
+               settings.transfer_networks() == ["POLYGON", "OPTIMISM"], str(settings.transfer_networks()))
+        expect(results, "okx POLYGON 0.0031 / OPTIMISM 0.008；gate OPTIMISM 回落 gate 0.05；未知所 0.07",
                abs(settings.transfer_fee_for("okx", "POLYGON") - 0.0031) < 1e-12
-               and abs(settings.transfer_fee_for("okx", "ARBITRUM") - 0.0022) < 1e-12
-               and abs(settings.transfer_fee_for("gate", "ARBITRUM") - 0.05) < 1e-12
+               and abs(settings.transfer_fee_for("okx", "OPTIMISM") - 0.008) < 1e-12
+               and abs(settings.transfer_fee_for("gate", "OPTIMISM") - 0.05) < 1e-12
                and abs(settings.transfer_fee_for("unknown") - 0.07) < 1e-12)
         expect(results, "不传 network 时兼容旧调用（按主网络费率）",
                abs(settings.transfer_fee_for("okx") - 0.0031) < 1e-12)
-    with _cfg(TRANSFER_NETWORK="arbitrum", TRANSFER_FALLBACK_NETWORKS=["ARBITRUM", "polygon", ""]):
+    with _cfg(TRANSFER_NETWORK="optimism", TRANSFER_FALLBACK_NETWORKS=["OPTIMISM", "polygon", ""]):
         expect(results, "大小写与重复去重保持顺序",
-               settings.transfer_networks() == ["ARBITRUM", "POLYGON"], str(settings.transfer_networks()))
+               settings.transfer_networks() == ["OPTIMISM", "POLYGON"], str(settings.transfer_networks()))
     with _cfg(TRANSFER_NETWORK="POLYGON", TRANSFER_FALLBACK_NETWORKS=[]):
         expect(results, "未配置备用网络时仅主网络",
                settings.transfer_networks() == ["POLYGON"], str(settings.transfer_networks()))
@@ -214,8 +219,8 @@ class _Src:
     def __init__(self, avail: dict, on_withdraw=None):
         self.avail = dict(avail)
         self.on_withdraw = on_withdraw or (
-            lambda net: TransferResult(True, "okx", "withdraw", 10.0, fee_usd=0.0022,
-                                       net_amount=9.9978, transfer_id="wd-1",
+            lambda net: TransferResult(True, "okx", "withdraw", 10.0, fee_usd=0.008,
+                                       net_amount=9.992, transfer_id="wd-1",
                                        status=TRANSFER_PENDING))
         self.avail_calls: list[str] = []
         self.withdraw_calls: list[dict] = []
@@ -241,8 +246,8 @@ class _Src:
         return self.on_withdraw(network)
 
     def withdraw_status(self, transfer_id):
-        return TransferResult(True, "okx", "withdraw_status", 10.0, fee_usd=0.0022,
-                              net_amount=9.9978, transfer_id=transfer_id, status=TRANSFER_SUCCESS)
+        return TransferResult(True, "okx", "withdraw_status", 10.0, fee_usd=0.008,
+                              net_amount=9.992, transfer_id=transfer_id, status=TRANSFER_SUCCESS)
 
 
 class _Dst:
@@ -294,13 +299,13 @@ class _LegacySrc:
 _BASE_CFG = dict(
     TRANSFER_ENABLED=True,
     TRANSFER_NETWORK="POLYGON",
-    TRANSFER_FALLBACK_NETWORKS=["ARBITRUM"],
+    TRANSFER_FALLBACK_NETWORKS=["OPTIMISM"],
     TRANSFER_ADDRESSES={"gate": "0xGateAddr", "binance": "0xBinAddr"},
     TRANSFER_MEMOS={"gate": "", "binance": ""},
     TRANSFER_MIN_WITHDRAW_USDT=0.0,
     TRANSFER_FEE_USDT=0.07,
     TRANSFER_FEE_BY_EXCHANGE={"okx": 0.0031, "bybit": 0.07, "gate": 0.05},
-    TRANSFER_FEE_BY_EXCHANGE_NETWORK={("okx", "ARBITRUM"): 0.0022, ("binance", "ARBITRUM"): 0.2},
+    TRANSFER_FEE_BY_EXCHANGE_NETWORK={("okx", "OPTIMISM"): 0.008, ("binance", "OPTIMISM"): 0.04},
 )
 
 
@@ -308,32 +313,32 @@ def scenario_create_task(results: list[bool]) -> None:
     print("\n6) create_task：主网络暂停自动选择备用网络 / 全暂停 SKIPPED")
     now = 1_800_000_000.0
     with _cfg(**_BASE_CFG):
-        # 6.1 Polygon 暂停 → 直接创建 ARBITRUM 任务
-        src = _Src({"POLYGON": False, "ARBITRUM": True})
+        # 6.1 Polygon 暂停 → 直接创建 OPTIMISM 任务
+        src = _Src({"POLYGON": False, "OPTIMISM": True})
         router = FundingRouter({"okx": src, "gate": _Dst()})
         t = router.create_task(position_id="p1", coin="GALA", source_exchange="okx",
                                dest_exchange="gate", amount_usd=10.0, now=now)
-        expect(results, "Polygon 暂停 → 任务 network=ARBITRUM、fee_est=0.0022、净额 9.9978、事件标明自动回退",
-               t["state"] == TRANSFER_CREATED and t["network"] == "ARBITRUM"
-               and abs(t["fee_est_usd"] - 0.0022) < 1e-12
-               and abs(t["net_est_usd"] - 9.9978) < 1e-9
+        expect(results, "Polygon 暂停 → 任务 network=OPTIMISM、fee_est=0.008、净额 9.992、事件标明自动回退",
+               t["state"] == TRANSFER_CREATED and t["network"] == "OPTIMISM"
+               and abs(t["fee_est_usd"] - 0.008) < 1e-12
+               and abs(t["net_est_usd"] - 9.992) < 1e-9
                and "自动回退" in t["events"][0] and t["tried_networks"] == [],
                f"{t['state']} {t.get('network')} {t.get('events')}")
-        expect(results, "创建阶段依次检查 POLYGON→ARBITRUM 链状态",
-               src.avail_calls[:2] == ["POLYGON", "ARBITRUM"], str(src.avail_calls))
+        expect(results, "创建阶段依次检查 POLYGON→OPTIMISM 链状态",
+               src.avail_calls[:2] == ["POLYGON", "OPTIMISM"], str(src.avail_calls))
 
         # 6.2 全暂停 → SKIPPED，保留减仓状态
-        src2 = _Src({"POLYGON": False, "ARBITRUM": False})
+        src2 = _Src({"POLYGON": False, "OPTIMISM": False})
         router2 = FundingRouter({"okx": src2, "gate": _Dst()})
         t2 = router2.create_task(position_id="p2", coin="GALA", source_exchange="okx",
                                  dest_exchange="gate", amount_usd=10.0, now=now)
-        expect(results, "Polygon 与 Arbitrum 均暂停 → SKIPPED 且说明原因",
+        expect(results, "Polygon 与 Optimism 均暂停 → SKIPPED 且说明原因",
                t2["state"] == TRANSFER_SKIPPED and "暂停" in t2["last_error"]
-               and "POLYGON" in t2["last_error"] and "ARBITRUM" in t2["last_error"],
+               and "POLYGON" in t2["last_error"] and "OPTIMISM" in t2["last_error"],
                f"{t2['state']} {t2.get('last_error')}")
 
         # 6.3 状态未知（None）→ 维持主网络
-        src3 = _Src({"POLYGON": None, "ARBITRUM": True})
+        src3 = _Src({"POLYGON": None, "OPTIMISM": True})
         router3 = FundingRouter({"okx": src3, "gate": _Dst()})
         t3 = router3.create_task(position_id="p3", coin="GALA", source_exchange="okx",
                                  dest_exchange="gate", amount_usd=10.0, now=now)
@@ -343,9 +348,9 @@ def scenario_create_task(results: list[bool]) -> None:
                f"{t3['state']} {t3.get('network')}")
 
         # 6.4 备用网络费率高于金额 → 创建时跳过（净额不足）
-        src4 = _Src({"POLYGON": False, "ARBITRUM": True})
+        src4 = _Src({"POLYGON": False, "OPTIMISM": True})
         router4 = FundingRouter({"okx": src4, "gate": _Dst()})
-        with _cfg(TRANSFER_FEE_BY_EXCHANGE_NETWORK={("okx", "ARBITRUM"): 0.2}):
+        with _cfg(TRANSFER_FEE_BY_EXCHANGE_NETWORK={("okx", "OPTIMISM"): 0.2}):
             t4 = router4.create_task(position_id="p4", coin="GALA", source_exchange="okx",
                                      dest_exchange="gate", amount_usd=0.1, now=now)
         expect(results, "备用网络手续费 ≥ 金额 → SKIPPED",
@@ -363,7 +368,7 @@ def scenario_create_task(results: list[bool]) -> None:
                f"{t5['state']} {t5.get('network')} {t5.get('fee_est_usd')}")
 
         # 6.6 目标所地址缺失仍 fail
-        router6 = FundingRouter({"okx": _Src({"POLYGON": False, "ARBITRUM": True}),
+        router6 = FundingRouter({"okx": _Src({"POLYGON": False, "OPTIMISM": True}),
                                  "bybit": _Dst()})
         t6 = router6.create_task(position_id="p6", coin="GALA", source_exchange="okx",
                                  dest_exchange="bybit", amount_usd=10.0, now=now)
@@ -376,8 +381,8 @@ def scenario_runtime_fallback(results: list[bool]) -> None:
     print("\n7) process_task：提交前复查链状态自动切换")
     now = 1_800_000_000.0
     with _cfg(**_BASE_CFG):
-        # 创建时 Polygon 可用；推进前被暂停 → 提交前切换 ARBITRUM
-        src = _Src({"POLYGON": True, "ARBITRUM": True})
+        # 创建时 Polygon 可用；推进前被暂停 → 提交前切换 OPTIMISM
+        src = _Src({"POLYGON": True, "OPTIMISM": True})
         dst = _Dst()
         router = FundingRouter({"okx": src, "gate": dst})
         t = router.create_task(position_id="p1", coin="GALA", source_exchange="okx",
@@ -385,15 +390,15 @@ def scenario_runtime_fallback(results: list[bool]) -> None:
         expect(results, "创建时 Polygon 可用 → network=POLYGON", t["network"] == "POLYGON")
         src.avail["POLYGON"] = False
         router.process_task(t, now + 5.0, persist=lambda: None)
-        expect(results, "提交前发现 Polygon 暂停 → 自动切换 ARBITRUM 并成功提交",
-               t["state"] == TRANSFER_WITHDRAW_PENDING and t["network"] == "ARBITRUM"
-               and len(src.withdraw_calls) == 1 and src.withdraw_calls[0]["network"] == "ARBITRUM"
+        expect(results, "提交前发现 Polygon 暂停 → 自动切换 OPTIMISM 并成功提交",
+               t["state"] == TRANSFER_WITHDRAW_PENDING and t["network"] == "OPTIMISM"
+               and len(src.withdraw_calls) == 1 and src.withdraw_calls[0]["network"] == "OPTIMISM"
                and not src.rollback_calls
-               and abs(t["fee_est_usd"] - 0.0022) < 1e-12
-               and abs(t["net_est_usd"] - 9.9978) < 1e-9
+               and abs(t["fee_est_usd"] - 0.008) < 1e-12
+               and abs(t["net_est_usd"] - 9.992) < 1e-9
                and any("切换提现网络" in e for e in t["events"])
                and t["withdraw_submitted_ts"] == now + 5.0
-               and t["tried_networks"] == ["POLYGON", "ARBITRUM"],
+               and t["tried_networks"] == ["POLYGON", "OPTIMISM"],
                f"{t['state']} {t.get('network')} {src.withdraw_calls} {t['events']}")
         # 后续到账确认沿用新网络任务正常完成
         router.process_task(t, now + 30.0, persist=lambda: None)
@@ -403,7 +408,7 @@ def scenario_runtime_fallback(results: list[bool]) -> None:
                f"{t['state']} calls={dst.transfer_calls}")
 
         # 提交前主网络暂停且无备用网络 → 回滚到期货并 FAILED
-        src2 = _Src({"POLYGON": False, "ARBITRUM": False})
+        src2 = _Src({"POLYGON": False, "OPTIMISM": False})
         dst2 = _Dst()
         router2 = FundingRouter({"okx": src2, "gate": dst2})
         with _cfg(TRANSFER_FALLBACK_NETWORKS=[]):
@@ -411,7 +416,7 @@ def scenario_runtime_fallback(results: list[bool]) -> None:
                                      dest_exchange="gate", amount_usd=10.0, now=now)
         expect(results, "无备用网络且主网络暂停 → 创建即 SKIPPED", t2["state"] == TRANSFER_SKIPPED)
         # 构造一个「创建时可用、提交时暂停且无候选」的任务
-        src3 = _Src({"POLYGON": True, "ARBITRUM": False})
+        src3 = _Src({"POLYGON": True, "OPTIMISM": False})
         dst3 = _Dst()
         router3 = FundingRouter({"okx": src3, "gate": dst3})
         t3 = router3.create_task(position_id="p3", coin="GALA", source_exchange="okx",
@@ -431,26 +436,26 @@ def scenario_reject_fallback(results: list[bool]) -> None:
         if net == "POLYGON":
             return TransferResult(False, "okx", "withdraw", 10.0,
                                   error="okx 链 USDT-Polygon 当前暂停提现")
-        return TransferResult(True, "okx", "withdraw", 10.0, fee_usd=0.0022, net_amount=9.9978,
-                              transfer_id="wd-arb", status=TRANSFER_PENDING)
+        return TransferResult(True, "okx", "withdraw", 10.0, fee_usd=0.008, net_amount=9.992,
+                              transfer_id="wd-op", status=TRANSFER_PENDING)
 
     now = 1_800_000_000.0
     with _cfg(**_BASE_CFG):
-        src = _Src({"POLYGON": True, "ARBITRUM": True}, on_withdraw=on_withdraw)
+        src = _Src({"POLYGON": True, "OPTIMISM": True}, on_withdraw=on_withdraw)
         router = FundingRouter({"okx": src, "gate": _Dst()})
         t = router.create_task(position_id="p1", coin="GALA", source_exchange="okx",
                                dest_exchange="gate", amount_usd=10.0, now=now)
         router.process_task(t, now + 5.0, persist=lambda: None)
-        expect(results, "Polygon 被拒（暂停提现）→ 自动改走 ARBITRUM 并提交成功，无回滚",
+        expect(results, "Polygon 被拒（暂停提现）→ 自动改走 OPTIMISM 并提交成功，无回滚",
                t["state"] == TRANSFER_WITHDRAW_PENDING
-               and [c["network"] for c in src.withdraw_calls] == ["POLYGON", "ARBITRUM"]
-               and not src.rollback_calls and t["network"] == "ARBITRUM"
-               and t["withdraw_id"] == "wd-arb"
+               and [c["network"] for c in src.withdraw_calls] == ["POLYGON", "OPTIMISM"]
+               and not src.rollback_calls and t["network"] == "OPTIMISM"
+               and t["withdraw_id"] == "wd-op"
                and any("自动回退" in e for e in t["events"]),
                f"{t['state']} {src.withdraw_calls} {t['events']}")
 
         # 普通拒绝（非链暂停）→ 不回退、回滚、FAILED
-        src2 = _Src({"POLYGON": True, "ARBITRUM": True}, on_withdraw=lambda net: TransferResult(
+        src2 = _Src({"POLYGON": True, "OPTIMISM": True}, on_withdraw=lambda net: TransferResult(
             False, "okx", "withdraw", 10.0, error="okx 提现被拒绝：address not whitelisted"))
         router2 = FundingRouter({"okx": src2, "gate": _Dst()})
         t2 = router2.create_task(position_id="p2", coin="GALA", source_exchange="okx",
@@ -464,7 +469,7 @@ def scenario_reject_fallback(results: list[bool]) -> None:
                f"{t2['state']} {src2.withdraw_calls} {src2.rollback_calls}")
 
         # 两条链都报暂停 → 不再回退，回滚并 FAILED
-        src3 = _Src({"POLYGON": True, "ARBITRUM": True}, on_withdraw=lambda net: TransferResult(
+        src3 = _Src({"POLYGON": True, "OPTIMISM": True}, on_withdraw=lambda net: TransferResult(
             False, "okx", "withdraw", 10.0, error=f"okx 链 {net} 当前暂停提现"))
         router3 = FundingRouter({"okx": src3, "gate": _Dst()})
         t3 = router3.create_task(position_id="p3", coin="GALA", source_exchange="okx",
@@ -472,16 +477,16 @@ def scenario_reject_fallback(results: list[bool]) -> None:
         router3.process_task(t3, now + 5.0, persist=lambda: None)
         expect(results, "两条链均暂停 → 尝试两次后回滚并 FAILED，不重复提现",
                t3["state"] == TRANSFER_FAILED
-               and [c["network"] for c in src3.withdraw_calls] == ["POLYGON", "ARBITRUM"]
+               and [c["network"] for c in src3.withdraw_calls] == ["POLYGON", "OPTIMISM"]
                and src3.rollback_calls == [10.0]
-               and t3["tried_networks"] == ["POLYGON", "ARBITRUM"],
+               and t3["tried_networks"] == ["POLYGON", "OPTIMISM"],
                f"{t3['state']} {src3.withdraw_calls} {t3['tried_networks']}")
 
         # 提交异常（结果不明）不得回退/重试：由客户端向上抛出，路由标记 ambiguous
         def raise_timeout(net):
             raise TimeoutError("read timed out")
 
-        src4 = _Src({"POLYGON": True, "ARBITRUM": True}, on_withdraw=raise_timeout)
+        src4 = _Src({"POLYGON": True, "OPTIMISM": True}, on_withdraw=raise_timeout)
         router4 = FundingRouter({"okx": src4, "gate": _Dst()})
         t4 = router4.create_task(position_id="p4", coin="GALA", source_exchange="okx",
                                  dest_exchange="gate", amount_usd=10.0, now=now)

@@ -32,7 +32,7 @@ class GateClient(TradingClient):
         "ERC20": "ETH", "ETH": "ETH", "ETHEREUM": "ETH",
         "BEP20": "BSC", "BSC": "BSC", "BNB": "BSC",
         "POLYGON": "MATIC", "MATIC": "MATIC", "POL": "MATIC",
-        "ARBITRUM": "ARBEVM", "ARB": "ARBEVM", "ARBEVM": "ARBEVM", "ARBITRUM ONE": "ARBEVM",
+        "OPTIMISM": "OPETH", "OP": "OPETH",
     }
 
     def __init__(self, api_key: str, api_secret: str, proxies: dict | None = None,

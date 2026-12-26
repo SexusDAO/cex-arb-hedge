@@ -245,7 +245,7 @@ TRANSFER_ENABLED = _b("TRANSFER_ENABLED", True)
 TRANSFER_NETWORK = _s("TRANSFER_NETWORK", "POLYGON")         # 提现主网络（当前统一 Polygon USDT）
 # 主网络被交易所暂停提现时按顺序尝试的备用网络（逗号分隔）；空字符串表示不回退
 TRANSFER_FALLBACK_NETWORKS = [
-    n.strip().upper() for n in _s("TRANSFER_FALLBACK_NETWORKS", "ARBITRUM").split(",") if n.strip()
+    n.strip().upper() for n in _s("TRANSFER_FALLBACK_NETWORKS", "OPTIMISM").split(",") if n.strip()
 ]
 TRANSFER_MIN_WITHDRAW_USDT = _f("TRANSFER_MIN_WITHDRAW_USDT", 1.0)
 TRANSFER_FEE_USDT = _f("TRANSFER_FEE_USDT", 0.07)            # 未单独配置源所费率时的兜底（覆盖当前三所最大值）
@@ -258,10 +258,13 @@ TRANSFER_FEE_BY_EXCHANGE = {
     "okx": _f("TRANSFER_FEE_USDT_OKX", 0.0031),
 }
 # 备用网络单次提现实测手续费（按 (源所, 网络) 精确匹配；未配置时回落到该源所的主网络费率）
-# 仅列实测值：OKX USDT-Arbitrum One 0.0023；Binance ARBITRUM 0.2（Bybit 的 Arbitrum 链为 USDT0，不纳入映射）
+# 仅列实测值：OKX USDT-Optimism 0.008；Binance OPTIMISM 0.04；Bitget Optimism 0.014；
+# Bybit 原生 USDT 走 OP Mainnet(bridged)（OP.E）1.0（不映射 USDT0 的 OP/ARBI）
 TRANSFER_FEE_BY_EXCHANGE_NETWORK = {
-    ("okx", "ARBITRUM"): _f("TRANSFER_FEE_USDT_OKX_ARBITRUM", 0.0023),
-    ("binance", "ARBITRUM"): _f("TRANSFER_FEE_USDT_BINANCE_ARBITRUM", 0.2),
+    ("okx", "OPTIMISM"): _f("TRANSFER_FEE_USDT_OKX_OPTIMISM", 0.008),
+    ("binance", "OPTIMISM"): _f("TRANSFER_FEE_USDT_BINANCE_OPTIMISM", 0.04),
+    ("bybit", "OPTIMISM"): _f("TRANSFER_FEE_USDT_BYBIT_OPTIMISM", 1.0),
+    ("bitget", "OPTIMISM"): _f("TRANSFER_FEE_USDT_BITGET_OPTIMISM", 0.014),
 }
 TRANSFER_ADDRESSES = {
     ex: _s(f"TRANSFER_ADDRESS_{ex.upper()}", "")

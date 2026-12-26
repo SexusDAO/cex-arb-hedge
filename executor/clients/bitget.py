@@ -37,6 +37,7 @@ class BitgetClient(TradingClient):
         "ERC20": "erc20", "ETH": "erc20", "ETHEREUM": "erc20",
         "BEP20": "bep20", "BSC": "bep20", "BNB": "bep20",
         "POLYGON": "polygon", "MATIC": "polygon", "POL": "polygon",
+        "OPTIMISM": "optimism", "OP": "optimism",
     }
 
     def __init__(self, api_key: str, api_secret: str, passphrase: str = "",

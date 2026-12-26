@@ -36,8 +36,7 @@ class OkxClient(TradingClient):
         "ERC20": "USDT-ERC20", "ETH": "USDT-ERC20", "ETHEREUM": "USDT-ERC20",
         "BEP20": "USDT-BEP20", "BSC": "USDT-BEP20", "BNB": "USDT-BEP20",
         "POLYGON": "USDT-Polygon", "MATIC": "USDT-Polygon", "POL": "USDT-Polygon",
-        "ARBITRUM": "USDT-Arbitrum One", "ARB": "USDT-Arbitrum One",
-        "ARBEVM": "USDT-Arbitrum One", "ARBITRUM ONE": "USDT-Arbitrum One",
+        "OPTIMISM": "USDT-Optimism", "OP": "USDT-Optimism",
     }
     FUNDING_ACCOUNT = "6"
     TRADING_ACCOUNT = "18"
