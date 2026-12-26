@@ -508,14 +508,21 @@ class BinanceClient(TradingClient):
         }
         if memo:
             params["addressTag"] = memo
-        try:
-            data = self._request("POST", "/sapi/v1/capital/withdraw/apply", params,
-                                 signed=True, host=self.sapi_base)
-        except Exception as exc:  # noqa: BLE001
-            if is_uncertain_error(exc):
-                raise
-            return TransferResult(False, self.name, "withdraw", amount,
-                                  error=f"binance 提现被拒绝：{str(exc)[:180]}")
+        data = None
+        for attempt in range(3):
+            try:
+                data = self._request("POST", "/sapi/v1/capital/withdraw/apply", params,
+                                     signed=True, host=self.sapi_base)
+                break
+            except Exception as exc:  # noqa: BLE001
+                if is_uncertain_error(exc):
+                    raise
+                # 031031：期货→现货划转后币安提现侧余额可见性短暂滞后，明确 400 未受理，可安全延后重试
+                if "031031" in str(exc) and attempt < 2:
+                    time.sleep(1.0)
+                    continue
+                return TransferResult(False, self.name, "withdraw", amount,
+                                      error=f"binance 提现被拒绝：{str(exc)[:180]}")
         raw = dict(data) if isinstance(data, dict) else {}
         raw.setdefault("withdrawOrderId", cid)
         return TransferResult(True, self.name, "withdraw", amount, transfer_id=cid,

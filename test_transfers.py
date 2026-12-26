@@ -164,6 +164,33 @@ def scenario_binance(results: list[bool]) -> None:
         expect(results, "Binance 提现明确 4xx 拒绝 → ok=False/final=False（路由可回滚）",
                (not rj.ok) and rj.final is False and "拒绝" in rj.error, f"{rj}")
 
+        attempts = {"n": 0}
+
+        def retry_031031(call):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return _FakeResp({"code": 31031, "msg": "[031031] User does not own this currency."}, 400)
+            return _FakeResp({"id": "789"})
+
+        from unittest.mock import patch
+        c.session.responder = retry_031031
+        with patch("executor.clients.binance.time.sleep") as sleep_mock:
+            rr = c.withdraw_usdt(10.0, "TRC20", "TAddr")
+        expect(results, "Binance 提现 031031（未受理）→ 延迟 1s 安全重试成功，只重试一次",
+               rr.ok and rr.status == TRANSFER_PENDING and attempts["n"] == 2
+               and sleep_mock.call_count == 1 and sleep_mock.call_args[0][0] == 1.0,
+               f"{rr} attempts={attempts['n']} sleep={sleep_mock.call_args_list}")
+
+        def always_031031(call):
+            return _FakeResp({"code": 31031, "msg": "[031031] User does not own this currency."}, 400)
+
+        c.session.responder = always_031031
+        with patch("executor.clients.binance.time.sleep") as sleep_mock2:
+            r3 = c.withdraw_usdt(10.0, "TRC20", "TAddr")
+        expect(results, "Binance 提现 031031 连续失败 → 最多重试 2 次后明确失败（不无限重试）",
+               (not r3.ok) and r3.final is False and "031031" in r3.error
+               and sleep_mock2.call_count == 2, f"{r3} sleep={sleep_mock2.call_count}")
+
         def timeout(call):
             raise requests.exceptions.Timeout("read timed out")
 
