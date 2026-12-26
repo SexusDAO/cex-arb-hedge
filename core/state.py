@@ -209,6 +209,22 @@ class StateStore:
         }
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            with open(tmp, "r+b") as fh:
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            pass
+        if self.path.exists():
+            try:
+                old = self.path.read_bytes()
+                if old.lstrip().startswith(b"{"):
+                    bak = self.path.with_suffix(self.path.suffix + ".bak")
+                    btmp = bak.with_suffix(bak.suffix + ".tmp")
+                    btmp.write_bytes(old)
+                    os.replace(btmp, bak)
+            except OSError:
+                pass
         os.replace(tmp, self.path)
 
     # ---------------- 日内计数 ----------------
