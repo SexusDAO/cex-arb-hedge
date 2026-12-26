@@ -293,8 +293,11 @@ REBALANCE_ENABLED = _b("REBALANCE_ENABLED", True)
 REBALANCE_TOPUP_BUFFER_USDT = _f("REBALANCE_TOPUP_BUFFER_USDT", 3.0)   # 最低保证金+手续费预留之上的安全垫
 REBALANCE_IDLE_RESERVE_USDT = _f("REBALANCE_IDLE_RESERVE_USDT", 2.0)   # 闲置/出资交易所保留的最低余额
 REBALANCE_MIN_TRANSFER_USDT = _f("REBALANCE_MIN_TRANSFER_USDT", 1.0)   # 单笔净补足低于此值不发起（与最低提现额一致）
-REBALANCE_MAX_PER_DAY = _i("REBALANCE_MAX_PER_DAY", 8)                # 每日自动补足笔数上限（含失败/跳过）
+REBALANCE_MAX_PER_DAY = _i("REBALANCE_MAX_PER_DAY", 20)                # 每日自动资金调度笔数上限（回笼+分配，含失败/跳过）
 REBALANCE_FAIL_COOLDOWN_S = _f("REBALANCE_FAIL_COOLDOWN_S", 1800.0)    # 同一目标所补足失败/跳过后的冷却（秒）
+# 资金中心协调：空仓时把非中心所资金自动回笼到中心所，开仓前由中心所按整数金额统一分配给两腿
+REBALANCE_HUB_EXCHANGE = _s("REBALANCE_HUB_EXCHANGE", "binance").strip().lower()
+REBALANCE_SWEEP_ENABLED = _b("REBALANCE_SWEEP_ENABLED", True)
 # 开仓前提：两腿本金必须基本一致（较高一侧的百分比容忍度，且有绝对下限），否则先划转拉平/拒绝开仓
 REBALANCE_PARITY_PCT = _f("REBALANCE_PARITY_PCT", 10.0)
 REBALANCE_PARITY_MIN_USDT = _f("REBALANCE_PARITY_MIN_USDT", 2.0)

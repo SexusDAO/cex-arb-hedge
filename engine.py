@@ -182,6 +182,7 @@ class ArbEngine:
         self._last_runtime_reconcile_ts = 0.0
         self._min_lot_cache: dict[tuple[str, str], float] = {}
         self._exec_lock = threading.RLock()
+        self._skip_sweep_once = False  # 分配任务刚完成时先给一次开仓评估机会，避免资金刚到腿就被回笼
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
         self._watchdog_monitor_factory = lambda: HedgeMonitor(self.clients)
@@ -2203,10 +2204,25 @@ class ArbEngine:
             return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
                     "reports": [], "kept": 0, "guard": guard, "state": self._runtime_state()}
 
-        # 开仓前资金补足划转进行中：巡检/划转继续推进，本轮不做新开仓决策
+        # 空仓资金归集：把非中心所（币安）可用余额自动回笼到中心所，到账后由中心所统一分配开仓
+        if self._skip_sweep_once:
+            self._skip_sweep_once = False
+        elif not any(p.status == "OPEN" for p in self.store.positions):
+            sw = self._maybe_sweep_to_hub(now)
+            if sw.get("created"):
+                why = f"平仓后资金回笼到中心所进行中：{sw.get('reason')}；到账后由中心所统一分配开仓"
+                self._log(why)
+                self._log_status(now)
+                return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
+                        "reports": [], "kept": 0, "guard": guard, "state": self._runtime_state()}
+            if sw.get("blocked"):
+                self._log_periodic(f"sweep-blocked:{str(sw.get('blocked'))[:48]}",
+                                   f"  ! 空仓资金回笼未发起：{sw.get('blocked')}", now)
+
+        # 资金调度划转进行中：巡检/划转继续推进，本轮不做新开仓决策
         rb_block = self._rebalance_active_block()
         if rb_block:
-            why = f"开仓资金补足划转进行中：{rb_block}；本轮暂停新开仓，到账后自动重评估"
+            why = f"资金调度划转进行中：{rb_block}；本轮暂停新开仓，到账后自动重评估"
             self._log_periodic("rebalance-active", why, now)
             self._log_status(now)
             return {"ts": now, "halted": False, "actions": [Action("NONE", reason=why)],
@@ -4566,11 +4582,20 @@ class ArbEngine:
             elif (after == TRANSFER_COMPLETED and after != before
                   and str(task.get("position_id") or "").startswith(self.REBALANCE_POSITION_PREFIX)):
                 net_done = float(task.get("net_amount") or task.get("net_est_usd") or 0.0)
-                self._notify(
-                    f"✅ 资金补足到账：{task.get('source_exchange')}→{task.get('dest_exchange')} "
-                    f"净 ${net_done:.2f} 已到期货账户，立即重新评估开仓",
-                    key=f"rebalance-done-{tid}", level="INFO",
-                )
+                if str(task.get("rebalance_kind") or "") != "sweep":
+                    self._skip_sweep_once = True
+                if str(task.get("rebalance_kind") or "") == "sweep":
+                    done_txt = (
+                        f"✅ 资金回笼到账：{task.get('source_exchange')}→{task.get('dest_exchange')} "
+                        f"净 ${net_done:.2f} 已回笼到 {task.get('dest_exchange')}，"
+                        f"下一步由 {task.get('dest_exchange')} 统一分配开仓"
+                    )
+                else:
+                    done_txt = (
+                        f"✅ 资金补足到账：{task.get('source_exchange')}→{task.get('dest_exchange')} "
+                        f"净 ${net_done:.2f} 已到期货账户，立即重新评估开仓"
+                    )
+                self._notify(done_txt, key=f"rebalance-done-{tid}", level="INFO")
         if changed:
             try:
                 self.store.save()
@@ -4622,15 +4647,174 @@ class ArbEngine:
         if not active:
             return ""
         t = active[-1]
-        return (f"{t.get('source_exchange')}→{t.get('dest_exchange')} 提现 "
+        label = "资金回笼" if str(t.get("rebalance_kind") or "") == "sweep" else "资金补足"
+        return (f"{label} {t.get('source_exchange')}→{t.get('dest_exchange')} 提现 "
                 f"${float(t.get('amount_usd') or 0.0):.2f}（净≈${float(t.get('net_est_usd') or 0.0):.2f}）"
                 f"状态 {t.get('state')}")
 
-    def _maybe_rebalance_for_open(self, cand: Opportunity, now: float, notional: float) -> dict:
-        """开仓前资金调度：两腿余额不足 OR 本金不一致超容忍度时，从另一腿/闲置所划转拉平。
+    def _rebalance_hub(self) -> str:
+        hub = str(getattr(settings, "REBALANCE_HUB_EXCHANGE", "binance") or "binance").strip().lower()
+        return hub if hub in self.clients else ""
 
-        返回 needed/ok/created：ok=True 才允许继续开仓；needed 但未 created 表示本金未拉平或不足，
-        必须阻止开仓（开仓的前提是两腿本金基本一致、风险可对冲）。
+    @staticmethod
+    def _floor2(v: float) -> float:
+        return math.floor(max(0.0, float(v)) * 100.0 + 1e-9) / 100.0
+
+    def _create_rebalance_tasks(self, plan: list[tuple[str, str, float, str, float]], *,
+                                now: float, kind: str, cand: Opportunity | None = None,
+                                avail: dict[str, float] | None = None,
+                                req_min: dict[str, float] | None = None,
+                                goal: float = 0.0) -> tuple[list[dict], list[str], list[dict]]:
+        """创建资金调度任务并落盘/审计/通知；返回 (成功创建, 文案行, 失败任务)。"""
+        created: list[dict] = []
+        lines: list[str] = []
+        failed: list[dict] = []
+        avail = avail or {}
+        min_wd = max(max(0.0, float(settings.REBALANCE_MIN_TRANSFER_USDT)),
+                     float(settings.TRANSFER_MIN_WITHDRAW_USDT))
+        for src, dst, gross, network, fee in plan:
+            gross = round(float(gross), 6)
+            if gross + 1e-9 < min_wd or gross <= float(fee) + 1e-9:
+                continue
+            if kind == "sweep":
+                prefix = "开仓前资金归集" if cand is not None else "平仓后资金回笼"
+                reason = f"{prefix}到 {dst}：{src} 可用 ${avail.get(src, 0.0):.2f}"
+            else:
+                label_txt = "本金拉平" if kind == "parity" else "分配"
+                reason = (f"开仓前{label_txt} {cand.coin if cand is not None else ''} "
+                          f"{dst} 可用 ${avail.get(dst, 0.0):.2f}，目标 ${goal:.2f}"
+                          + (f"（最低 ${req_min[dst]:.2f}）" if req_min and dst in req_min else "")).strip()
+            task = self.funding.create_task(
+                position_id="rebalance", coin="USDT", source_exchange=src, dest_exchange=dst,
+                amount_usd=gross, now=now, reason=reason)
+            task["rebalance_kind"] = kind
+            if cand is not None:
+                task["rebalance_candidate"] = {
+                    "coin": cand.coin, "long_exchange": cand.long.exchange.lower(),
+                    "short_exchange": cand.short.exchange.lower(),
+                }
+            self.store.transfers.append(task)
+            self.store.save()
+            state = task.get("state")
+            if state in (TRANSFER_FAILED, TRANSFER_SKIPPED):
+                kind_txt = "资金回笼" if kind == "sweep" else "资金补足"
+                self._log(f"  ✗ {kind_txt}未发起：{src}→{dst} 提现 ${gross:.2f} | "
+                          f"{task.get('last_error') or state}")
+                self._audit_event("REBALANCE_FAILED", {
+                    "task_id": task.get("id"), "kind": kind, "target": dst,
+                    "source_exchange": src, "amount_usd": gross, "state": state,
+                    "last_error": task.get("last_error") or "",
+                    **({"coin": cand.coin} if cand is not None else {}),
+                }, trade_id=str(task.get("id") or ""))
+                failed.append(task)
+                continue
+            created.append(task)
+            fee_real = float(task.get("fee_est_usd") or fee)
+            net_est = float(task.get("net_est_usd") or 0.0)
+            line = (f"{src}→{dst} 提现 ${gross:.2f}（净≈${net_est:.2f}，费≈${fee_real:.2f}，"
+                    f"{task.get('network')}）")
+            lines.append(line)
+            if kind == "sweep":
+                label = "开仓前资金归集" if cand is not None else "平仓后资金回笼"
+                self._log(f"  💸 {label}已发起：{line}，状态 {state}；回笼到 {dst} 后统一分配开仓")
+                ntext = (f"💸 {label}已发起：{src}→{dst} 提现 ${gross:.2f}（预计净 ${net_est:.2f}，"
+                         f"手续费≈${fee_real:.2f}，{task.get('network')}）；回笼到 {dst} 后统一分配开仓")
+            else:
+                label2 = "本金拉平" if kind == "parity" else "余额不足"
+                self._log(f"  💸 资金补足已发起：{line}，状态 {state}；到账后自动重新评估开仓")
+                ntext = (f"💸 开仓资金补足已发起（{label2}）：{src}→{dst} 提现 ${gross:.2f}"
+                         f"（预计净 ${net_est:.2f}，手续费≈${fee_real:.2f}，{task.get('network')}）；"
+                         f"到账后自动重新评估 {cand.coin if cand is not None else ''} 开仓")
+            audit_data = {
+                "task_id": task.get("id"), "kind": kind, "target": dst,
+                "source_exchange": src, "amount_usd": gross,
+                "net_est_usd": task.get("net_est_usd"), "fee_est_usd": task.get("fee_est_usd"),
+                "network": task.get("network"), "reason": task.get("reason"),
+                "balances": {ex: round(v, 4) for ex, v in avail.items()},
+            }
+            if cand is not None:
+                audit_data.update({"coin": cand.coin, "long_exchange": cand.long.exchange.lower(),
+                                   "short_exchange": cand.short.exchange.lower()})
+            if req_min:
+                audit_data["required_min"] = {ex: round(v, 4) for ex, v in req_min.items()}
+                audit_data["goal_usd"] = round(goal, 4)
+            self._audit_event("REBALANCE_START", audit_data, trade_id=str(task.get("id") or ""))
+            self._notify(ntext, key=f"rebalance-start-{task.get('id')}", level="INFO")
+        return created, lines, failed
+
+    def _maybe_sweep_to_hub(self, now: float) -> dict:
+        """空仓资金归集：把非中心所可用余额整笔回笼到中心所（币安），避免资金遗漏在其它所。"""
+        res: dict = {"created": False, "tasks": [], "reason": "", "blocked": ""}
+        if not bool(getattr(settings, "REBALANCE_ENABLED", True)):
+            return res
+        if not bool(getattr(settings, "REBALANCE_SWEEP_ENABLED", True)):
+            return res
+        if not bool(getattr(settings, "TRANSFER_ENABLED", True)):
+            res["blocked"] = "直连划转未启用（TRANSFER_ENABLED=false）"
+            return res
+        if any(p.status == "OPEN" for p in self.store.positions):
+            return res
+        if self._rebalance_active_tasks():
+            return res
+        hub = self._rebalance_hub()
+        if not hub:
+            res["blocked"] = (f"中心交易所未配置客户端"
+                              f"（{getattr(settings, 'REBALANCE_HUB_EXCHANGE', 'binance')}）")
+            return res
+        avail: dict[str, float] = {}
+        for ex in self.clients:
+            if ex == hub:
+                continue
+            try:
+                avail[ex] = max(0.0, float(self.clients[ex].available_usd() or 0.0))
+            except Exception as exc:  # noqa: BLE001
+                res["blocked"] = f"{ex} 可用余额查询失败（{type(exc).__name__}: {exc}）"
+                return res
+        min_wd = max(max(0.0, float(settings.REBALANCE_MIN_TRANSFER_USDT)),
+                     float(settings.TRANSFER_MIN_WITHDRAW_USDT))
+        plan: list[tuple[str, str, float, str, float]] = []
+        unroutable: list[str] = []
+        for ex in self.clients:
+            if ex == hub:
+                continue
+            a = avail.get(ex, 0.0)
+            if a + 1e-9 < min_wd:
+                continue
+            client = self.clients.get(ex)
+            network, _blocked = (self.funding._pick_network(client) if client is not None
+                                 else ("", []))
+            fee = float(settings.transfer_fee_for(ex, network)) if network else 0.0
+            gross = self._floor2(a)
+            if not network or gross + 1e-9 < min_wd or gross <= fee + 1e-9:
+                unroutable.append(f"{ex} ${a:.2f}")
+                continue
+            plan.append((ex, hub, gross, network, fee))
+        if not plan:
+            if unroutable:
+                res["blocked"] = (f"{'/'.join(unroutable)} 暂无法提现回笼到 {hub}"
+                                  f"（提现网络不可用或余额不足付手续费）")
+            return res
+        block = self._rebalance_recent_block(hub, now)
+        if block:
+            res["blocked"] = block
+            self._log_periodic(f"rebalance-sweep-block:{hub}",
+                               f"  ! 平仓后资金回笼未发起：{block}", now)
+            return res
+        created, lines, _failed = self._create_rebalance_tasks(
+            plan, now=now, kind="sweep", avail=avail)
+        if created:
+            res["created"] = True
+            res["tasks"] = created
+            res["reason"] = "；".join(lines)
+        else:
+            res["blocked"] = "资金回笼任务均未成功创建"
+        return res
+
+    def _maybe_rebalance_for_open(self, cand: Opportunity, now: float, notional: float) -> dict:
+        """开仓前币安中心资金分配：两腿不足或本金不一致时，由中心所向两腿按整数金额统一分配。
+
+        返回 needed/ok/created：ok=True 才允许继续开仓；needed 但未 created 表示资金未归集/
+        不足/无法拉平，必须阻止开仓（开仓的前提是两腿本金基本一致、风险可对冲）。
         """
         res: dict = {"created": False, "tasks": [], "reason": "", "target": "",
                      "needed": False, "ok": True}
@@ -4645,18 +4829,27 @@ class ArbEngine:
         if lx == sx:
             res["reason"] = "两腿为同一交易所"
             return res
+        hub = self._rebalance_hub()
+        if not hub:
+            res["needed"] = True
+            res["ok"] = False
+            res["reason"] = (f"中心交易所未配置客户端"
+                             f"（{getattr(settings, 'REBALANCE_HUB_EXCHANGE', 'binance')}）")
+            return res
         avail: dict[str, float] = {}
         for ex in self.clients:
             try:
                 avail[ex] = max(0.0, float(self.clients[ex].available_usd() or 0.0))
             except Exception as exc:  # noqa: BLE001
+                res["needed"] = True
+                res["ok"] = False
                 res["reason"] = f"{ex} 可用余额查询失败（{type(exc).__name__}: {exc}）"
                 return res
         max_lev = max(float(self.leverage or 1.0), float(settings.MAX_LEVERAGE or 0.0), 1e-9)
         buf = 1.0 + max(0.0, float(settings.MARGIN_BUFFER_PCT)) / 100.0
         pad = max(0.0, float(settings.REBALANCE_TOPUP_BUFFER_USDT))
-        reserve = max(0.0, float(settings.REBALANCE_IDLE_RESERVE_USDT))
         min_transfer = max(0.0, float(settings.REBALANCE_MIN_TRANSFER_USDT))
+        min_wd = max(min_transfer, float(settings.TRANSFER_MIN_WITHDRAW_USDT))
         req_min: dict[str, float] = {}
         for ex in leg_ex:
             fee_bps = float(self.fee_bps.get(ex, settings.TAKER_FEE_BPS.get(ex, 6.0)) or 0.0)
@@ -4675,26 +4868,20 @@ class ArbEngine:
             return res
         res["needed"] = True
         res["ok"] = False
-        if short:
-            target = max(short, key=lambda e: (short[e], -avail.get(e, 0.0)))
-            need_min = max(0.0, req_min[target] - avail.get(target, 0.0))
-        else:
-            target = lx if a_lx < a_sx else sx
-            need_min = 0.0
-        other = sx if target == lx else lx
-        res["target"] = target
+        res["target"] = hub
         imbalance_only = not short
+        for ex in self.clients:
+            if ex in leg_ex or ex == hub:
+                continue
+            if avail.get(ex, 0.0) + 1e-9 >= min_wd:
+                res["reason"] = (f"闲置交易所 {ex} 仍有 ${avail[ex]:.2f} 未回笼到 {hub}，"
+                                 f"请先回笼再由 {hub} 统一分配")
+                self._log_periodic(f"rebalance-idle:{ex}",
+                                   f"  ! 资金补足未发起：{res['reason']}", now)
+                return res
         if not bool(getattr(settings, "TRANSFER_ENABLED", True)):
             res["reason"] = "直连划转未启用（TRANSFER_ENABLED=false）"
             return res
-        block = self._rebalance_recent_block(target, now)
-        if block:
-            res["reason"] = block
-            self._log_periodic(f"rebalance-block:{target}",
-                               f"  ! 资金补足未发起（目标 {target}）：{block}", now)
-            return res
-        t_avail = avail.get(target, 0.0)
-        o_avail = avail.get(other, 0.0)
 
         def route(src: str) -> tuple[str, float] | None:
             client = self.clients.get(src)
@@ -4705,130 +4892,127 @@ class ArbEngine:
                 return None
             return network, float(settings.transfer_fee_for(src, network))
 
-        plan: list[tuple[str, float, str, float]] = []  # (src, net, network, fee)
-        goal = max(req_min[target], o_avail)
-        # 场景 1（优先，单笔拉平）：另一腿本金更充足时，由另一腿补目标至两腿基本一致
-        r_other = route(other)
-        if r_other is not None and o_avail > t_avail:
-            net_o, fee_o = r_other
-            x = min(max(0.0, (o_avail - t_avail - fee_o) / 2.0),
-                    max(0.0, o_avail - max(req_min[other], reserve) - fee_o))
-            if x >= max(need_min, min_transfer) - 1e-9:
-                plan = [(other, x, net_o, fee_o)]
-                goal = t_avail + x
-        # 场景 2：另一腿不够/不参与时，由非两腿的闲置交易所按可提能力补足到目标
-        if not plan:
-            need = max(0.0, goal - t_avail)
-            idle: list[tuple[float, str, str, float]] = []
-            for ex in self.clients:
-                if ex in leg_ex:
+        legs_non_hub = [e for e in leg_ex if e != hub]
+        h_avail = avail.get(hub, 0.0)
+        pool = h_avail + sum(avail.get(e, 0.0) for e in legs_non_hub)
+        target = pool / 2.0
+        need_floor = max(req_min[lx], req_min[sx])
+        if target + 1e-9 < need_floor:
+            res["reason"] = (f"协调池 ${pool:.2f} 不足：每腿目标 ${target:.2f} < "
+                             f"最低可用 ${need_floor:.2f}（{hub} ${h_avail:.2f}）")
+            self._log_periodic(f"rebalance-pool:{lx}:{sx}",
+                               f"  ! 资金补足未发起：{res['reason']}", now)
+            return res
+        deficits = {e: max(0.0, target - avail.get(e, 0.0)) for e in legs_non_hub}
+        need_from_hub = sum(deficits.values())
+        hub_leg_short = (hub in leg_ex and h_avail + 1e-9 < target - tol)
+        if need_from_hub > h_avail + 1e-9 or hub_leg_short:
+            # 中心所余额不够分：若非中心腿资金超额，先把它整笔归集回中心所，下一轮到账后再分配
+            sweep_plan: list[tuple[str, str, float, str, float]] = []
+            for e in legs_non_hub:
+                a = avail.get(e, 0.0)
+                if a + 1e-9 < min_wd:
                     continue
-                r = route(ex)
+                r = route(e)
                 if r is None:
                     continue
                 network, fee = r
-                cap = avail.get(ex, 0.0) - reserve - fee
-                if cap >= min_transfer - 1e-9:
-                    idle.append((cap, ex, network, fee))
-            idle.sort(key=lambda row: row[0], reverse=True)
-            remaining = need
-            for cap, ex, network, fee in idle:
-                if remaining <= 1e-9:
-                    break
-                take = min(remaining, cap)
-                if take < min_transfer - 1e-9:
+                gross = self._floor2(a)
+                if gross + 1e-9 < min_wd or gross <= fee + 1e-9:
                     continue
-                plan.append((ex, take, network, fee))
-                remaining -= take
-            if remaining > 1e-9 and r_other is not None:
-                net_o, fee_o = r_other
-                cap = max(0.0, o_avail - max(req_min[other], reserve) - fee_o)
-                t_bal = t_avail + sum(net for _s, net, _n, _f in plan)
-                take = min(remaining, cap)
-                if goal <= o_avail + 1e-9:
-                    eq = max(0.0, (o_avail - t_bal - fee_o) / 2.0)
-                    if t_bal + min(take, eq) >= req_min[target] - 1e-9:
-                        take = min(take, eq)
-                if take >= min_transfer - 1e-9:
-                    plan.append((other, take, net_o, fee_o))
-                    remaining -= take
-        total_net = sum(net for _s, net, _n, _f in plan)
-        if not plan or total_net + 1e-9 < need_min:
-            if plan:
-                res["reason"] = (f"可用资金不足：最多可补净额 ${total_net:.2f} < {target} 缺口 ${need_min:.2f}"
-                                 f"（最低可用 ${req_min[target]:.2f}，当前 ${t_avail:.2f}）")
-            else:
-                res["reason"] = (f"无可用补足通道：{target} 缺口 ${need_min:.2f}"
-                                 f"（最低可用 ${req_min[target]:.2f}，当前 ${t_avail:.2f}）")
-            self._log_periodic(f"rebalance-short:{target}",
-                               f"  ! 资金补足未发起：{res['reason']}", now)
-            return res
-        if imbalance_only:
-            post = dict(avail)
-            for src, net, _n, fee in plan:
-                post[src] = post.get(src, 0.0) - (net + fee)
-                post[target] = post.get(target, 0.0) + net
-            post_lx, post_sx = post.get(lx, 0.0), post.get(sx, 0.0)
-            post_tol = max(parity_min, parity_pct / 100.0 * max(post_lx, post_sx))
-            if (abs(post_lx - post_sx) > post_tol + 1e-9
-                    or post_lx + 1e-9 < req_min[lx] or post_sx + 1e-9 < req_min[sx]):
-                res["reason"] = (f"本金不一致且划转后仍无法拉平：{lx} ${a_lx:.2f} / {sx} ${a_sx:.2f}"
-                                 f"（差 ${abs(a_lx - a_sx):.2f} > 容忍 ${tol:.2f}，"
-                                 f"预计划转后 ${post_lx:.2f}/${post_sx:.2f}）")
-                self._log_periodic(f"rebalance-parity:{lx}:{sx}",
+                sweep_plan.append((e, hub, gross, network, fee))
+            if not sweep_plan:
+                res["reason"] = (f"可用资金不足或无法回笼：两腿目标 ${target:.2f}"
+                                 f"（最低 ${need_floor:.2f}），{hub} 可用 ${h_avail:.2f}，"
+                                 f"需补 ${need_from_hub:.2f}")
+                self._log_periodic(f"rebalance-short:{lx}:{sx}",
                                    f"  ! 资金补足未发起：{res['reason']}", now)
                 return res
-        created_tasks: list[dict] = []
-        plan_lines: list[str] = []
-        min_wd = max(min_transfer, float(settings.TRANSFER_MIN_WITHDRAW_USDT))
-        for src, net_need, network, fee in plan:
-            if net_need < min_wd - 1e-9:
+            block = self._rebalance_recent_block(hub, now)
+            if block:
+                res["reason"] = block
+                self._log_periodic(f"rebalance-block:{hub}",
+                                   f"  ! 资金回笼未发起（目标 {hub}）：{block}", now)
+                return res
+            created, lines, _failed = self._create_rebalance_tasks(
+                sweep_plan, now=now, kind="sweep", cand=cand, avail=avail,
+                req_min=req_min, goal=target)
+            if created:
+                res["created"] = True
+                res["tasks"] = created
+                res["reason"] = "；".join(lines)
+                self.store.cooldowns.pop(StateStore.candidate_key(cand.coin, lx, sx), None)
+                self.store.save()
+            else:
+                res["reason"] = "资金归集任务均未成功创建"
+            return res
+        r_hub = route(hub)
+        if r_hub is None:
+            res["reason"] = f"中心交易所 {hub} 提现网络暂不可用，无法向两腿分配资金"
+            self._log_periodic(f"rebalance-hubnet:{hub}",
+                               f"  ! 资金补足未发起：{res['reason']}", now)
+            return res
+        network_h, fee_h = r_hub
+        gross_by_dst: dict[str, float] = {}
+        for e in legs_non_hub:
+            d = target - avail.get(e, 0.0)
+            if d <= 1e-9:
                 continue
-            gross = round(net_need + fee + 1e-9, 6)
-            kind = "parity" if imbalance_only else "shortfall"
-            task = self.funding.create_task(
-                position_id="rebalance", coin="USDT", source_exchange=src, dest_exchange=target,
-                amount_usd=gross, now=now,
-                reason=(f"开仓前{'本金拉平' if imbalance_only else '补足'} {cand.coin} {lx}/{sx}："
-                        f"{target} 可用 ${t_avail:.2f}，目标 ${goal:.2f}（最低 ${req_min[target]:.2f}）"))
-            task["rebalance_candidate"] = {"coin": cand.coin, "long_exchange": lx, "short_exchange": sx}
-            self.store.transfers.append(task)
-            self.store.save()
-            state = task.get("state")
-            if state in (TRANSFER_FAILED, TRANSFER_SKIPPED):
-                self._log(f"  ✗ 资金补足未发起：{src}→{target} 提现 ${gross:.2f} | "
-                          f"{task.get('last_error') or state}")
-                self._audit_event("REBALANCE_FAILED", {
-                    "task_id": task.get("id"), "coin": cand.coin, "target": target,
-                    "source_exchange": src, "amount_usd": gross, "state": state,
-                    "last_error": task.get("last_error") or "",
-                }, trade_id=str(task.get("id") or ""))
+            g = float(math.floor(d + fee_h + 1e-9))  # 整数提现金额
+            if g + 1e-9 < min_wd:
                 continue
-            created_tasks.append(task)
-            plan_lines.append(f"{src}→{target} 提现 ${gross:.2f}（净≈${float(task.get('net_est_usd') or 0):.2f}，"
-                              f"费≈${float(task.get('fee_est_usd') or 0):.2f}，{task.get('network')}）")
-            self._log(f"  💸 资金补足已发起：{plan_lines[-1]}，状态 {state}；到账后自动重新评估开仓")
-            self._audit_event("REBALANCE_START", {
-                "task_id": task.get("id"), "coin": cand.coin, "kind": kind,
-                "long_exchange": lx, "short_exchange": sx, "target": target,
-                "source_exchange": src, "amount_usd": gross,
-                "net_est_usd": task.get("net_est_usd"), "fee_est_usd": task.get("fee_est_usd"),
-                "network": task.get("network"),
-                "balances": {ex: round(v, 4) for ex, v in avail.items()},
-                "required_min": {ex: round(v, 4) for ex, v in req_min.items()},
-                "goal_usd": round(goal, 4), "reason": task.get("reason"),
-            }, trade_id=str(task.get("id") or ""))
-            self._notify(
-                f"💸 开仓资金补足已发起（{'本金拉平' if imbalance_only else '余额不足'}）：{src}→{target} "
-                f"提现 ${gross:.2f}（预计净 ${float(task.get('net_est_usd') or 0):.2f}，"
-                f"手续费≈${float(task.get('fee_est_usd') or 0):.2f}，{task.get('network')}）；"
-                f"到账后自动重新评估 {cand.coin} 开仓",
-                key=f"rebalance-start-{task.get('id')}", level="INFO",
-            )
-        if created_tasks:
+            gross_by_dst[e] = g
+        total_g = sum(gross_by_dst.values())
+        while total_g - h_avail > 1e-9:
+            cands = [e for e, g in gross_by_dst.items() if g - 1.0 + 1e-9 >= min_wd]
+            if not cands:
+                break
+            e = max(cands, key=lambda x: gross_by_dst[x])
+            gross_by_dst[e] -= 1.0
+            total_g -= 1.0
+        if total_g - h_avail > 1e-9:
+            res["reason"] = (f"中心所 {hub} 可用 ${h_avail:.2f} 不足以向两腿分配整数金额"
+                             f"（需 ${total_g:.2f}）")
+            self._log_periodic(f"rebalance-hubshort:{hub}",
+                               f"  ! 资金补足未发起：{res['reason']}", now)
+            return res
+        plan = [(hub, e, gross_by_dst[e], network_h, fee_h) for e in legs_non_hub
+                if gross_by_dst.get(e, 0.0) > 0]
+        if not plan:
+            res["reason"] = (f"两腿本金不一致（{lx} ${a_lx:.2f} / {sx} ${a_sx:.2f}）"
+                             f"且无满足最低提现额的整数分配方案")
+            self._log_periodic(f"rebalance-noplan:{lx}:{sx}",
+                               f"  ! 资金补足未发起：{res['reason']}", now)
+            return res
+        post = dict(avail)
+        for src, dst, gross, _n, fee in plan:
+            post[src] = post.get(src, 0.0) - gross
+            post[dst] = post.get(dst, 0.0) + max(0.0, gross - fee)
+        post_lx, post_sx = post.get(lx, 0.0), post.get(sx, 0.0)
+        post_tol = max(parity_min, parity_pct / 100.0 * max(post_lx, post_sx))
+        if (post.get(hub, 0.0) < -1e-9
+                or post_lx + 1e-9 < req_min[lx] or post_sx + 1e-9 < req_min[sx]
+                or abs(post_lx - post_sx) > post_tol + 1e-9):
+            res["reason"] = (f"资金分配后仍不满足开仓前提：{lx} ${post_lx:.2f} / {sx} ${post_sx:.2f}"
+                             f"（最低 {req_min[lx]:.2f}/${req_min[sx]:.2f}，容忍差 ${post_tol:.2f}）")
+            self._log_periodic(f"rebalance-post:{lx}:{sx}",
+                               f"  ! 资金补足未发起：{res['reason']}", now)
+            return res
+        for dst in dict.fromkeys(p[1] for p in plan):
+            block = self._rebalance_recent_block(dst, now)
+            if block:
+                res["reason"] = block
+                self._log_periodic(f"rebalance-block:{dst}",
+                                   f"  ! 资金补足未发起（目标 {dst}）：{block}", now)
+                return res
+        kind = "parity" if imbalance_only else "shortfall"
+        created, lines, _failed = self._create_rebalance_tasks(
+            plan, now=now, kind=kind, cand=cand, avail=avail,
+            req_min=req_min, goal=target)
+        if created:
             res["created"] = True
-            res["tasks"] = created_tasks
-            res["reason"] = "；".join(plan_lines)
+            res["tasks"] = created
+            res["reason"] = "；".join(lines)
             # 清除本轮预检写上的候选冷却，到账后可立即重评估
             self.store.cooldowns.pop(StateStore.candidate_key(cand.coin, lx, sx), None)
             self.store.save()
