@@ -1211,6 +1211,7 @@ def scenario_price_convergence_annualized(results: list[bool]) -> None:
         posf = make_price_opp("P", "binance", 0.0, "bybit", 1.0, price_gap=4.0)
         for o in (neg, posf):
             o.conv_checked = True
+            o.conv_ok = True
             o.conv_speed_pct_h = 0.5
             o.conv_hours = 8.0
             o.conv_samples = 12
@@ -1226,6 +1227,7 @@ def scenario_price_convergence_annualized(results: list[bool]) -> None:
         min_neg = policy.min_entry_spread_pct(neg)
         strong = make_price_opp("W", "binance", 0.0, "bybit", -5.0, price_gap=4.0)
         strong.conv_checked = True
+        strong.conv_ok = True
         strong.conv_speed_pct_h = 0.5
         strong.conv_hours = 8.0
         strong_min = policy.min_entry_spread_pct(strong)
@@ -1237,6 +1239,37 @@ def scenario_price_convergence_annualized(results: list[bool]) -> None:
         expect(results, "负资费收敛价差仍可入池，且与资费候选统一按年化净收益降序",
                [c.coin for c in ordered] == ["N", "F"],
                f"order={[c.coin for c in ordered]} ann={[round(policy.annualized_net_pct(c), 1) for c in ordered]}")
+
+        # 5) ZIL 复盘三处加固：失败但均速为正的校验必须排除；折后价差需覆盖成本×安全垫；净期望下限；尖峰腿正 carry 不计
+        def _mk(gap, speed, gap8h, ok=True, level=""):
+            o = make_price_opp("X", "binance", 0.0, "bybit", gap8h, price_gap=gap)
+            o.conv_checked = True
+            o.conv_ok = ok
+            o.conv_speed_pct_h = speed
+            o.conv_hours = gap / speed if speed > 0 else None
+            o.funding_spike_level = level
+            return o
+
+        bad = _mk(4.0, 0.5, 1.0, ok=False)
+        cover = _mk(0.60, 0.60, 5.0)             # 折后 0.30 < 0.29×1.2=0.348，即使净期望 0.635 也拒绝
+        tiny = _mk(0.90, 0.09, 0.0)              # 折后 0.45 覆盖 0.348，但净期望 0.45-0.29=0.16 < 0.2
+        okm = _mk(1.0, 0.10, 0.0)                # 净期望 0.21 ≥ 0.2 通过
+        spike = _mk(0.80, 0.08, 0.4, level="watch")  # 正常净 0.40+0.50-0.29=0.61；尖峰后 carry=0 → 0.11<0.2
+        spike_neg = _mk(0.80, 0.08, -0.4, level="watch")  # 负 carry 仍计成本：0.40-0.50-0.29=-0.39
+        elig = lambda o: [c.coin for c in policy.eligible_candidates([o], [], store, clock.now())] == ["X"]
+        expect(results, "fail-closed：conv_ok=False（频率不足但均速为正）即使净期望为正也被排除",
+               not elig(bad),
+               f"bad_net={policy.price_conv_net_pct(bad):+.4f} elig={elig(bad)}")
+        expect(results, "安全垫：折后价差 0.30 < 往返成本 0.29×1.2 的 ZIL 型候选被拒绝",
+               not elig(cover), f"cover_net={policy.price_conv_net_pct(cover):+.4f} elig={elig(cover)}")
+        expect(results, "最小净期望：0.16% < 0.2% 被拒绝，0.21% ≥ 0.2% 通过",
+               not elig(tiny) and elig(okm),
+               f"tiny_net={policy.price_conv_net_pct(tiny):+.4f} okm_net={policy.price_conv_net_pct(okm):+.4f}")
+        expect(results, "尖峰腿正 carry 保守折算（默认 0）：0.61→0.11 不达标；负 carry 成本不变",
+               abs(policy.price_conv_net_pct(spike) - (0.4 - 0.29)) < 1e-9
+               and abs(policy.price_conv_net_pct(spike_neg) - (0.4 - 0.5 - 0.29)) < 1e-9
+               and not elig(spike) and not elig(spike_neg),
+               f"spike_net={policy.price_conv_net_pct(spike):+.4f} neg_net={policy.price_conv_net_pct(spike_neg):+.4f}")
 
 
 # ====================================================================== 场景 R

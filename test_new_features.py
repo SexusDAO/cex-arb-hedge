@@ -155,7 +155,7 @@ def scenario_1_spread_stats(results: list[bool]) -> None:
         opp = make_price_opp("A", "binance", -1.0, "bybit", 0.0, price_gap=0.8)
         eng._estimate_price_convergence([opp], clock.now())
         expect(results, "引擎成功透传 4h 内部统计到候选对象与审计字段",
-               opp.conv_checked and opp.conv_speed_pct_h == 0.5 and opp.conv_hours == 2.0
+               opp.conv_checked and opp.conv_ok and opp.conv_speed_pct_h == 0.5 and opp.conv_hours == 2.0
                and opp.conv_samples == 12 and opp.conv_narrow_freq_pct == 75.0
                and opp.conv_note == "4h 收敛 ok" and opp.conv_median_speed_pct_h == 0.52
                and opp.conv_speed_std_pct_h == 0.1 and opp.conv_max_adverse_pct == 0.03

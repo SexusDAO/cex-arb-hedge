@@ -61,6 +61,7 @@ class Opportunity:
     raw: dict = field(default_factory=dict)
     # 价差收敛历史估计（引擎按当期接口价差降序校验前 PRICE_CONV_TOP_N 个候选；其余保持未校验）
     conv_checked: bool = False                 # 是否已做过历史收敛校验
+    conv_ok: bool = False                      # 历史收敛校验是否通过（fail-closed：未通过即使均速为正也不可开仓）
     conv_speed_pct_h: float | None = None      # 同档价差历史平均每小时收敛速度（%/h）
     conv_hours: float | None = None            # 预计收敛时间 = 当前价差 / 速度（小时）
     conv_samples: int = 0                      # 用于估计的历史同档样本数

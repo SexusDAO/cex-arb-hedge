@@ -391,6 +391,9 @@ class RotationPolicy:
         cashflow_boost_window_s: float | None = None,
         cashflow_boost_mult: float | None = None,
         cashflow_min_horizon_s: float | None = None,
+        price_conv_min_cover_ratio: float | None = None,
+        price_conv_min_net_pct: float | None = None,
+        price_conv_spike_carry_factor: float | None = None,
     ) -> None:
         self.exit_min_apr = settings.EXIT_MIN_APR if exit_min_apr is None else float(exit_min_apr)
         self.exit_confirm_cycles = (settings.EXIT_CONFIRM_CYCLES if exit_confirm_cycles is None
@@ -480,6 +483,16 @@ class RotationPolicy:
         self.cashflow_min_horizon_s = (
             settings.FUNDING_CASHFLOW_MIN_HORIZON_S if cashflow_min_horizon_s is None
             else float(cashflow_min_horizon_s))
+        self.price_conv_min_cover_ratio = (
+            settings.PRICE_CONV_MIN_COVER_RATIO if price_conv_min_cover_ratio is None
+            else float(price_conv_min_cover_ratio))
+        self.price_conv_min_net_pct = (
+            settings.PRICE_CONV_MIN_NET_PCT if price_conv_min_net_pct is None
+            else float(price_conv_min_net_pct))
+        self.price_conv_spike_carry_factor = (
+            settings.PRICE_CONV_SPIKE_CARRY_FACTOR if price_conv_spike_carry_factor is None
+            else float(price_conv_spike_carry_factor))
+        self.price_conv_spike_carry_factor = max(0.0, min(1.0, self.price_conv_spike_carry_factor))
 
     # ---------------- 成本 / 收益估算 ----------------
     def entry_cost_pct(self, opp: Opportunity) -> float:
@@ -1043,6 +1056,17 @@ class RotationPolicy:
             return None
         return float(gap) / float(speed)
 
+    def _carry_spike_flagged(self, opp: Opportunity) -> bool:
+        """任一腿被资金费尖峰检测标为 watch/spike 则其正 carry 不可靠。"""
+        if getattr(opp, "funding_spike_level", "") in ("watch", "spike"):
+            return True
+        legs = getattr(opp, "funding_spike_legs", None)
+        if isinstance(legs, dict):
+            for v in legs.values():
+                if isinstance(v, dict) and str(v.get("level") or "") in ("watch", "spike"):
+                    return True
+        return False
+
     def price_conv_net_pct(self, opp: Opportunity) -> float:
         """收敛价差的净收益（%）：价差×折算 + 两腿资费(正加负减) − 完整往返成本。"""
         hours = self.price_conv_hours(opp)
@@ -1050,6 +1074,8 @@ class RotationPolicy:
             return float("-inf")
         spread = float(opp.price_gap_pct or 0.0) * self.price_spread_haircut
         carry = opp.gap_8h_pct * hours / 8.0          # 负资费自动成为成本项
+        if carry > 0 and self._carry_spike_flagged(opp):
+            carry *= self.price_conv_spike_carry_factor  # 尖峰腿正 carry 保守折算（默认不计）
         return spread + carry - self.roundtrip_cost_pct(opp)
 
     def price_conv_annualized_pct(self, opp: Opportunity) -> float:
@@ -1199,12 +1225,18 @@ class RotationPolicy:
                     # 只有做过 4h 历史收敛校验且确实收敛的价差候选才允许开仓/轮换；
                     # 引擎按价差排名校验前 PRICE_CONV_TOP_N 个，Top N 之外未校验
                     # （conv_checked=False）或校验失败 → 一律放弃
-                    if not o.conv_checked:
+                    if not o.conv_checked or not o.conv_ok:
                         continue
                     if o.conv_speed_pct_h is None or o.conv_speed_pct_h <= 0:
                         continue
                     if self.price_conv_hours(o) is None:
                         continue
+                    gap_adj = float(o.price_gap_pct or 0.0) * self.price_spread_haircut
+                    if gap_adj < self.roundtrip_cost_pct(o) * self.price_conv_min_cover_ratio:
+                        continue                # 折后价差收益覆盖不了往返成本+安全垫，不做
+                    conv_net = self.price_conv_net_pct(o)
+                    if not math.isfinite(conv_net) or conv_net < self.price_conv_min_net_pct:
+                        continue                # 收敛净期望低于最低门槛，不做
                 if self.price_require_positive_funding:
                     if o.gap_8h_pct <= 0:
                         continue

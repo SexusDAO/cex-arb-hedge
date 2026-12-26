@@ -141,6 +141,9 @@ PRICE_CONV_CACHE_S = _f("PRICE_CONV_CACHE_S", 300.0)        # 单腿 K 线缓存
 PRICE_CONV_STALE_FALLBACK_S = _f("PRICE_CONV_STALE_FALLBACK_S", 900.0)  # 缓存过期后拉取失败时允许复用旧 K 线的最大缓存年龄（秒）
 PRICE_CONV_SANITY_TOL_PCT = _f("PRICE_CONV_SANITY_TOL_PCT", 2.0)  # 历史最新价差与信号价差绝对容差
 PRICE_CONV_SANITY_RATIO = _f("PRICE_CONV_SANITY_RATIO", 0.5)       # 或按信号价差比例容差
+PRICE_CONV_MIN_COVER_RATIO = _f("PRICE_CONV_MIN_COVER_RATIO", 1.2)  # 折后价差收益至少覆盖往返成本的倍数（安全垫）
+PRICE_CONV_MIN_NET_PCT = _f("PRICE_CONV_MIN_NET_PCT", 0.2)          # 价差收敛净期望下限（%，覆盖成本后的最小净收益）
+PRICE_CONV_SPIKE_CARRY_FACTOR = _f("PRICE_CONV_SPIKE_CARRY_FACTOR", 0.0)  # 资金费尖峰/watch 腿正 carry 折算系数（0=不计不稳定 carry，负 carry 成本不变）
 
 # ---------------- 引擎 / 轮换 ----------------
 PAGES = _i("PAGES", 1)                              # 每轮信号拉取页数（50 条/页）

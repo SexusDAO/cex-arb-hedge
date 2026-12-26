@@ -2661,6 +2661,7 @@ class ArbEngine:
         for rank, top in enumerate(pool[:self.price_conv_top_n], start=1):
             est = self.price_history.estimate(top)
             top.conv_checked = True
+            top.conv_ok = bool(est.ok)
             top.conv_speed_pct_h = est.speed_pct_h
             top.conv_hours = est.hours
             top.conv_samples = int(est.samples or 0)
@@ -2828,7 +2829,8 @@ class ArbEngine:
             "realized_24h_pct": o.realized_24h_pct, "realized_7d_pct": o.realized_7d_pct,
             "realized_30d_pct": o.realized_30d_pct, "payback_h": o.payback_h,
             "transfer": o.transfer, "signal_ts": o.ts, "note": o.note,
-            "conv_checked": o.conv_checked, "conv_speed_pct_h": o.conv_speed_pct_h,
+            "conv_checked": o.conv_checked, "conv_ok": o.conv_ok,
+            "conv_speed_pct_h": o.conv_speed_pct_h,
             "conv_hours": o.conv_hours, "conv_samples": o.conv_samples,
             "conv_narrow_freq_pct": o.conv_narrow_freq_pct,
             "conv_median_speed_pct_h": o.conv_median_speed_pct_h,
